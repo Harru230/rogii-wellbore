@@ -42,3 +42,32 @@ def test_jumps_as_null_vs_split_are_distinct():
     assert len(as_null) == 1  # remains ONE curve with a `None` separator
     assert None in as_null[0]
     assert len(as_split) == 2  # becomes TWO separate curves
+
+
+def test_sparse_bipartite_matching_equals_global_hungarian():
+    from scipy.optimize import linear_sum_assignment
+    from src.tracker import INF, _solve_sparse_bipartite_matching
+
+    rng = np.random.default_rng(42)
+    n_r, n_c, max_cost = 40, 40, 28.0
+    triples = []
+    dense = np.full((n_r, n_c), INF, dtype=np.float64)
+    # Create 5 independent local crossing clusters
+    for cl in range(5):
+        base = cl * 8
+        for _ in range(18):
+            i = int(base + rng.integers(0, 8))
+            j = int(base + rng.integers(0, 8))
+            w = float(rng.uniform(2.0, 35.0))
+            if w < max_cost:
+                triples.append((i, j, w))
+            if w < dense[i, j]:
+                dense[i, j] = w
+
+    slack = np.full((n_r, n_r), INF, dtype=np.float64)
+    np.fill_diagonal(slack, max_cost)
+    ri, ci = linear_sum_assignment(np.hstack([dense, slack]))
+    expected = {int(r): int(c) for r, c in zip(ri, ci) if c < n_c and dense[r, c] < max_cost}
+
+    got_next, _ = _solve_sparse_bipartite_matching(n_r, n_c, triples, max_cost=max_cost)
+    assert got_next == expected
