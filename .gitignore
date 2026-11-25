@@ -1,0 +1,15 @@
+data/
+work/
+!work/.gitkeep
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.pt
+*.pth
+*.onnx
+*.so
+*.dylib
+submission*.csv
+submission*.zip
+metric.py
