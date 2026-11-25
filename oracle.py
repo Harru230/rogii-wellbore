@@ -1,13 +1,10 @@
 """oracle.py - Diagnostic GT-Mask Oracle & Error Decomposition on validation data (e.g. b12).
 
-Runs unmodified official `metric.py` (if present, else `src.curve_pq` with native Rust kernel)
-to decompose Curve-PQ losses BEFORE spending GPU hours:
-  1. GT identity check (`1.0000`)
-  2. Loss from `null` gaps / dashed lines when unlinked (`MIN_LEN = 50 px` + fragmentation in 1600-row windows)
-  3. Loss from "jumping lines" (large |dx| wrap-arounds across tracks)
-  4. Loss from isolated curve rasterization + skeletonization (no crossings) at 2 line widths (e.g. 1 px and 5 px)
-  5. Loss from junction merging in unmodified baseline `curves_from_mask` (combined GT mask at 2 widths + PNG masks)
-  6. Recovery by `curves_from_mask_v2` (junction-splitting + Hungarian tangent/color linking)
+Follows `SOLAR_KNOWHOW.md`:
+  - Uses tag `[b12-oracle]` (no trained model; extraction upper bound only).
+  - Runs unmodified official `metric.py` (if present, else `src.curve_pq` with native Rust kernel).
+  - Computes 10,000x well-level bootstrap (`SE`, `95% CI`) and paired bootstrap (`delta`, `P`)
+    comparing `curves_from_mask_v2` against baseline `curves_from_mask`.
 
 Usage:
   python oracle.py --csv data/train_curves_b12.csv [--masks-dir data/train_masks_b12] [--images-dir data/train_images_b12] [--limit 60]
@@ -21,6 +18,7 @@ import os
 import time
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pandas as pd
 from PIL import Image
@@ -33,6 +31,7 @@ from src.baseline_post import (
     rasterize_curves,
     split_curve_parts,
 )
+from src.bootstrap import bootstrap_mean, paired_bootstrap
 from src.tracker import curves_from_mask_v2
 
 Image.MAX_IMAGE_PIXELS = None
@@ -49,52 +48,126 @@ def load_metric_module(metric_path: str | None = None):
     return local_metric, "src/curve_pq.py"
 
 
+def _arc_len(part: np.ndarray) -> float:
+    if len(part) < 2:
+        return 0.0
+    return float(np.hypot(np.diff(part[:, 0]), np.diff(part[:, 1])).sum())
+
+
 def break_at_null_gaps(curves: list) -> list:
-    """Turn every `null`-separated segment into an independent curve (isolates gap/dashed fragmentation + MIN_LEN<50 loss)."""
-    out = []
+    """Turn every `null`-separated segment into an independent curve, sorted by length before MAX_CURVES.
+
+    Sorting by arc length prevents short (<50 px) dashes from filling the 300-curve submission cap
+    and artificially truncating real curves on dense dashed wells.
+    """
+    scored = []
     for c in curves:
         for part in split_curve_parts(c):
-            out.append(np.rint(part).astype(int).tolist())
-    return out[:MAX_CURVES]
+            scored.append((_arc_len(part), np.rint(part).astype(int).tolist()))
+    scored.sort(key=lambda t: -t[0])
+    return [poly for _, poly in scored[:MAX_CURVES]]
 
 
-def break_at_jumping_lines(curves: list, jump_dx: float = 150.0, jump_dy: float = 80.0) -> tuple[list, int, int]:
-    """Detect and split large horizontal wrap-around steps inside continuous parts."""
+def jumps_as_null_gaps(curves: list, jump_dx: float = 150.0, jump_dy: float = 30.0) -> tuple[list, int, int]:
+    """Replace horizontal wrap-around steps (`|dx| >= jump_dx, |dy| <= jump_dy`) with `None` inside the same curve.
+
+    Does NOT increase curve count (zero MAX_CURVES truncation), isolating the exact recall penalty
+    of emitting `null` instead of a straight horizontal jump bridge across a track.
+    """
     out = []
     n_jumps_no_null = 0
     n_jumps_with_null = 0
     for c in curves:
-        # Check jumps across `null` boundaries too for dataset statistics
         parts = split_curve_parts(c)
         for k in range(len(parts) - 1):
             p0, p1 = parts[k][-1], parts[k + 1][0]
             if abs(p1[0] - p0[0]) >= jump_dx and abs(p1[1] - p0[1]) <= jump_dy:
                 n_jumps_with_null += 1
 
-        # Split continuous parts where a single segment jumps horizontally across track
-        new_c = []
-        for p_idx, part in enumerate(parts):
-            if p_idx > 0 and new_c:
-                new_c.append(None)
-            seg_start = 0
+        new_parts = []
+        for part in parts:
+            s = 0
             for i in range(len(part) - 1):
                 dx = abs(part[i + 1, 0] - part[i, 0])
                 dy = abs(part[i + 1, 1] - part[i, 1])
                 if dx >= jump_dx and dy <= jump_dy:
                     n_jumps_no_null += 1
-                    chunk = part[seg_start:i + 1]
+                    chunk = part[s:i + 1]
                     if len(chunk) >= 2:
-                        if new_c and new_c[-1] is not None:
-                            out.append(new_c)
-                            new_c = []
-                        out.append(np.rint(chunk).astype(int).tolist())
-                    seg_start = i + 1
-            rem = part[seg_start:]
+                        new_parts.append(chunk)
+                    s = i + 1
+            rem = part[s:]
             if len(rem) >= 2:
-                new_c.extend(np.rint(rem).astype(int).tolist())
-        if len([x for x in new_c if x is not None]) >= 2:
-            out.append(new_c)
+                new_parts.append(rem)
+
+        poly = []
+        for idx, np_part in enumerate(new_parts):
+            if idx > 0:
+                poly.append(None)
+            poly.extend(np.rint(np_part).astype(int).tolist())
+        if len([pt for pt in poly if pt is not None]) >= 2:
+            out.append(poly)
     return out[:MAX_CURVES], n_jumps_no_null, n_jumps_with_null
+
+
+def break_at_jumping_lines(curves: list, jump_dx: float = 150.0, jump_dy: float = 30.0) -> list:
+    """Split curves into separate curves at wrap-around steps while preserving existing `null` gaps within sub-curves."""
+    scored = []
+    for c in curves:
+        parts = split_curve_parts(c)
+        cur_sub = []
+        cur_len = 0.0
+        for part in parts:
+            s = 0
+            for i in range(len(part) - 1):
+                dx = abs(part[i + 1, 0] - part[i, 0])
+                dy = abs(part[i + 1, 1] - part[i, 1])
+                if dx >= jump_dx and dy <= jump_dy:
+                    chunk = part[s:i + 1]
+                    if len(chunk) >= 2:
+                        if cur_sub:
+                            cur_sub.append(None)
+                        cur_sub.extend(np.rint(chunk).astype(int).tolist())
+                        cur_len += _arc_len(chunk)
+                    if len([pt for pt in cur_sub if pt is not None]) >= 2:
+                        scored.append((cur_len, cur_sub))
+                    cur_sub, cur_len = [], 0.0
+                    s = i + 1
+            rem = part[s:]
+            if len(rem) >= 2:
+                if cur_sub:
+                    cur_sub.append(None)
+                cur_sub.extend(np.rint(rem).astype(int).tolist())
+                cur_len += _arc_len(rem)
+        if len([pt for pt in cur_sub if pt is not None]) >= 2:
+            scored.append((cur_len, cur_sub))
+    scored.sort(key=lambda t: -t[0])
+    return [poly for _, poly in scored[:MAX_CURVES]]
+
+
+def isolated_baseline_cropped(curve: list, H: int, W: int, line_width: int, pad: int = 16) -> list:
+    """Fast bbox-cropped exact equivalent of `curves_from_mask` on a single isolated GT curve."""
+    parts = split_curve_parts(curve)
+    if not parts:
+        return []
+    all_pts = np.concatenate(parts, axis=0)
+    x0 = max(0, int(np.floor(all_pts[:, 0].min())) - pad)
+    y0 = max(0, int(np.floor(all_pts[:, 1].min())) - pad)
+    x1 = min(W, int(np.ceil(all_pts[:, 0].max())) + pad + 1)
+    y1 = min(H, int(np.ceil(all_pts[:, 1].max())) + pad + 1)
+    if x1 <= x0 + 2 or y1 <= y0 + 2:
+        return []
+    ch, cw = y1 - y0, x1 - x0
+    m = np.zeros((ch, cw), dtype=np.uint8)
+    for p in parts:
+        shifted = np.rint(p - np.array([x0, y0])).astype(np.int32).reshape(-1, 1, 2)
+        cv2.polylines(m, [shifted], False, 1, thickness=line_width, lineType=cv2.LINE_8)
+    white = np.full((ch, cw, 3), 255, dtype=np.uint8)
+    sub_polys = curves_from_mask(m > 0, white)
+    out = []
+    for poly in sub_polys:
+        out.append([None if pt is None else [int(pt[0] + x0), int(pt[1] + y0)] for pt in poly])
+    return out
 
 
 def count_short_parts_under_50px(curves: list) -> tuple[int, int]:
@@ -103,8 +176,7 @@ def count_short_parts_under_50px(curves: list) -> tuple[int, int]:
     for c in curves:
         for part in split_curve_parts(c):
             total += 1
-            length = float(np.hypot(np.diff(part[:, 0]), np.diff(part[:, 1])).sum())
-            if length < 50.0:
+            if _arc_len(part) < 50.0:
                 short += 1
     return total, short
 
@@ -112,7 +184,7 @@ def count_short_parts_under_50px(curves: list) -> tuple[int, int]:
 def run_oracle(
     df: pd.DataFrame,
     source_file: str,
-    eval_tag: str = "[b12-oof]",
+    eval_tag: str = "[b12-oracle]",
     widths: tuple[int, ...] = (1, 5),
     masks_dir: str | None = None,
     images_dir: str | None = None,
@@ -125,17 +197,19 @@ def run_oracle(
 
     preds: dict[str, list[str]] = {
         "0_gt_identity": [],
-        "1_break_null_gaps (no linking + MIN_LEN<50 drop)": [],
-        "2_break_jumping_lines (wrap-around split)": [],
+        "1_break_null_gaps_sorted": [],
+        "2a_jumps_replaced_by_null": [],
+        "2b_jumps_split_sorted": [],
     }
     for w in widths:
-        preds[f"3_isolated_curves_baseline_w{w} (no crossings)"] = []
-        preds[f"4_combined_mask_baseline_w{w} (junction merge)"] = []
+        preds[f"3_isolated_curves_baseline_w{w}"] = []
+        preds[f"4_combined_mask_baseline_w{w}"] = []
         preds[f"5_combined_mask_tracker_v2_gray_w{w}"] = []
         preds[f"6_combined_mask_tracker_v2_rgb_w{w}"] = []
     if masks_dir and os.path.isdir(masks_dir):
-        preds["7_official_png_mask_baseline"] = []
-        preds["8_official_png_mask_tracker_v2"] = []
+        preds["7_official_png_baseline_rgb"] = []
+        preds["8_official_png_tracker_v2_gray"] = []
+        preds["9_official_png_tracker_v2_rgb"] = []
 
     total_curves = 0
     total_parts, short_parts = 0, 0
@@ -154,21 +228,15 @@ def run_oracle(
         if any(any(pt is None for pt in c) for c in gt_curves):
             wells_with_null += 1
 
-        # 0. Identity
         preds["0_gt_identity"].append(json.dumps(gt_curves, separators=(",", ":")))
+        preds["1_break_null_gaps_sorted"].append(json.dumps(break_at_null_gaps(gt_curves), separators=(",", ":")))
 
-        # 1. Break at null gaps
-        preds["1_break_null_gaps (no linking + MIN_LEN<50 drop)"].append(
-            json.dumps(break_at_null_gaps(gt_curves), separators=(",", ":"))
-        )
-
-        # 2. Break at jumping lines
-        j_split, j_no_null, j_null = break_at_jumping_lines(gt_curves)
+        j_null_poly, j_no_null, j_null = jumps_as_null_gaps(gt_curves)
         jumps_joined += j_no_null
         jumps_null += j_null
-        preds["2_break_jumping_lines (wrap-around split)"].append(json.dumps(j_split, separators=(",", ":")))
+        preds["2a_jumps_replaced_by_null"].append(json.dumps(j_null_poly, separators=(",", ":")))
+        preds["2b_jumps_split_sorted"].append(json.dumps(break_at_jumping_lines(gt_curves), separators=(",", ":")))
 
-        # Canvas size (use real image/mask dimensions if available)
         real_img = None
         if images_dir and os.path.isfile(os.path.join(images_dir, f"{wid}.tif")):
             real_img = np.asarray(Image.open(os.path.join(images_dir, f"{wid}.tif")).convert("RGB"))
@@ -182,19 +250,14 @@ def run_oracle(
         white_img = np.full((H, W, 3), 255, dtype=np.uint8)
 
         for w in widths:
-            # 3. Isolated per-curve rasterization (zero inter-curve crossings)
             iso_out = []
             for single_c in gt_curves:
-                m_iso, _ = rasterize_curves([single_c], H, W, line_width=w)
-                iso_out.extend(curves_from_mask(m_iso, white_img))
-            preds[f"3_isolated_curves_baseline_w{w} (no crossings)"].append(
-                json.dumps(iso_out[:MAX_CURVES], separators=(",", ":"))
-            )
+                iso_out.extend(isolated_baseline_cropped(single_c, H, W, line_width=w))
+            preds[f"3_isolated_curves_baseline_w{w}"].append(json.dumps(iso_out[:MAX_CURVES], separators=(",", ":")))
 
-            # 4-6. Combined GT mask at width `w`
             m_comb, syn_rgb = rasterize_curves(gt_curves, H, W, line_width=w)
             ref_rgb = real_img if real_img is not None else syn_rgb
-            preds[f"4_combined_mask_baseline_w{w} (junction merge)"].append(
+            preds[f"4_combined_mask_baseline_w{w}"].append(
                 json.dumps(curves_from_mask(m_comb, white_img), separators=(",", ":"))
             )
             preds[f"5_combined_mask_tracker_v2_gray_w{w}"].append(
@@ -208,26 +271,33 @@ def run_oracle(
             m_path = os.path.join(masks_dir, f"{wid}.png")
             m_png = np.asarray(Image.open(m_path)) > 0
             img_for_png = real_img if real_img is not None else white_img
-            preds["7_official_png_mask_baseline"].append(
+            preds["7_official_png_baseline_rgb"].append(
                 json.dumps(curves_from_mask(m_png, img_for_png), separators=(",", ":"))
             )
-            preds["8_official_png_mask_tracker_v2"].append(
+            preds["8_official_png_tracker_v2_gray"].append(
+                json.dumps(curves_from_mask_v2(m_png, image=None), separators=(",", ":"))
+            )
+            preds["9_official_png_tracker_v2_rgb"].append(
                 json.dumps(curves_from_mask_v2(m_png, image=real_img), separators=(",", ":"))
             )
 
     elapsed = time.time() - t0
     print(f"\n=== DATASET & ANNOTATION DIAGNOSTICS {eval_tag} (file: {source_file}) ===")
-    print(f"Wells analysed:                {len(sol)}  ({elapsed:.1f}s)")
-    print(f"Total GT curves:               {total_curves}  (mean {total_curves / max(1, len(sol)):.2f} / well)")
-    print(f"Wells with `null` gaps:        {wells_with_null} / {len(sol)} ({100 * wells_with_null / max(1, len(sol)):.1f}%)")
-    print(f"Continuous parts < 50 px:      {short_parts} / {total_parts} ({100 * short_parts / max(1, total_parts):.1f}%)")
-    print(f"Jumping steps (joined, no null): {jumps_joined} | Jumping steps (across null): {jumps_null}")
-    print(f"Official scorer module:        {metric_src}")
+    print(f"Wells analysed:                  {len(sol)}  ({elapsed:.1f}s)")
+    print(f"Total GT curves:                 {total_curves}  (mean {total_curves / max(1, len(sol)):.2f} / well)")
+    print(f"Wells with `null` gaps:          {wells_with_null} / {len(sol)} ({100 * wells_with_null / max(1, len(sol)):.1f}%)")
+    print(f"Continuous parts < 50 px:        {short_parts} / {total_parts} ({100 * short_parts / max(1, total_parts):.1f}%)")
+    print(f"Wrap-around steps (|dx|>=150, |dy|<=30): joined={jumps_joined} | across_null={jumps_null}")
+    print(f"Official scorer module:          {metric_src}")
 
     records = []
+    per_well_store: dict[str, dict] = {}
     for stage_name, cur_list in preds.items():
         sub_df = pd.DataFrame({"id": sol["id"], "curves": cur_list})
         official_val = float(metric_mod.score(sol, sub_df, "id"))
+        pw = metric_mod.score_per_well(sol, sub_df, "id")
+        per_well_store[stage_name] = pw
+        bm = bootstrap_mean(pw)
         det = local_metric.score_summary(sol, sub_df, "id")
         records.append({
             "stage": stage_name,
@@ -235,6 +305,8 @@ def run_oracle(
             "source_file": os.path.basename(source_file),
             "metric_key": "curve_pq",
             "curve_pq": official_val,
+            "boot_se": bm["se"],
+            "ci95": f"[{bm['ci95_lo']:.4f}, {bm['ci95_hi']:.4f}]",
             "pairs/win": det["pairs_per_win"],
             "missed/win": det["missed_per_win"],
             "spurious/win": det["spurious_per_win"],
@@ -247,6 +319,7 @@ def run_oracle(
             index=False,
             formatters={
                 "curve_pq": "{:.4f}".format,
+                "boot_se": "{:.4f}".format,
                 "pairs/win": "{:.2f}".format,
                 "missed/win": "{:.2f}".format,
                 "spurious/win": "{:.2f}".format,
@@ -254,22 +327,16 @@ def run_oracle(
         )
     )
 
-    # Explicit loss attribution summary
-    by_stage = dict(zip(res_df["stage"], res_df["curve_pq"]))
-    s_gt = by_stage["0_gt_identity"]
-    s_gap = by_stage["1_break_null_gaps (no linking + MIN_LEN<50 drop)"]
-    s_jmp = by_stage["2_break_jumping_lines (wrap-around split)"]
-    print("\n=== ISOLATED LOSS ATTRIBUTION (DELTA Curve-PQ) ===")
-    print(f"  Delta from unlinked null/dashed gaps + MIN_LEN<50: {s_gap - s_gt:+.4f}  ({eval_tag}, {os.path.basename(source_file)}, key=curve_pq)")
-    print(f"  Delta from splitting jumping lines:                {s_jmp - s_gt:+.4f}  ({eval_tag}, {os.path.basename(source_file)}, key=curve_pq)")
-    for w in widths:
-        s_iso = by_stage[f"3_isolated_curves_baseline_w{w} (no crossings)"]
-        s_comb = by_stage[f"4_combined_mask_baseline_w{w} (junction merge)"]
-        s_v2g = by_stage[f"5_combined_mask_tracker_v2_gray_w{w}"]
-        s_v2c = by_stage[f"6_combined_mask_tracker_v2_rgb_w{w}"]
-        print(f"  [width={w}px] Pure raster+skeleton loss (no crossings): {s_iso - s_gt:+.4f}")
-        print(f"  [width={w}px] Pure junction-merging loss (baseline):    {s_comb - s_iso:+.4f}  (combined={s_comb:.4f} vs isolated={s_iso:.4f})")
-        print(f"  [width={w}px] Tracker v2 recovery (gray / RGB):         {s_v2g - s_comb:+.4f} / {s_v2c - s_comb:+.4f}  (v2_gray={s_v2g:.4f}, v2_rgb={s_v2c:.4f})")
+    if "7_official_png_baseline_rgb" in per_well_store and "9_official_png_tracker_v2_rgb" in per_well_store:
+        pb = paired_bootstrap(
+            per_well_store["7_official_png_baseline_rgb"],
+            per_well_store["9_official_png_tracker_v2_rgb"],
+        )
+        print("\n=== PAIRED BOOTSTRAP ON OFFICIAL PNG MASKS (tracker_v2_rgb vs baseline_rgb) ===")
+        print(
+            f"  n={pb['n_wells']} wells | baseline={pb['ref_mean']:.4f} -> tracker_v2={pb['cand_mean']:.4f} "
+            f"| delta={pb['delta']:+.4f} (SE={pb['se']:.4f}, 95% CI=[{pb['ci95_lo']:+.4f}, {pb['ci95_hi']:+.4f}], P={pb['p_better']:.4f})"
+        )
 
     return res_df
 
@@ -283,7 +350,7 @@ def main():
     ap.add_argument("--widths", default="1,5", help="Comma-separated raster line widths to test (default: 1,5)")
     ap.add_argument("--limit", type=int, default=60, help="Max wells to evaluate (0 = all wells in CSV)")
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--tag", default="[b12-oof]", help="Evaluation tag printed in table")
+    ap.add_argument("--tag", default="[b12-oracle]", help="Evaluation tag printed in table")
     ap.add_argument("--out", default=None, help="Optional CSV path to save decomposition table")
     args = ap.parse_args()
 
