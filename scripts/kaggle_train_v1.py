@@ -1,12 +1,12 @@
 # Self-contained Kaggle GPU (16 GB P100 / 2x T4) Phase 1 Pipeline:
 #   - Architecture: `resnet34d.ra2_in1k` (Apache-2.0) + Stride-1/2 Full-Res UNet + `x/W` CoordConv
 #   - Targets: 1px CSV -> Gaussian centerline (sigma=1.5), Gaussian junction (sigma=2.5), (cos 2theta, sin 2theta)
-#   - Training: All 11 batches `b01..b11` (660 wells) streamed in 24-well RAM chunks (`< 8 GB` CPU RAM),
-#     native 1:1 scale strips (`768 x 1536`), Zone-masked L2-Dice + weighted BCE + orientation loss.
-#   - Validation: Held-out `b12` (60 wells) scored by unmodified official `metric.py` with:
+#   - Training: All 11 batches `b01..b11` (5,498 wells) cycled 1,600 wells/epoch x 6 epochs (~9,600 steps,
+#     native 1:1 scale `768 x 1792` strips covering modal `1700 px` well width), Zone-masked L2-Dice + BCE + orientation.
+#   - Validation: Held-out `b12` (`80` of `415` wells) scored by unmodified official `metric.py` with:
 #       1) Fixed a-priori threshold (`[b12-oof-apriori]`) + detailed pairs/missed/spurious breakdown
-#       2) Nested 2-half threshold selection (`30 tune -> 30 eval` swapped, `[nested]`) + 10,000x well-level bootstrap
-#   - Submission: Tiled multi-GPU inference across all 1,000 test wells -> validated `submission.csv.zip`.
+#       2) Nested 2-half threshold selection (`40 tune -> 40 eval` swapped, `[nested]`) + 10,000x well-level bootstrap
+#   - Submission: Tiled multi-GPU inference across all 1,000 test wells -> validated `submission.csv.zip` with `cap_part_length`.
 import copy, gc, json, os, sys, time, zipfile, zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -37,12 +37,49 @@ sys.path.insert(0, os.path.dirname(find("metric.py")))
 import metric  # unmodified official competition metric
 
 MAX_CURVES, MAX_POINTS, INF = 300, 4_800_000, 1e6
-CROP_H, CROP_W = 768, 1536
-CROPS_PER_WELL, POS_CROPS = 6, 5
-EPOCHS = 8
+CROP_H, CROP_W = 768, 1792
+WELLS_PER_EPOCH = 1600
+CROPS_PER_WELL, POS_CROPS = 4, 3
+EPOCHS = 6
 WELL_CHUNK = 24
+VAL_LIMIT = 80
 LR = 8e-4
 SEED = 2026
+
+
+def cap_part_length(poly, max_len=1_500_000.0):
+    """Insert `None` breaks inside any continuous part exceeding `max_len` px (keeps < MAX_CURVE_LENGTH=2M)."""
+    out, cur, cur_len = [], [], 0.0
+    for pt in poly:
+        if pt is None:
+            if len(cur) >= 2:
+                if out:
+                    out.append(None)
+                out.extend(cur)
+            cur, cur_len = [], 0.0
+            continue
+        if not cur:
+            cur, cur_len = [pt], 0.0
+            continue
+        prev = cur[-1]
+        seg = float(np.hypot(pt[0] - prev[0], pt[1] - prev[1]))
+        if len(cur) >= 2 and cur_len + seg > max_len:
+            if out:
+                out.append(None)
+            out.extend(cur)
+            cur, cur_len = [prev, pt], seg
+        else:
+            cur.append(pt)
+            cur_len += seg
+    if len(cur) >= 2:
+        if out:
+            out.append(None)
+        out.extend(cur)
+    return out
+
+
+def _safe_randint(rng, lo, hi):
+    return int(lo) if hi <= lo else int(rng.integers(lo, hi))
 
 
 def split_parts(c):
@@ -143,12 +180,24 @@ def worker_sample_well(args):
     for k in range(CROPS_PER_WELL):
         if k < POS_CROPS and len(pts_cat) > 0:
             pt = pts_cat[rng.integers(len(pts_cat))]
-            x0 = int(pt[0]) - int(rng.integers(64, max(65, CROP_W - 64))) if W > CROP_W else 0
-            y0 = int(pt[1]) - int(rng.integers(64, max(65, CROP_H - 64)))
+            off_x = _safe_randint(rng, 64, max(65, CROP_W - 64))
+            off_y = _safe_randint(rng, 64, max(65, CROP_H - 64))
+            x0 = int(pt[0]) - off_x if W > CROP_W else 0
+            y0 = int(pt[1]) - off_y if H > CROP_H else 0
         else:
             zr = z_arr[rng.integers(len(z_arr))]
-            x0 = int(rng.integers(max(0, int(zr[0]) - 32), max(1, min(W - CROP_W + 1, int(zr[2]))))) if W > CROP_W else 0
-            y0 = int(rng.integers(max(0, int(zr[1])), max(1, min(H - CROP_H + 1, int(zr[3])))))
+            if W > CROP_W:
+                lo_x = max(0, min(int(zr[0]) - 32, W - CROP_W))
+                hi_x = max(lo_x + 1, min(W - CROP_W + 1, max(1, int(zr[2]))))
+                x0 = _safe_randint(rng, lo_x, hi_x)
+            else:
+                x0 = 0
+            if H > CROP_H:
+                lo_y = max(0, min(int(zr[1]), H - CROP_H))
+                hi_y = max(lo_y + 1, min(H - CROP_H + 1, max(1, int(zr[3]))))
+                y0 = _safe_randint(rng, lo_y, hi_y)
+            else:
+                y0 = 0
         x0 = max(0, min(x0, max(0, W - CROP_W)))
         y0 = max(0, min(y0, max(0, H - CROP_H)))
         hh, ww = min(CROP_H, H - y0), min(CROP_W, W - x0)
@@ -444,8 +493,11 @@ def format_curves_at_conf(scored_list, min_conf):
     for conf, _, poly in scored_list:
         if conf < min_conf:
             continue
+        poly = cap_part_length(poly)
         n_pts = sum(1 for pt in poly if pt is not None)
-        if total_pts + n_pts > MAX_POINTS or len(out) >= MAX_CURVES:
+        if n_pts < 2 or len(out) >= MAX_CURVES:
+            continue
+        if total_pts + n_pts > MAX_POINTS:
             break
         out.append(poly); total_pts += n_pts
     return json.dumps(out, separators=(",", ":"))
@@ -572,20 +624,23 @@ if __name__ == "__main__":
         flush=True,
     )
 
+    ep_n = min(WELLS_PER_EPOCH, len(train_jobs))
     steps_per_ep = sum(
-        (min(WELL_CHUNK, len(train_jobs) - c0) * CROPS_PER_WELL + EFF_BATCH - 1) // EFF_BATCH
-        for c0 in range(0, len(train_jobs), WELL_CHUNK)
+        (min(WELL_CHUNK, ep_n - c0) * CROPS_PER_WELL + EFF_BATCH - 1) // EFF_BATCH
+        for c0 in range(0, ep_n, WELL_CHUNK)
     )
     total_steps = EPOCHS * max(1, steps_per_ep)
     opt = torch.optim.AdamW(net.parameters(), lr=LR, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=LR, total_steps=max(1, total_steps), pct_start=0.1)
     scaler = torch.amp.GradScaler("cuda", enabled=(dev0 != "cpu"))
     sched_steps = 0
+    order_all = rng.permutation(len(train_jobs))
 
     for ep in range(EPOCHS):
         model.train()
         ep_t0 = time.time()
-        order_w = rng.permutation(len(train_jobs))
+        start_w = (ep * ep_n) % len(train_jobs)
+        order_w = np.take(order_all, np.arange(start_w, start_w + ep_n), mode="wrap")
         ep_loss, ep_steps = 0.0, 0
         for c0 in range(0, len(order_w), WELL_CHUNK):
             sub_jobs = [(*train_jobs[i], ep * 100 + c0) for i in order_w[c0:c0 + WELL_CHUNK]]
@@ -704,15 +759,16 @@ if __name__ == "__main__":
     # 1. Held-out `b12` validation + Selective Annotation Confidence Audit
     b12_csv = find("train_curves_b12.csv")
     b12_img = find("train_images_b12")
-    sol = pd.read_csv(b12_csv, dtype={"id": str}).reset_index(drop=True)
+    sol_full = pd.read_csv(b12_csv, dtype={"id": str})
+    sol = sol_full.sample(min(VAL_LIMIT, len(sol_full)), random_state=SEED).reset_index(drop=True) if VAL_LIMIT else sol_full.reset_index(drop=True)
     sol["Usage"] = "Public"
     val_scored = run_well_list([os.path.join(b12_img, f"{i}.tif") for i in sol["id"]])
 
     cand_confs = [0.28, 0.35, 0.42, 0.50, 0.58, 0.65]
     pw_by_conf = {}
     report_lines = [
-        f"=== ROGII PHASE 1 TRAINING & [b12-oof] REPORT (arch=resnet34d, epochs={EPOCHS}, crops={CROPS_PER_WELL}/well, size={CROP_H}x{CROP_W}) ===",
-        f"Train wells: {len(train_jobs)} (b01..b11) | Val wells: {len(sol)} (b12, strictly held out)",
+        f"=== ROGII PHASE 1 TRAINING & [b12-oof] REPORT (arch=resnet34d, epochs={EPOCHS}, wells/ep={ep_n}/{len(train_jobs)}, crops={CROPS_PER_WELL}/well, size={CROP_H}x{CROP_W}) ===",
+        f"Train wells: {ep_n}/epoch cycling all {len(train_jobs)} (b01..b11) | Val wells: {len(sol)} (of {len(sol_full)} in b12, strictly held out)",
         "\n=== [b12] SELECTIVE ANNOTATION CONFIDENCE SWEEP (file=train_curves_b12.csv, key=curve_pq) ===",
         "conf   | tag                    | curve_pq | pairs/win | missed/win | spurious/win | pred_curves/well",
         "-" * 96,
@@ -734,9 +790,10 @@ if __name__ == "__main__":
         print(row_line, flush=True)
         report_lines.append(row_line)
 
-    # Strictly nested 2-fold threshold selection on `b12` (30 -> 30 swapped, Solar Know-How Section 2)
+    # Strictly nested 2-fold threshold selection on `b12` (`40 -> 40` swapped, Solar Know-How Section 2)
     ids_all = list(sol["id"])
-    half_a, half_b = set(ids_all[:30]), set(ids_all[30:])
+    mid_idx = len(ids_all) // 2
+    half_a, half_b = set(ids_all[:mid_idx]), set(ids_all[mid_idx:])
     best_for_b = max(cand_confs, key=lambda cf: np.mean([pw_by_conf[cf][k] for k in half_a if pw_by_conf[cf][k] is not None]))
     best_for_a = max(cand_confs, key=lambda cf: np.mean([pw_by_conf[cf][k] for k in half_b if pw_by_conf[cf][k] is not None]))
     nested_pw = {k: (pw_by_conf[best_for_a][k] if k in half_a else pw_by_conf[best_for_b][k]) for k in ids_all}

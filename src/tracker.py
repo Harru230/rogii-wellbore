@@ -146,6 +146,39 @@ def _arc_length(pts: np.ndarray) -> float:
     return float(np.hypot(np.diff(pts[:, 0]), np.diff(pts[:, 1])).sum())
 
 
+def cap_part_length(poly: list, max_len: float = 1_500_000.0) -> list:
+    """Insert `None` breaks inside any continuous part exceeding `max_len` px (keeps < MAX_CURVE_LENGTH=2M)."""
+    out: list = []
+    cur: list = []
+    cur_len = 0.0
+    for pt in poly:
+        if pt is None:
+            if len(cur) >= 2:
+                if out:
+                    out.append(None)
+                out.extend(cur)
+            cur, cur_len = [], 0.0
+            continue
+        if not cur:
+            cur, cur_len = [pt], 0.0
+            continue
+        prev = cur[-1]
+        seg = float(np.hypot(pt[0] - prev[0], pt[1] - prev[1]))
+        if len(cur) >= 2 and cur_len + seg > max_len:
+            if out:
+                out.append(None)
+            out.extend(cur)
+            cur, cur_len = [prev, pt], seg
+        else:
+            cur.append(pt)
+            cur_len += seg
+    if len(cur) >= 2:
+        if out:
+            out.append(None)
+        out.extend(cur)
+    return out
+
+
 def curves_from_mask_v2(
     mask: np.ndarray,
     image: np.ndarray | None = None,
@@ -436,9 +469,12 @@ def curves_from_mask_v2(
     out = []
     total_pts = 0
     for _, poly in scored_tracks[:MAX_CURVES]:
+        poly = cap_part_length(poly)
         n_pts = sum(1 for pt in poly if pt is not None)
-        if total_pts + n_pts > MAX_POINTS:
-            break
+        if n_pts < 2 or total_pts + n_pts > MAX_POINTS:
+            if total_pts + n_pts > MAX_POINTS:
+                break
+            continue
         out.append(poly)
         total_pts += n_pts
     return out

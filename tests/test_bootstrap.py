@@ -88,3 +88,19 @@ def test_gaussian_centerline_and_junction_targets():
     # Crossing at (100, 100) has junction peak 1.0; outside zone (5, 5) is strictly masked to 0
     assert abs(float(tg[1, 100, 100]) - 1.0) < 1e-5
     assert float(zm[0, 5, 5]) == 0.0
+
+
+def test_cap_part_length_splits_overlong_curve():
+    from src import curve_pq
+    from src.tracker import cap_part_length
+
+    # ~2,550,000 px continuous zig-zag polyline within valid coordinate bounds (< MAX_COORD=1M)
+    poly = [[100 if i % 2 == 0 else 1600, i * 2] for i in range(1701)]
+    capped = cap_part_length(poly, max_len=1_500_000.0)
+    assert None in capped
+    # Every `None`-separated continuous sub-part has <= 1,500,000 px and passes official validation
+    parsed = curve_pq._parse_curves([capped], curve_pq.ParticipantVisibleError, "overlong_test")
+    assert len(parsed) == 1 and len(parsed[0]) == 2
+    for arr in parsed[0]:
+        seg_len = float(np.hypot(np.diff(arr[:, 0]), np.diff(arr[:, 1])).sum())
+        assert seg_len <= 1_500_000.0
