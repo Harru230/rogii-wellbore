@@ -4,8 +4,9 @@
 #     sharing `(ys, xs)` across baseline and tracker_v2 variants.
 #   - Zero `(H, W, 3)` white dummy array allocations; `int16` 4x-strided ink check (< 5 MB instead of 10 GB float64).
 #   - `multiprocessing.Pool(2, maxtasksperchild=4)` + `gc.collect()` prevents worker heap growth on 100k-px wells.
-import gc, json, multiprocessing as mp, os, sys, time
+import gc, json, os, sys, time
 import cv2
+cv2.setNumThreads(1)
 import numpy as np
 import pandas as pd
 from PIL import Image
@@ -626,11 +627,11 @@ if __name__ == "__main__":
 
     tasks = [(str(r.id), r.curves, r.zone, b12_masks, b12_imgs) for r in sol.itertuples(index=False)]
     rows = []
-    with mp.Pool(processes=2, maxtasksperchild=4) as pool:
-        for idx, res in enumerate(pool.imap(process_one_well, tasks), 1):
-            rows.append(res)
-            if idx % 10 == 0 or idx == len(tasks):
-                print(f"[{idx}/{len(tasks)}] wells processed ({time.time()-t0:.1f}s), last={res['wid']} ({res['H']}x{res['W']})", flush=True)
+    for idx, t_item in enumerate(tasks, 1):
+        res = process_one_well(t_item)
+        rows.append(res)
+        if idx == 1 or idx % 5 == 0 or idx == len(tasks):
+            print(f"[{idx}/{len(tasks)}] wells processed ({time.time()-t0:.1f}s), last={res['wid']} ({res['H']}x{res['W']})", flush=True)
 
     lines = []
     def emit(s=""):
@@ -649,11 +650,10 @@ if __name__ == "__main__":
     emit("-" * 118)
     for sk in stage_keys:
         sub = pd.DataFrame({"id": [r["wid"] for r in rows], "curves": [r["preds"][sk] for r in rows]})
-        sc = float(metric.score(sol, sub, "id"))
-        pw = metric.score_per_well(sol, sub, "id")
+        pw = metric.score_per_well(sol, sub, "id", n_jobs=1)
         pw_map[sk] = pw
         bm = bootstrap_mean(pw)
-        emit(f"{sk:38s} | [b12-oracle] | train_curves_b12.csv | curve_pq | {sc:8.4f} | {bm['se']:7.4f} | [{bm['lo']:.4f}, {bm['hi']:.4f}]")
+        emit(f"{sk:38s} | [b12-oracle] | train_curves_b12.csv | curve_pq | {bm['mean']:8.4f} | {bm['se']:7.4f} | [{bm['lo']:.4f}, {bm['hi']:.4f}]")
 
     emit("\n=== 10,000x PAIRED WELL-LEVEL BOOTSTRAP COMPARISONS ([b12-oracle]) ===")
     for label, ref_k, cand_k in [

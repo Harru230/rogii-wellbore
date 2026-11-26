@@ -7,11 +7,12 @@
 #       1) Fixed a-priori threshold (`[b12-oof]` / `[nested]`) + 10,000x well-level bootstrap
 #       2) Nested 2-half threshold selection (`30 tune -> 30 eval` swapped, `[nested]`) measuring selective annotation (`spurious` vs `missed` by per-curve confidence `mean_prob`)
 #   - Submission: Tiled multi-GPU inference across all 1,000 test wells -> validated `submission.csv.zip`.
-import copy, gc, json, multiprocessing as mp, os, sys, time, zipfile, zlib
+import copy, gc, json, os, sys, time, zipfile, zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
+cv2.setNumThreads(1)
 import numpy as np
 import pandas as pd
 from PIL import Image
@@ -468,8 +469,8 @@ def _cpu_trace_worker(args):
 
 if __name__ == "__main__":
     t_global = time.time()
-    # Fork CPU workers BEFORE importing PyTorch/CUDA (AGENTS.md gotcha #2)
-    pool = mp.Pool(processes=min(4, os.cpu_count() or 2), maxtasksperchild=12)
+    # Use GIL-releasing ThreadPoolExecutor (PIL/OpenCV/NumPy/skimage/cKDTree release GIL; zero fork/CUDA/ZMQ deadlocks!)
+    cpu_pool = ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 2))
 
     train_jobs = []
     for b_idx in range(1, 12):
@@ -575,7 +576,7 @@ if __name__ == "__main__":
         ep_loss, ep_steps = 0.0, 0
         for c0 in range(0, len(order_w), WELL_CHUNK):
             sub_jobs = [(*train_jobs[i], ep * 100 + c0) for i in order_w[c0:c0 + WELL_CHUNK]]
-            sampled = pool.map(worker_sample_well, sub_jobs)
+            sampled = list(cpu_pool.map(worker_sample_well, sub_jobs))
             Xc = np.concatenate([s[0] for s in sampled], axis=0)
             Tc = np.concatenate([s[1] for s in sampled], axis=0)
             Zc = np.concatenate([s[2] for s in sampled], axis=0)
@@ -658,11 +659,11 @@ if __name__ == "__main__":
             ch = paths[c0:c0 + step]
             futs = [gpu_execs[i % len(devices)].submit(predict_well_npz, p, i % len(devices)) for i, p in enumerate(ch)]
             for pp, rp in waiting:
-                res_map[pp] = rp.get()
-            waiting = [(pc, pool.apply_async(_cpu_trace_worker, ((pc, f.result()),))) for pc, f in zip(ch, futs)]
+                res_map[pp] = rp.result()
+            waiting = [(pc, cpu_pool.submit(_cpu_trace_worker, (pc, f.result()))) for pc, f in zip(ch, futs)]
             print(f"  inferred {c0 + len(ch)}/{len(paths)}", flush=True)
         for pp, rp in waiting:
-            res_map[pp] = rp.get()
+            res_map[pp] = rp.result()
         return [res_map[p] for p in paths]
 
     # 1. Held-out `b12` validation + Selective Annotation Confidence Audit
@@ -677,7 +678,7 @@ if __name__ == "__main__":
     print("\n=== [b12] SELECTIVE ANNOTATION CONFIDENCE SWEEP (file=train_curves_b12.csv) ===", flush=True)
     for cf in cand_confs:
         sub_cf = pd.DataFrame({"id": sol["id"], "curves": [format_curves_at_conf(sc_l, cf) for sc_l in val_scored]})
-        pw = metric.score_per_well(sol, sub_cf, "id")
+        pw = metric.score_per_well(sol, sub_cf, "id", n_jobs=1)
         pw_by_conf[cf] = pw
         vals = np.array([v for v in pw.values() if v is not None], dtype=np.float64)
         n_pred_mean = np.mean([len(json.loads(c)) for c in sub_cf["curves"]])
@@ -713,5 +714,5 @@ if __name__ == "__main__":
         metric._parse_curves(r.curves, metric.ParticipantVisibleError, f"well {r.id}")
     with zipfile.ZipFile("/kaggle/working/submission.csv.zip", "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("submission.csv", sub.to_csv(index=False))
-    pool.close(); pool.join()
+    cpu_pool.shutdown(wait=True)
     print(f"DONE in {(time.time()-t_global)/60:.1f} min -> /kaggle/working/submission.csv.zip", flush=True)
