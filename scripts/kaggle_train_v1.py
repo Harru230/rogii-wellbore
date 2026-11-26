@@ -1,11 +1,11 @@
-# Self-contained Kaggle 2x T4 (32 GB VRAM) Phase 1 Pipeline:
+# Self-contained Kaggle GPU (16 GB P100 / 2x T4) Phase 1 Pipeline:
 #   - Architecture: `resnet34d.ra2_in1k` (Apache-2.0) + Stride-1/2 Full-Res UNet + `x/W` CoordConv
 #   - Targets: 1px CSV -> Gaussian centerline (sigma=1.5), Gaussian junction (sigma=2.5), (cos 2theta, sin 2theta)
-#   - Training: All 11 batches `b01..b11` (660 wells) streamed in 40-well RAM chunks (`< 6 GB` CPU RAM),
+#   - Training: All 11 batches `b01..b11` (660 wells) streamed in 24-well RAM chunks (`< 8 GB` CPU RAM),
 #     native 1:1 scale strips (`768 x 1536`), Zone-masked L2-Dice + weighted BCE + orientation loss.
 #   - Validation: Held-out `b12` (60 wells) scored by unmodified official `metric.py` with:
-#       1) Fixed a-priori threshold (`[b12-oof]` / `[nested]`) + 10,000x well-level bootstrap
-#       2) Nested 2-half threshold selection (`30 tune -> 30 eval` swapped, `[nested]`) measuring selective annotation (`spurious` vs `missed` by per-curve confidence `mean_prob`)
+#       1) Fixed a-priori threshold (`[b12-oof-apriori]`) + detailed pairs/missed/spurious breakdown
+#       2) Nested 2-half threshold selection (`30 tune -> 30 eval` swapped, `[nested]`) + 10,000x well-level bootstrap
 #   - Submission: Tiled multi-GPU inference across all 1,000 test wells -> validated `submission.csv.zip`.
 import copy, gc, json, os, sys, time, zipfile, zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -40,7 +40,7 @@ MAX_CURVES, MAX_POINTS, INF = 300, 4_800_000, 1e6
 CROP_H, CROP_W = 768, 1536
 CROPS_PER_WELL, POS_CROPS = 6, 5
 EPOCHS = 8
-BATCH_SIZE = 4  # 2 per T4 GPU on 2x T4 (32 GB total VRAM)
+WELL_CHUNK = 24
 LR = 8e-4
 SEED = 2026
 
@@ -469,8 +469,8 @@ def _cpu_trace_worker(args):
 
 if __name__ == "__main__":
     t_global = time.time()
-    # Use GIL-releasing ThreadPoolExecutor (PIL/OpenCV/NumPy/skimage/cKDTree release GIL; zero fork/CUDA/ZMQ deadlocks!)
-    cpu_pool = ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 2))
+    # Use GIL-releasing ThreadPoolExecutor with 2 workers so peak CPU RAM stays < 8 GB on 100k-px TIFFs
+    cpu_pool = ThreadPoolExecutor(max_workers=2)
 
     train_jobs = []
     for b_idx in range(1, 12):
@@ -558,17 +558,30 @@ if __name__ == "__main__":
         return (bce_c * z).sum() / z_sum + dice_c.mean() + 0.5 * (bce_j * z).sum() / z_sum + 0.3 * loss_d
 
     dev0 = "cuda:0" if torch.cuda.is_available() else "cpu"
+    if dev0 != "cpu":
+        torch.backends.cudnn.benchmark = True
     net = FullResTimmUNet("resnet34d", pretrained=True).to(dev0)
     n_gpus = torch.cuda.device_count()
     model = nn.DataParallel(net) if n_gpus > 1 else net
-    print(f"Initialized resnet34d FullResUNet on {n_gpus} GPU(s).", flush=True)
+    MICRO_BATCH = 2 * max(1, n_gpus)
+    GRAD_ACCUM = 2 if n_gpus <= 1 else 1
+    EFF_BATCH = MICRO_BATCH * GRAD_ACCUM
+    print(
+        f"Initialized resnet34d FullResUNet on {n_gpus} GPU(s) "
+        f"(micro_batch={MICRO_BATCH}, grad_accum={GRAD_ACCUM}, eff_batch={EFF_BATCH}).",
+        flush=True,
+    )
 
-    total_steps = EPOCHS * ((len(train_jobs) * CROPS_PER_WELL) // BATCH_SIZE)
+    steps_per_ep = sum(
+        (min(WELL_CHUNK, len(train_jobs) - c0) * CROPS_PER_WELL + EFF_BATCH - 1) // EFF_BATCH
+        for c0 in range(0, len(train_jobs), WELL_CHUNK)
+    )
+    total_steps = EPOCHS * max(1, steps_per_ep)
     opt = torch.optim.AdamW(net.parameters(), lr=LR, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=LR, total_steps=max(1, total_steps), pct_start=0.1)
     scaler = torch.amp.GradScaler("cuda", enabled=(dev0 != "cpu"))
+    sched_steps = 0
 
-    WELL_CHUNK = 40
     for ep in range(EPOCHS):
         model.train()
         ep_t0 = time.time()
@@ -582,8 +595,12 @@ if __name__ == "__main__":
             Zc = np.concatenate([s[2] for s in sampled], axis=0)
             del sampled
             perm = rng.permutation(len(Xc))
-            for s_idx in range(0, len(perm) - BATCH_SIZE + 1, BATCH_SIZE):
-                b_id = perm[s_idx:s_idx + BATCH_SIZE]
+            opt.zero_grad(set_to_none=True)
+            accum_cnt = 0
+            for s_idx in range(0, len(perm), MICRO_BATCH):
+                b_id = perm[s_idx:s_idx + MICRO_BATCH]
+                if n_gpus > 1 and len(b_id) < n_gpus:
+                    continue
                 x = torch.from_numpy(Xc[b_id]).to(dev0, non_blocking=True).permute(0, 3, 1, 2).float() / 255.0
                 tg = torch.from_numpy(Tc[b_id]).to(dev0, non_blocking=True)
                 zm = torch.from_numpy(Zc[b_id]).to(dev0, non_blocking=True)
@@ -593,12 +610,24 @@ if __name__ == "__main__":
                 with torch.autocast("cuda", dtype=torch.float16, enabled=(dev0 != "cpu")):
                     out = model(x)
                     loss = zone_loss(out, tg, zm)
-                opt.zero_grad(set_to_none=True)
-                scaler.scale(loss).backward()
+                ep_loss += float(loss.item()); ep_steps += 1
+                scaler.scale(loss / GRAD_ACCUM).backward()
+                accum_cnt += 1
+                if accum_cnt == GRAD_ACCUM:
+                    scaler.step(opt)
+                    scaler.update()
+                    opt.zero_grad(set_to_none=True)
+                    if sched_steps < total_steps:
+                        sched.step()
+                        sched_steps += 1
+                    accum_cnt = 0
+            if accum_cnt > 0:
                 scaler.step(opt)
                 scaler.update()
-                sched.step()
-                ep_loss += float(loss.item()); ep_steps += 1
+                opt.zero_grad(set_to_none=True)
+                if sched_steps < total_steps:
+                    sched.step()
+                    sched_steps += 1
             del Xc, Tc, Zc
             gc.collect()
         torch.save({"arch": "resnet34d", "epoch": ep, "model": net.state_dict()}, "/kaggle/working/resnet34d_v1.pt")
@@ -626,8 +655,8 @@ if __name__ == "__main__":
         ov = 64
         th, tw = CROP_H - 2 * ov, CROP_W - 2 * ov
         tiles = [(y, x) for y in range(0, H, th) for x in range(0, W, tw)]
-        for b0 in range(0, len(tiles), 4):
-            sel = tiles[b0:b0 + 4]
+        for b0 in range(0, len(tiles), 2):
+            sel = tiles[b0:b0 + 2]
             batch = np.full((len(sel), CROP_H, CROP_W, 4), 255, dtype=np.uint8)
             origins = []
             for j, (y, x) in enumerate(sel):
@@ -652,19 +681,25 @@ if __name__ == "__main__":
         np.savez(npz_p, prob=prob_out, junc=junc_out)
         return npz_p
 
-    def run_well_list(paths):
+    def run_well_list(paths, max_runtime_s=None):
         res_map, waiting = {}, []
-        step = max(4, len(devices) * 4)
+        step = max(2, len(devices) * 2)
+        stopped_early = False
         for c0 in range(0, len(paths), step):
+            if max_runtime_s is not None and (time.time() - t_global) > max_runtime_s:
+                print(f"Runtime guard triggered at {c0}/{len(paths)} wells ({(time.time()-t_global)/3600:.2f}h); flushing.", flush=True)
+                stopped_early = True
+                break
             ch = paths[c0:c0 + step]
             futs = [gpu_execs[i % len(devices)].submit(predict_well_npz, p, i % len(devices)) for i, p in enumerate(ch)]
             for pp, rp in waiting:
                 res_map[pp] = rp.result()
             waiting = [(pc, cpu_pool.submit(_cpu_trace_worker, (pc, f.result()))) for pc, f in zip(ch, futs)]
-            print(f"  inferred {c0 + len(ch)}/{len(paths)}", flush=True)
+            if c0 == 0 or (c0 + len(ch)) % 20 == 0 or (c0 + len(ch)) == len(paths):
+                print(f"  inferred {c0 + len(ch)}/{len(paths)} ({time.time()-t_global:.1f}s)", flush=True)
         for pp, rp in waiting:
             res_map[pp] = rp.result()
-        return [res_map[p] for p in paths]
+        return [res_map.get(p, []) if stopped_early else res_map[p] for p in paths]
 
     # 1. Held-out `b12` validation + Selective Annotation Confidence Audit
     b12_csv = find("train_curves_b12.csv")
@@ -675,15 +710,29 @@ if __name__ == "__main__":
 
     cand_confs = [0.28, 0.35, 0.42, 0.50, 0.58, 0.65]
     pw_by_conf = {}
-    print("\n=== [b12] SELECTIVE ANNOTATION CONFIDENCE SWEEP (file=train_curves_b12.csv) ===", flush=True)
+    report_lines = [
+        f"=== ROGII PHASE 1 TRAINING & [b12-oof] REPORT (arch=resnet34d, epochs={EPOCHS}, crops={CROPS_PER_WELL}/well, size={CROP_H}x{CROP_W}) ===",
+        f"Train wells: {len(train_jobs)} (b01..b11) | Val wells: {len(sol)} (b12, strictly held out)",
+        "\n=== [b12] SELECTIVE ANNOTATION CONFIDENCE SWEEP (file=train_curves_b12.csv, key=curve_pq) ===",
+        "conf   | tag                    | curve_pq | pairs/win | missed/win | spurious/win | pred_curves/well",
+        "-" * 96,
+    ]
+    for line in report_lines:
+        print(line, flush=True)
     for cf in cand_confs:
         sub_cf = pd.DataFrame({"id": sol["id"], "curves": [format_curves_at_conf(sc_l, cf) for sc_l in val_scored]})
-        pw = metric.score_per_well(sol, sub_cf, "id", n_jobs=1)
+        pw_det = metric.score_per_well(sol, sub_cf, "id", details=True, n_jobs=1)
+        pw = {k: (v[0] if v is not None else None) for k, v in pw_det.items()}
         pw_by_conf[cf] = pw
-        vals = np.array([v for v in pw.values() if v is not None], dtype=np.float64)
-        n_pred_mean = np.mean([len(json.loads(c)) for c in sub_cf["curves"]])
+        arr = np.array([v for v in pw_det.values() if v is not None], dtype=np.float64)
+        n_pred_mean = float(np.mean([len(json.loads(c)) for c in sub_cf["curves"]]))
         tag = "[b12-oof-apriori]" if abs(cf - 0.42) < 1e-6 else "[b12-in-sample-thresh]"
-        print(f"  conf>={cf:.2f} | {tag:22s} | curve_pq={vals.mean():.4f} | mean_pred_curves/well={n_pred_mean:.1f}", flush=True)
+        row_line = (
+            f">={cf:.2f} | {tag:22s} | {arr[:, 0].mean():8.4f} | {arr[:, 1].mean():9.2f} | "
+            f"{arr[:, 2].mean():10.2f} | {arr[:, 3].mean():12.2f} | {n_pred_mean:16.1f}"
+        )
+        print(row_line, flush=True)
+        report_lines.append(row_line)
 
     # Strictly nested 2-fold threshold selection on `b12` (30 -> 30 swapped, Solar Know-How Section 2)
     ids_all = list(sol["id"])
@@ -694,20 +743,25 @@ if __name__ == "__main__":
     nv = np.array([v for v in nested_pw.values() if v is not None], dtype=np.float64)
     boot_m = nv[rng.integers(0, len(nv), size=(10_000, len(nv)))].mean(axis=1)
     lo, hi = np.percentile(boot_m, [2.5, 97.5])
-    print(
+    nested_line = (
         f"\n=== STRICT [nested] [b12-oof] SCORE (file=train_curves_b12.csv, key=curve_pq) ===\n"
-        f"  curve_pq = {nv.mean():.4f} (SE={boot_m.std(ddof=1):.4f}, 95% CI=[{lo:.4f}, {hi:.4f}], chosen_confs=({best_for_a:.2f}, {best_for_b:.2f}))",
-        flush=True,
+        f"  curve_pq = {nv.mean():.4f} (SE={boot_m.std(ddof=1):.4f}, 95% CI=[{lo:.4f}, {hi:.4f}], chosen_confs=({best_for_a:.2f}, {best_for_b:.2f}))"
     )
+    print(nested_line, flush=True)
+    report_lines.append(nested_line)
 
-    # Choose final threshold on full `b12` for test submission
+    # Choose final threshold on full `b12` for test submission and write report BEFORE long test loop
     best_conf = max(cand_confs, key=lambda cf: np.mean([v for v in pw_by_conf[cf].values() if v is not None]))
-    print(f"Selected test submission min_conf={best_conf:.2f}; running 1,000 test wells...", flush=True)
+    sel_line = f"Selected test submission min_conf={best_conf:.2f}; elapsed={(time.time()-t_global)/60:.1f} min -> running 1,000 test wells..."
+    print(sel_line, flush=True)
+    report_lines.append(sel_line)
+    with open("/kaggle/working/train_v1_report.txt", "w", encoding="utf-8") as rf:
+        rf.write("\n".join(report_lines) + "\n")
 
     sample = pd.read_csv(find("sample_submission.csv"), dtype={"id": str})
     t_dirs = [find("test_images_01"), find("test_images_02")]
     t_paths = sorted(os.path.join(d, f) for d in t_dirs for f in os.listdir(d) if f.endswith(".tif"))
-    test_scored = run_well_list(t_paths)
+    test_scored = run_well_list(t_paths, max_runtime_s=10.5 * 3600)
     pred_map = {Path(p).stem: format_curves_at_conf(sc_l, best_conf) for p, sc_l in zip(t_paths, test_scored)}
     sub = pd.DataFrame({"id": sample["id"], "curves": [pred_map.get(i, "[]") for i in sample["id"]]})
     for r in sub.itertuples(index=False):
