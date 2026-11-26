@@ -53,3 +53,21 @@ Run: `adamppal/rogii-b12-audit-v4` (`2535.0s`, Kaggle CPU, unmodified official `
 1. `if both_junc and len(ordered) <= 65: continue` deleted real 15–65 px inter-crossing segments in densely woven log curves.
 2. `junc_radius = 3` + 24px tangent chord (`_fit_outward_tangent`) failed on high-frequency oscillating curves (`dx/dy >> 1`), while downward-only Stage-1 `p_end -> p_start` matching rejected horizontal/upward crossings.
 - **Fix:** Replace `tracker_v2` with Directed Depth-Sweep Horizontal-Run Reeb Graph + Bounded Flow-Multiplicity Shared-Stem Contraction (`src/tracker_reeb.py`, `curves_from_mask_reeb`).
+
+
+## Real `[b12-oracle]` Reeb Graph v4 Benchmark (`n=60` wells of `415`, `train_curves_b12.csv`)
+
+Run: `adamppal/rogii-b12-reeb-v4` (`978.8s`, Kaggle CPU, unmodified official `metric.py`, `10,000x` well-level bootstrap, seed=`2026`). Source log: `work/kaggle_out/rogii-b12-reeb-v4/b12_reeb_summary.txt`.
+
+| Stage | Tag | Source & Key | Curve-PQ | Boot SE | 95% CI | Notes |
+|---|---|---|---|---|---|---|
+| `0_png_baseline_rgb` | `[b12-oracle]` | `train_curves_b12.csv` / `curve_pq` | `0.6365` | `0.0348` | `[0.5676, 0.7042]` | Official baseline (`mean=7.04s`, `median=5.29s/well`) |
+| `1_png_reeb_gray` | `[b12-oracle]` | `train_curves_b12.csv` / `curve_pq` | `0.7840` | `0.0322` | `[0.7199, 0.8453]` | `delta = +0.1474` vs baseline (`P=1.0000`) |
+| `2_png_reeb_rgb_stem0` | `[b12-oracle]` | `train_curves_b12.csv` / `curve_pq` | `0.7851` | `0.0338` | `[0.7171, 0.8491]` | `delta = +0.1486` vs baseline (`P=1.0000`) |
+| `3_png_reeb_rgb_stem80` | `[b12-oracle]` | `train_curves_b12.csv` / `curve_pq` | `0.8126` | `0.0309` | `[0.7505, 0.8696]` | `+0.1761` vs baseline (`P=1.0000`), `median=1.94s/well` (`2.7x` faster) |
+| `4_png_reeb_rgb_stem200` | `[b12-oracle]` | `train_curves_b12.csv` / `curve_pq` | `0.8213` | `0.0297` | `[0.7613, 0.8764]` | **`+0.1848` vs baseline (`P=1.0000`)**; `stem200 vs stem80: +0.0087` (`P=1.0000`) |
+| `5_w1_reeb_rgb_stem80` | `[b12-oracle]` | `train_curves_b12.csv` / `curve_pq` | `0.8574` | `0.0249` | `[0.8070, 0.9037]` | `+0.2044` vs `w=1` baseline (`0.6530`) |
+| `6_w5_reeb_rgb_stem80` | `[b12-oracle]` | `train_curves_b12.csv` / `curve_pq` | `0.7621` | `0.0340` | `[0.6936, 0.8270]` | `+0.2107` vs `w=5` baseline (`0.5514`) |
+
+- **Paired bootstrap highlights:** `stem80 vs stem0` (`+0.0275, SE=0.0049, P=1.0000`), `stem200 vs stem80` (`+0.0087, SE=0.0021, P=1.0000`), `stem80_rgb vs gray` (`+0.0287, SE=0.0095, P=0.9996`).
+- **Error analysis (`3_png_reeb_rgb_stem80` vs baseline):** Only **3 of 60** wells regressed (`fecd1620`: `0.5230 -> 0.3406`, `n_gt=9, n_reeb=55`; `fde67e61`: `0.7048 -> 0.6175`, `n_gt=6, n_reeb=21`; `fe2dbcbc`: `0.8260 -> 0.7679`, `n_gt=1, n_reeb=29`) — all 3 due to over-fragmentation, whereas top gains reached `+0.8008` (`f0c0bbef`), `+0.6582` (`f7056751`), and `+0.5726` (`fbad7388`).

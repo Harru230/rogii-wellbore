@@ -162,11 +162,11 @@ def _runs_to_polyline_and_meta(
 
     pts_list = []
     for k in range(L):
-        if rw[k] <= 6.0:
+        xm_prev = rxm[k - 1] if k > 0 else rxm[0]
+        xm_next = rxm[k + 1] if k + 1 < L else rxm[-1]
+        if rw[k] <= 6.0 or (rw[k] <= 18.0 and abs(xm_next - xm_prev) <= 4.0):
             pts_list.append([rxm[k], ry[k]])
         else:
-            xm_prev = rxm[k - 1] if k > 0 else rxm[0]
-            xm_next = rxm[k + 1] if k + 1 < L else rxm[-1]
             if xm_prev <= xm_next:
                 pts_list.append([rx0[k], ry[k]])
                 pts_list.append([rx1[k], ry[k]])
@@ -196,10 +196,19 @@ def _runs_to_polyline_and_meta(
         dy_a = max(0.5, float(pts[-1, 1] - pts[0, 1]))
         vx_bot = float(np.clip((pts[-1, 0] - pts[0, 0]) / dy_a, -40.0, 40.0))
 
-    # Sample foreground RGB strictly from clean interior runs away from junction zones
+    # Sample foreground RGB strictly from clean interior runs away from junction zones & thick overlap wedges
     if image is not None:
+        med_w = float(np.median(rw))
         skip_t = 2 if (has_top_zone and L > 6) else 0
+        if has_top_zone and L > 12:
+            lim_t = min(50, L - 6)
+            while skip_t < lim_t and rw[skip_t] > med_w + 1.5:
+                skip_t += 1
         skip_b = 2 if (has_bot_zone and L > 6) else 0
+        if has_bot_zone and L > 12:
+            lim_b = min(50, L - skip_t - 6)
+            while skip_b < lim_b and rw[L - 1 - skip_b] > med_w + 1.5:
+                skip_b += 1
         clean_runs = runs[skip_t:L - skip_b if skip_b > 0 else L] or runs
 
         def _median_rgb(sel_runs: list[int]) -> np.ndarray:
@@ -286,24 +295,69 @@ def _build_zones_and_chains(
     return j_nodes, zone_of, n_zones, chains_runs, c_in_z, c_out_z, z_in, z_out
 
 
-def curves_from_mask_reeb(
-    mask: np.ndarray,
+def hysteresis_mask(prob_u8: np.ndarray, hi_thr: float, lo_thr: float | None = None) -> np.ndarray:
+    """Two-threshold hysteresis mask keeping 8-connected `>= lo_thr` components seeded by `>= hi_thr`."""
+    hi_u8 = int(round(hi_thr * 255))
+    hi_m = prob_u8 >= hi_u8
+    if lo_thr is None or lo_thr >= hi_thr:
+        return hi_m
+    if not hi_m.any():
+        return hi_m
+    lo_u8 = int(round(lo_thr * 255))
+    lo_m = prob_u8 >= lo_u8
+    r_idx = np.flatnonzero(lo_m.any(axis=1))
+    y0, y1 = int(r_idx[0]), int(r_idx[-1]) + 1
+    c_idx = np.flatnonzero(lo_m[y0:y1].any(axis=0))
+    x0, x1 = int(c_idx[0]), int(c_idx[-1]) + 1
+    n_cc, labels = cv2.connectedComponents(lo_m[y0:y1, x0:x1].astype(np.uint8), connectivity=8)
+    keep = np.zeros(n_cc, dtype=bool)
+    keep[labels[hi_m[y0:y1, x0:x1]]] = True
+    keep[0] = False
+    out = np.zeros(prob_u8.shape, dtype=bool)
+    out[y0:y1, x0:x1] = keep[labels]
+    return out
+
+
+def format_curves_at_conf(scored_list: list[tuple[float, float, list]], min_conf: float) -> list:
+    """Filter scored polylines by minimum centerline confidence and enforce competition limits."""
+    out = []
+    total_pts = 0
+    for conf, _, poly in scored_list:
+        if conf < min_conf:
+            continue
+        poly = cap_part_length(poly)
+        n_pts = sum(1 for pt in poly if pt is not None)
+        if n_pts < 2 or len(out) >= MAX_CURVES:
+            continue
+        if total_pts + n_pts > MAX_POINTS:
+            break
+        out.append(poly)
+        total_pts += n_pts
+    return out
+
+
+def _extract_reeb_core(
+    fg: np.ndarray,
     image: np.ndarray | None = None,
+    prob_u8: np.ndarray | None = None,
     absorb_h: int = 8,
     stub_h: int = 3,
-    max_stem_h: int = 80,
-    max_super_zone_h: int = 120,
-    max_hops: int = 3,
-    max_super_deg: int = 12,
+    max_stem_h: int = 200,
+    max_super_zone_h: int = 260,
+    max_hops: int = 4,
+    max_super_deg: int = 16,
+    enable_residual_caps: bool = True,
     vel_win: int = 8,
     max_zone_cost: float = 12.0,
     min_track_len: float = 80.0,
     gap_max: float = 1500.0,
+    gap_dx_base: float = 14.0,
+    gap_dx_slope: float = 0.06,
     col_max: float = 110.0,
     dp_tol: float = 1.0,
-) -> list:
-    """Extract continuous curves from binary `mask` via Directed Depth-Sweep Reeb Graph decomposition."""
-    fg = mask > 0
+    return_stats: dict | None = None,
+) -> list[tuple[float, float, list]]:
+    """Shared Reeb Graph core returning `[(mean_conf, total_arc, poly), ...]`."""
     run_y, run_x0, run_x1, row_ptr, y_min, H_sub = _extract_runs(fg)
     n_runs = len(run_y)
     if n_runs < 10:
@@ -421,6 +475,14 @@ def curves_from_mask_reeb(
             has_top_zone=(in_z >= 0), has_bot_zone=(out_z >= 0),
             vel_win=vel_win, image=image,
         )
+        if prob_u8 is not None:
+            ym = run_y[runs]
+            xm = (run_x0[runs] + run_x1[runs]) >> 1
+            conf_sum = float(prob_u8[ym, xm].astype(np.float64).sum()) / 255.0
+            n_px = len(runs)
+        else:
+            conf_sum = float(len(runs))
+            n_px = len(runs)
         a_id = len(arcs)
         arcs.append({
             "pts": pts,
@@ -428,6 +490,7 @@ def curves_from_mask_reeb(
             "vx_top": vx_t, "vx_bot": vx_b,
             "ang_top": float(np.arctan(vx_t)), "ang_bot": float(np.arctan(vx_b)),
             "col_top": col_t, "col_bot": col_b, "col_all": col_a,
+            "conf_sum": conf_sum, "n_px": n_px,
             "in_z": in_z, "out_z": out_z,
         })
         if out_z >= 0:
@@ -504,6 +567,51 @@ def curves_from_mask_reeb(
                 a_id, b_id = in_list[r_i], out_list[c_i]
                 next_arc[a_id] = b_id
                 prev_arc[b_id] = a_id
+
+        if enable_residual_caps:
+            unmatched_in = [a for a in in_list if a not in next_arc]
+            if len(unmatched_in) >= 2:
+                cap_cands = []
+                for idx0 in range(len(unmatched_in)):
+                    a0 = unmatched_in[idx0]
+                    for idx1 in range(idx0 + 1, len(unmatched_in)):
+                        a1 = unmatched_in[idx1]
+                        dx_cap = abs(float(arcs[a0]["pts"][-1, 0] - arcs[a1]["pts"][-1, 0]))
+                        if dx_cap > 90.0:
+                            continue
+                        cd_cap = float(np.linalg.norm(arcs[a0]["col_bot"] - arcs[a1]["col_bot"])) if image is not None else 0.0
+                        if image is not None and cd_cap > 95.0:
+                            continue
+                        cap_cands.append((dx_cap + 0.5 * cd_cap, a0, a1))
+                cap_cands.sort()
+                used_res = set()
+                for _, a0, a1 in cap_cands:
+                    if a0 not in used_res and a1 not in used_res:
+                        used_res.add(a0)
+                        used_res.add(a1)
+                        same_side_caps.append((zid, 0, a0, a1))
+
+            unmatched_out = [b for b in out_list if b not in prev_arc]
+            if len(unmatched_out) >= 2:
+                cap_cands = []
+                for idx0 in range(len(unmatched_out)):
+                    b0 = unmatched_out[idx0]
+                    for idx1 in range(idx0 + 1, len(unmatched_out)):
+                        b1 = unmatched_out[idx1]
+                        dx_cap = abs(float(arcs[b0]["pts"][0, 0] - arcs[b1]["pts"][0, 0]))
+                        if dx_cap > 90.0:
+                            continue
+                        cd_cap = float(np.linalg.norm(arcs[b0]["col_top"] - arcs[b1]["col_top"])) if image is not None else 0.0
+                        if image is not None and cd_cap > 95.0:
+                            continue
+                        cap_cands.append((dx_cap + 0.5 * cd_cap, b0, b1))
+                cap_cands.sort()
+                used_res = set()
+                for _, b0, b1 in cap_cands:
+                    if b0 not in used_res and b1 not in used_res:
+                        used_res.add(b0)
+                        used_res.add(b1)
+                        same_side_caps.append((zid, 1, b0, b1))
 
     def _zone_bridge_pts(zid: int, p_start: np.ndarray, p_end: np.ndarray) -> np.ndarray | None:
         y_a = int(np.rint(p_start[1]))
@@ -588,14 +696,17 @@ def curves_from_mask_reeb(
             "pts": cat_pts,
             "arc": _arc_length(cat_pts),
             "col": np.mean(col_blocks, axis=0),
+            "conf_sum": sum(arcs[a_id]["conf_sum"] for a_id in seq),
+            "n_px": sum(arcs[a_id]["n_px"] for a_id in seq),
             "head_arc": seq[0],
             "tail_arc": seq[-1],
         })
         arc_to_sc[seq[0]] = sc_idx
         arc_to_sc[seq[-1]] = sc_idx
 
-    # Optional U / ^ cap merging when exact 2 same-side arcs terminate at a cap zone
+    # Generalized U / ^ cap merging across pure cap zones and residual unmatched turnaround pairs
     merged_alive = [True] * len(super_curves)
+    caps_merged = 0
     for zid, is_top_cap, a0, a1 in same_side_caps:
         s0 = arc_to_sc.get(a0, -1)
         s1 = arc_to_sc.get(a1, -1)
@@ -603,37 +714,63 @@ def curves_from_mask_reeb(
             continue
         c0 = super_curves[s0]
         c1 = super_curves[s1]
-        if is_top_cap == 1 and c0["head_arc"] == a0 and c1["head_arc"] == a1:
-            row_dict = zone_row_runs[zid] if 0 <= zid < len(zone_row_runs) else {}
-            cap_pts = []
-            if row_dict:
-                y_cap = min(row_dict.keys())
-                r_cap = row_dict[y_cap][0]
-                cap_pts.append([0.5 * (run_x0[r_cap] + run_x1[r_cap]), float(y_cap)])
-            mid = [c0["pts"][::-1]] + ([np.asarray(cap_pts, dtype=np.float64)] if cap_pts else []) + [c1["pts"]]
-            comb = np.concatenate(mid, axis=0)
-            c0["pts"] = comb
-            c0["arc"] = _arc_length(comb)
-            c0["col"] = 0.5 * (c0["col"] + c1["col"])
-            merged_alive[s1] = False
-        elif is_top_cap == 0 and c0["tail_arc"] == a0 and c1["tail_arc"] == a1:
-            row_dict = zone_row_runs[zid] if 0 <= zid < len(zone_row_runs) else {}
-            cap_pts = []
-            if row_dict:
-                y_cap = max(row_dict.keys())
-                r_cap = row_dict[y_cap][0]
-                cap_pts.append([0.5 * (run_x0[r_cap] + run_x1[r_cap]), float(y_cap)])
-            mid = [c0["pts"]] + ([np.asarray(cap_pts, dtype=np.float64)] if cap_pts else []) + [c1["pts"][::-1]]
-            comb = np.concatenate(mid, axis=0)
-            c0["pts"] = comb
-            c0["arc"] = _arc_length(comb)
-            c0["col"] = 0.5 * (c0["col"] + c1["col"])
-            merged_alive[s1] = False
+        if a0 not in (c0["head_arc"], c0["tail_arc"]) or a1 not in (c1["head_arc"], c1["tail_arc"]):
+            continue
+        a0_at_head = (c0["head_arc"] != c0["tail_arc"] and a0 == c0["head_arc"]) or (
+            c0["head_arc"] == c0["tail_arc"] and is_top_cap == 1
+        )
+        a1_at_tail = (c1["head_arc"] != c1["tail_arc"] and a1 == c1["tail_arc"]) or (
+            c1["head_arc"] == c1["tail_arc"] and is_top_cap == 0
+        )
+        if a0_at_head:
+            pts0 = c0["pts"][::-1]
+            new_head = c0["tail_arc"]
+        else:
+            pts0 = c0["pts"]
+            new_head = c0["head_arc"]
+        if a1_at_tail:
+            pts1 = c1["pts"][::-1]
+            new_tail = c1["head_arc"]
+        else:
+            pts1 = c1["pts"]
+            new_tail = c1["tail_arc"]
+
+        row_dict = zone_row_runs[zid] if 0 <= zid < len(zone_row_runs) else {}
+        cap_pts = []
+        if row_dict:
+            y_cap = min(row_dict.keys()) if is_top_cap == 1 else max(row_dict.keys())
+            x_mid = 0.5 * (float(pts0[-1, 0]) + float(pts1[0, 0]))
+            r_cap = min(row_dict[y_cap], key=lambda r: abs(0.5 * (run_x0[r] + run_x1[r]) - x_mid))
+            cap_pts.append([min(max(x_mid, float(run_x0[r_cap])), float(run_x1[r_cap])), float(y_cap)])
+        mid = [pts0] + ([np.asarray(cap_pts, dtype=np.float64)] if cap_pts else []) + [pts1]
+        comb = np.concatenate(mid, axis=0)
+        c0["pts"] = comb
+        c0["arc"] = _arc_length(comb)
+        c0["col"] = 0.5 * (c0["col"] + c1["col"])
+        c0["conf_sum"] += c1["conf_sum"]
+        c0["n_px"] += c1["n_px"]
+        c0["head_arc"] = new_head
+        c0["tail_arc"] = new_tail
+        arc_to_sc[new_head] = s0
+        arc_to_sc[new_tail] = s0
+        merged_alive[s1] = False
+        caps_merged += 1
 
     active_sc = [sc for idx, sc in enumerate(super_curves) if merged_alive[idx]]
 
     # Post-pass: baseline-compatible vertical/dashed gap linking + DP simplification + 1.5M length guard
     n_sc = len(active_sc)
+    if return_stats is not None:
+        return_stats.update({
+            "n_zones": int(n_zones),
+            "n_arcs": int(len(arcs)),
+            "n_matched": int(len(next_arc)),
+            "n_unmatched_in": int(sum(1 for z in range(n_zones) for a in zone_in.get(z, []) if a not in next_arc)),
+            "n_unmatched_out": int(sum(1 for z in range(n_zones) for b in zone_out.get(z, []) if b not in prev_arc)),
+            "n_caps_cand": int(len(same_side_caps)),
+            "n_caps_merged": int(caps_merged),
+            "n_sc_after_stitch": int(n_sc),
+        })
     if n_sc == 0:
         return []
     for sc in active_sc:
@@ -669,7 +806,7 @@ def curves_from_mask_reeb(
             gap = np.maximum(ty[js] - by[i], 0.0)
             dx = np.abs(tx[js] - bx[i])
             cd = np.linalg.norm(cols[js] - cols[i], axis=1)
-            ok = (dx <= 14.0 + 0.06 * gap) & (image is None or cd <= col_max)
+            ok = (dx <= gap_dx_base + gap_dx_slope * gap) & (image is None or cd <= col_max)
             for j, g_, d_, c_ in zip(js[ok].tolist(), gap[ok].tolist(), dx[ok].tolist(), cd[ok].tolist()):
                 cand.append((d_ + 0.05 * g_ + 0.3 * c_, i, int(j)))
         cand.sort()
@@ -701,6 +838,9 @@ def curves_from_mask_reeb(
         total_arc = sum(active_sc[k]["arc"] for k in seq)
         if total_arc < min_track_len:
             continue
+        conf_sum = sum(active_sc[k]["conf_sum"] for k in seq)
+        n_px = sum(active_sc[k]["n_px"] for k in seq)
+        mean_conf = conf_sum / max(1, n_px) if prob_u8 is not None else 1.0
         poly = []
         for idx_s, k in enumerate(seq):
             if idx_s > 0:
@@ -709,15 +849,75 @@ def curves_from_mask_reeb(
             poly.extend(np.rint(simp).astype(int).tolist())
         poly = cap_part_length(poly)
         if sum(1 for pt in poly if pt is not None) >= 2:
-            scored_tracks.append((total_arc, poly))
+            scored_tracks.append((mean_conf, total_arc, poly))
 
-    scored_tracks.sort(key=lambda t: -t[0])
+    if prob_u8 is not None:
+        scored_tracks.sort(key=lambda t: -(t[0] * np.log1p(t[1])))
+    else:
+        scored_tracks.sort(key=lambda t: -t[1])
+    return scored_tracks
+
+
+def curves_from_mask_reeb(
+    mask: np.ndarray,
+    image: np.ndarray | None = None,
+    absorb_h: int = 8,
+    stub_h: int = 3,
+    max_stem_h: int = 200,
+    max_super_zone_h: int = 260,
+    max_hops: int = 4,
+    max_super_deg: int = 16,
+    enable_residual_caps: bool = True,
+    vel_win: int = 8,
+    max_zone_cost: float = 12.0,
+    min_track_len: float = 80.0,
+    gap_max: float = 1500.0,
+    gap_dx_base: float = 14.0,
+    gap_dx_slope: float = 0.06,
+    col_max: float = 110.0,
+    dp_tol: float = 1.0,
+    return_stats: dict | None = None,
+) -> list:
+    """Extract continuous curves from binary `mask` via Directed Depth-Sweep Reeb Graph decomposition."""
+    scored_tracks = _extract_reeb_core(
+        mask > 0,
+        image=image,
+        prob_u8=None,
+        absorb_h=absorb_h,
+        stub_h=stub_h,
+        max_stem_h=max_stem_h,
+        max_super_zone_h=max_super_zone_h,
+        max_hops=max_hops,
+        max_super_deg=max_super_deg,
+        enable_residual_caps=enable_residual_caps,
+        vel_win=vel_win,
+        max_zone_cost=max_zone_cost,
+        min_track_len=min_track_len,
+        gap_max=gap_max,
+        gap_dx_base=gap_dx_base,
+        gap_dx_slope=gap_dx_slope,
+        col_max=col_max,
+        dp_tol=dp_tol,
+        return_stats=return_stats,
+    )
     out = []
     total_pts = 0
-    for _, poly in scored_tracks[:MAX_CURVES]:
+    for _, _, poly in scored_tracks[:MAX_CURVES]:
         n_pts = sum(1 for pt in poly if pt is not None)
         if total_pts + n_pts > MAX_POINTS:
             break
         out.append(poly)
         total_pts += n_pts
     return out
+
+
+def extract_scored_curves_reeb(
+    prob_u8: np.ndarray,
+    image: np.ndarray | None = None,
+    pixel_thresh: float = 0.32,
+    lo_thresh: float | None = 0.20,
+    **reeb_kwargs,
+) -> list[tuple[float, float, list]]:
+    """Extract confidence-scored curves `[(mean_conf, total_arc, poly), ...]` from uint8 probability map."""
+    fg = hysteresis_mask(prob_u8, hi_thr=pixel_thresh, lo_thr=lo_thresh)
+    return _extract_reeb_core(fg, image=image, prob_u8=prob_u8, **reeb_kwargs)

@@ -7,7 +7,12 @@ import numpy as np
 from src.baseline_post import curves_from_mask, rasterize_curves
 from src.curve_pq import score_well
 from src.tracker import curves_from_mask_v2
-from src.tracker_reeb import curves_from_mask_reeb
+from src.tracker_reeb import (
+    curves_from_mask_reeb,
+    extract_scored_curves_reeb,
+    format_curves_at_conf,
+    hysteresis_mask,
+)
 from src.tracker_v3 import curves_from_mask_v3
 
 
@@ -134,3 +139,69 @@ def test_reeb_resolves_3curve_sequential_shared_stem():
     pred = curves_from_mask_reeb(mask > 0, rgb, max_stem_h=240, max_super_zone_h=280)
     pq = float(score_well(_to_parts(gt), _to_parts(pred), zone))
     assert pq > 0.95, f"Expected Reeb 3-curve shared-stem Curve-PQ > 0.95, got {pq:.4f}"
+
+
+def test_hysteresis_mask_recovers_faint_bridge_without_isolated_noise():
+    """Hysteresis must reconnect a faint bridge on a strong curve while dropping isolated faint noise."""
+    prob_u8 = np.zeros((400, 300), dtype=np.uint8)
+    prob_u8[40:180, 120:123] = int(round(0.85 * 255))
+    prob_u8[180:215, 120:123] = int(round(0.26 * 255))
+    prob_u8[215:360, 120:123] = int(round(0.85 * 255))
+    prob_u8[120:180, 220:225] = int(round(0.28 * 255))
+
+    fg = hysteresis_mask(prob_u8, hi_thr=0.40, lo_thr=0.22)
+    assert fg[100, 121] and fg[195, 121] and fg[300, 121], "Expected bridged curve pixels to stay connected"
+    assert not fg[150, 222], "Expected isolated faint noise blob to be discarded"
+
+
+def test_extract_scored_curves_reeb_ranks_true_curves_above_spurious_faint_curves():
+    """Confidence ranking should separate true high-prob crossing curves from faint spurious predictions."""
+    H, W = 1000, 520
+    c1 = [[140.0 + 0.28 * (y - 50), float(y)] for y in range(50, 950, 20)]
+    c2 = [[380.0 - 0.28 * (y - 50), float(y)] for y in range(50, 950, 20)]
+    c_spurious = [[450.0, float(y)] for y in range(80, 900, 20)]
+    gt = [c1, c2]
+    zone = np.array([[40.0, 20.0, 490.0, 980.0]])
+
+    prob_u8 = np.zeros((H, W), dtype=np.uint8)
+    rgb = np.full((H, W, 3), 252, dtype=np.uint8)
+    for curve, col, pval in (
+        (c1, (20, 20, 20), 0.88),
+        (c2, (30, 80, 210), 0.88),
+        (c_spurious, (120, 120, 120), 0.36),
+    ):
+        arr = np.rint(np.array(curve)).astype(np.int32).reshape(-1, 1, 2)
+        cv2.polylines(prob_u8, [arr], False, int(round(pval * 255)), thickness=3, lineType=cv2.LINE_8)
+        cv2.polylines(rgb, [arr], False, col, thickness=3, lineType=cv2.LINE_8)
+
+    scored = extract_scored_curves_reeb(prob_u8, image=rgb, pixel_thresh=0.32, lo_thresh=0.20)
+    assert len(scored) == 3, f"Expected 3 extracted tracks, got {len(scored)}"
+    confs = sorted([c for c, _, _ in scored], reverse=True)
+    assert confs[0] > 0.75 and confs[1] > 0.75 and confs[2] < 0.50, f"Unexpected confidences: {confs}"
+
+    filtered = format_curves_at_conf(scored, min_conf=0.55)
+    pq = float(score_well(_to_parts(gt), _to_parts(filtered), zone))
+    assert pq > 0.96, f"Expected filtered Reeb Curve-PQ > 0.96, got {pq:.4f}"
+
+
+def test_reeb_resolves_u_turn_touching_crossing_curve():
+    """U-turn peak tangent-touching a vertical crossing curve (Z has in=3, out=1) must pair residual cap."""
+    H, W = 1000, 500
+    c_vert = [[250.0, float(y)] for y in range(40, 960, 10)]
+    c_u = (
+        [[250.0 - 0.15 * (500.0 - y), float(y)] for y in range(40, 501, 10)]
+        + [[250.0 + 0.15 * (500.0 - y), float(y)] for y in range(500, 39, -10)]
+    )
+    gt = [c_vert, c_u]
+    zone = np.array([[40.0, 20.0, 460.0, 980.0]])
+
+    mask = np.zeros((H, W), dtype=np.uint8)
+    rgb = np.full((H, W, 3), 252, dtype=np.uint8)
+    for curve, col in ((c_vert, (20, 20, 20)), (c_u, (30, 80, 210))):
+        arr = np.rint(np.array(curve)).astype(np.int32).reshape(-1, 1, 2)
+        cv2.polylines(mask, [arr], False, 1, thickness=3, lineType=cv2.LINE_8)
+        cv2.polylines(rgb, [arr], False, col, thickness=3, lineType=cv2.LINE_8)
+
+    pred = curves_from_mask_reeb(mask > 0, rgb, enable_residual_caps=True)
+    pq = float(score_well(_to_parts(gt), _to_parts(pred), zone))
+    assert pq > 0.96, f"Expected Reeb residual U-cap Curve-PQ > 0.96, got {pq:.4f}"
