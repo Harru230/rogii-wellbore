@@ -49,16 +49,19 @@ REEB_MAX_SUPER_H = 1500
 REEB_MAX_HOPS = 8
 REEB_MAX_SUPER_DEG = 28
 REEB_RESIDUAL_CAPS = True
+REEB_GAP_MAX = 2500.0
+REEB_GAP_DX_BASE = 20.0
+REEB_GAP_DX_SLOPE = 0.08
 
 MASK_CONFIGS = [
-    (0.36, 0.20, False),
-    (0.48, 0.30, False),
-    (0.55, None, False),
-    (0.36, 0.20, True),
-    (0.48, 0.30, True),
-    (0.58, None, True),
+    (0.36, 0.20, False),  # a-priori baseline hysteresis (~6px wide)
+    (0.45, 0.28, False),  # medium hysteresis (~4.5px)
+    (0.52, 0.36, False),  # tight hysteresis (~3.8px)
+    (0.50, None, False),  # single threshold (~4.0px, no lo-contour fattening)
+    (0.60, None, False),  # crisp single threshold (~3.2px, PNG-like thickness)
+    (0.70, None, False),  # razor-crisp single threshold (~2.4px)
 ]
-CAND_CONFS = [0.32, 0.42, 0.52, 0.62, 0.70]
+CAND_CONFS = [0.32, 0.44, 0.56, 0.68, 0.78]
 
 
 def find(name, root="/kaggle/input"):
@@ -555,9 +558,9 @@ def _extract_reeb_core(
     vel_win: int = 8,
     max_zone_cost: float = 12.0,
     min_track_len: float = 120.0,
-    gap_max: float = 1500.0,
-    gap_dx_base: float = 14.0,
-    gap_dx_slope: float = 0.06,
+    gap_max: float = REEB_GAP_MAX,
+    gap_dx_base: float = REEB_GAP_DX_BASE,
+    gap_dx_slope: float = REEB_GAP_DX_SLOPE,
     col_max: float = 110.0,
     dp_tol: float = 1.0,
 ) -> list[tuple[float, float, list]]:
@@ -1158,7 +1161,7 @@ if __name__ == "__main__":
     val_pool.join()
 
     report_lines = [
-        f"=== ROGII PHASE 2 TRAINING REPORT (arch={BACKBONE}, EMA={EMA_DECAY}, epochs={EPOCHS}, wells/ep={ep_n}/{len(train_jobs)}, 2x V-flip TTA, stem={REEB_MAX_STEM_H}) ===",
+        f"=== ROGII PHASE 2 TRAINING REPORT (arch={BACKBONE}, EMA={EMA_DECAY}, epochs={EPOCHS}, wells/ep={ep_n}/{len(train_jobs)}, 2x V-flip TTA, stem={REEB_MAX_STEM_H}, wg={int(REEB_GAP_MAX)}) ===",
         "\ncfg                  | conf | tag                    | curve_pq | pairs/win | missed/win | spurious/win",
         "-" * 100,
     ]
@@ -1176,7 +1179,7 @@ if __name__ == "__main__":
             grid_det[(cfg, cf)] = det
             grid_pw[(cfg, cf)] = {k: (v[0] if v is not None else None) for k, v in det.items()}
             arr = np.array([v for v in det.values() if v is not None], dtype=np.float64)
-            tag = "[b12-oof-apriori]" if (cfg == (0.36, 0.20, False) and abs(cf - 0.42) < 1e-6) else "[b12-in-sample]"
+            tag = "[b12-oof-apriori]" if (cfg == (0.36, 0.20, False) and abs(cf - 0.44) < 1e-6) else "[b12-in-sample]"
             report_lines.append(
                 f"{cfg_lbl:20s} | {cf:.2f} | {tag:22s} | {arr[:,0].mean():8.4f} | {arr[:,1].mean():9.2f} | {arr[:,2].mean():10.2f} | {arr[:,3].mean():12.2f}"
             )

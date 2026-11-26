@@ -29,23 +29,26 @@ from skimage.morphology import skeletonize
 
 Image.MAX_IMAGE_PIXELS = None
 
-# Tunable Reeb parameters (`rogii-b12-reeb-v6` winner)
+# Tunable Reeb parameters (`rogii-b12-reeb-v7` winner: stem1200 + widegap)
 REEB_MAX_STEM_H = 1200
 REEB_MAX_SUPER_H = 1500
 REEB_MAX_HOPS = 8
 REEB_MAX_SUPER_DEG = 28
 REEB_RESIDUAL_CAPS = True
+REEB_GAP_MAX = 2500.0
+REEB_GAP_DX_BASE = 20.0
+REEB_GAP_DX_SLOPE = 0.08
 USE_VFLIP_TTA = True
 
 MASK_CONFIGS = [
-    (0.36, 0.20, False),  # a-priori baseline hysteresis (raw)
-    (0.48, 0.30, False),  # tighter hysteresis (raw)
-    (0.55, None, False),  # crisp single-threshold ~3.2px (raw)
-    (0.36, 0.20, True),   # hysteresis + 1px skeletonize -> Reeb
-    (0.48, 0.30, True),   # tighter hysteresis + 1px skeletonize -> Reeb
-    (0.58, None, True),   # crisp single-threshold + 1px skeletonize -> Reeb
+    (0.36, 0.20, False),  # a-priori baseline hysteresis (~6px wide)
+    (0.45, 0.28, False),  # medium hysteresis (~4.5px)
+    (0.52, 0.36, False),  # tight hysteresis (~3.8px)
+    (0.50, None, False),  # single threshold (~4.0px, no lo-contour fattening)
+    (0.60, None, False),  # crisp single threshold (~3.2px, PNG-like thickness)
+    (0.70, None, False),  # razor-crisp single threshold (~2.4px)
 ]
-CAND_CONFS = [0.32, 0.42, 0.52, 0.62, 0.70]
+CAND_CONFS = [0.32, 0.44, 0.56, 0.68, 0.78]
 
 CROP_H, CROP_W = 768, 1792
 VAL_LIMIT = 80
@@ -555,9 +558,9 @@ def _extract_reeb_core(
     vel_win: int = 8,
     max_zone_cost: float = 12.0,
     min_track_len: float = 120.0,
-    gap_max: float = 1500.0,
-    gap_dx_base: float = 14.0,
-    gap_dx_slope: float = 0.06,
+    gap_max: float = REEB_GAP_MAX,
+    gap_dx_base: float = REEB_GAP_DX_BASE,
+    gap_dx_slope: float = REEB_GAP_DX_SLOPE,
     col_max: float = 110.0,
     dp_tol: float = 1.0,
 ) -> list[tuple[float, float, list]]:
@@ -1183,7 +1186,7 @@ if __name__ == "__main__":
 
     b_m, b_se, b_lo, b_hi = _boot(base_pw)
     report_lines = [
-        f"=== ROGII PHASE 1 INFER v1 + REEB REPORT (ckpt={ckpt_path}, stem={REEB_MAX_STEM_H}, caps={REEB_RESIDUAL_CAPS}, VFLIP_TTA={USE_VFLIP_TTA}) ===",
+        f"=== ROGII PHASE 1 INFER v1 + REEB REPORT (ckpt={ckpt_path}, stem={REEB_MAX_STEM_H}, wg={int(REEB_GAP_MAX)}, caps={REEB_RESIDUAL_CAPS}, VFLIP_TTA={USE_VFLIP_TTA}) ===",
         f"Baseline on resnet34d prob (thr=0.32) [b12-oof-apriori]: curve_pq={b_m:.4f} (SE={b_se:.4f}, CI=[{b_lo:.4f}, {b_hi:.4f}], "
         f"pairs={base_arr[:,1].mean():.2f}, missed={base_arr[:,2].mean():.2f}, spurious={base_arr[:,3].mean():.2f})",
         "\n=== REEB GRID OVER `(hi_thr, lo_thr, pre_thin) x min_conf` ON HELD-OUT `b12` (`n=80`) ===",
@@ -1207,7 +1210,7 @@ if __name__ == "__main__":
             grid_det[(cfg, cf)] = det
             grid_pw[(cfg, cf)] = {k: (v[0] if v is not None else None) for k, v in det.items()}
             arr = np.array([v for v in det.values() if v is not None], dtype=np.float64)
-            tag = "[b12-oof-apriori]" if (cfg == (0.36, 0.20, False) and abs(cf - 0.42) < 1e-6) else "[b12-in-sample]"
+            tag = "[b12-oof-apriori]" if (cfg == (0.36, 0.20, False) and abs(cf - 0.44) < 1e-6) else "[b12-in-sample]"
             line = f"{cfg_lbl:20s} | {cf:.2f} | {tag:22s} | {arr[:,0].mean():8.4f} | {arr[:,1].mean():9.2f} | {arr[:,2].mean():10.2f} | {arr[:,3].mean():12.2f}"
             print(line, flush=True)
             report_lines.append(line)

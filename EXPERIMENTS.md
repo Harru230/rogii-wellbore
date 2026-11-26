@@ -115,3 +115,22 @@ Run: `adamppal/rogii-b12-reeb-v6` (`622.8s`, Kaggle CPU, unmodified official `me
   2. `fde67e61` (`15439x1720, n_gt=6`): `0.6175` (`v4`) -> **`0.8358`** (`stem1200`, beating baseline `0.7048`; `missed=0.0`, `n_pred=11`).
   3. `fe2dbcbc` (`71996x1275, n_gt=1`): `0.7679` -> **`0.7876`** (`widegap`, `n_zones=0`, `missed=0.0`).
 
+
+## Real `[b12-oracle]` Reeb Graph v7 Pre-Thinning Experiment (`n=60` wells of `415`, `train_curves_b12.csv`)
+
+Run: `adamppal/rogii-b12-reeb-v7-thin` (`590.4s`, Kaggle CPU, unmodified official `metric.py`, `10,000x` well-level bootstrap, seed=`2026`). Source log: `work/kaggle_out/rogii-b12-reeb-v7-thin/b12_reeb_v7_summary.txt`.
+
+| Stage | Tag | Curve-PQ | Boot SE | 95% CI | Pairs/well | Missed/well | Spurious/well | Notes |
+|---|---|---:|---:|---|---:|---:|---:|---|
+| `0_png_v6_stem1200_wg` | `[b12-oracle]` | **`0.8488`** | `0.0257` | `[0.7971, 0.8968]` | `3.36` | `0.89` | `0.97` | **New all-time PNG best**, `+0.2123` vs official baseline `0.6365`, `mean=2.31s`, `median=1.33s/well`, `0` cycles |
+| `1_png_skel_stem1200_wg_s3` | `[b12-oracle]` | `0.8340` | `0.0226` | `[0.7889, 0.8762]` | `3.56` | `0.70` | `1.03` | `delta=-0.0148` (`SE=0.0095`, `CI=[-0.0340, +0.0030]`, `P=0.0517`) vs raw |
+| `2_png_skel_stem1200_wg_s6` | `[b12-oracle]` | `0.8377` | `0.0223` | `[0.7927, 0.8790]` | `3.55` | `0.70` | `0.97` | `delta=-0.0112` (`SE=0.0077`, `CI=[-0.0265, +0.0036]`, `P=0.0725`) vs raw |
+| `3_w5_raw_stem1200_wg` | `[b12-oracle]` | `0.7845` | `0.0318` | `[0.7219, 0.8456]` | `2.82` | `1.43` | `1.12` | `+0.0224` over `v4` `w=5` (`0.7621`) |
+| `4_w5_skel_stem1200_wg_s3` | `[b12-oracle]` | `0.6484` | `0.0350` | `[0.5775, 0.7151]` | `2.98` | `1.28` | `3.33` | `delta=-0.1361` (`SE=0.0361`, `CI=[-0.2111, -0.0693]`, `P=0.0000`) vs raw `w=5` |
+| `5_w5_skel_stem1200_wg_s6` | `[b12-oracle]` | `0.7070` | `0.0313` | `[0.6422, 0.7653]` | `3.05` | `1.21` | `1.84` | `delta=-0.0774` (`SE=0.0292`, `CI=[-0.1386, -0.0248]`, `P=0.0017`) vs raw `w=5` |
+
+- **Root cause & decision:**
+  - Zhang-Suen / Lee `skeletonize` injects dense corner spurs and staircase branch points on quantized/thick turns (`fe2dbcbc` jumped `0 -> 235` zones; a synthetic single `w=5` jittered curve shattered into `141` endpoints / `5` fragments vs `1` clean track on raw Reeb) AND strips stroke width (`rw=0`), disabling `_runs_to_polyline_and_meta` wedge-skipping RGB protection.
+  - **Decision:** Adopt `stem1200 + widegap` (`0.8488` PNG, `0` cycles, `median=1.33s/well`) as default; drop `pre_thin=True` from CNN inference/val sweeps and control stroke thickness directly via higher raw probability thresholds (`0.50`–`0.70`) on continuous `sigma=1.5` probability maps.
+
+
