@@ -16,3 +16,40 @@ Tags follow `SOLAR_KNOWHOW.md`:
 | 2026-11-25 | Real Oracle — Combined baseline w=5 | `scripts/kaggle_b12_oracle.py` | `b12` (30 wells) `[b12-oracle]` | `train_curves_b12.csv` / `curve_pq` | `0.6055` | Thick 5px mask loses extra `-0.0860` vs w=1 (`0.6915`) |
 | 2026-11-25 | Real Oracle — Official PNG baseline (white) | `scripts/kaggle_b12_oracle.py` | `b12` (30 wells) `[b12-oracle]` | `train_curves_b12.csv` / `curve_pq` | `0.6769` | Actual `train_masks_b12/*.png` (median stroke width 2.74x w=1) |
 | 2026-11-25 | Real Oracle — Official PNG baseline (RGB) | `scripts/kaggle_b12_oracle.py` | `b12` (30 wells) `[b12-oracle]` | `train_curves_b12.csv` / `curve_pq` | `0.6765` | Real RGB image gives 0 gain when crossings are merged first |
+
+
+## Real `[b12-oracle]` Day 1-2 Audit (`n=60` wells of `415`, `train_curves_b12.csv`)
+
+Run: `adamppal/rogii-b12-audit-v4` (`2535.0s`, Kaggle CPU, unmodified official `metric.py`, `10,000x` well-level bootstrap, seed=`2026`). Source log: `work/kaggle_out/b12_audit_summary.txt`.
+
+- **Canvas geometry (`n=60`):** `H` median=`65,016`, max=`180,632` | `W` median=`1,654`, max=`3,647`.
+- **Wrap-around jump steps (`|dx| >= 150, |dy| <= 30`):** `joined_no_null = 7,149` | `across_null = 27`.
+  - Official PNG mask has ink at jump midpoint: **`7,149 / 7,149 (100.0%)`**.
+  - Raw `.tif` scan has dark/colored ink (`min(R,G,B) < 180`) at jump midpoint: **`6,272 / 7,149 (87.7%)`**.
+- **Critical submission discovery:** GT on `well fb39fad0` has a wiggly continuous curve exceeding `MAX_CURVE_LENGTH = 2,000,000 px`, triggering `ParticipantVisibleError: curve 2 is too long` even on `0_gt_identity` until guarded by `cap_part_length(..., 1_500_000.0)`.
+
+| Stage | Tag | Source & Key | Curve-PQ | Boot SE | 95% CI | Notes |
+|---|---|---|---|---|---|---|
+| `0_gt_identity` | `[b12-oracle]` | `train_curves_b12.csv` / `curve_pq` | `1.0000` | `0.0000` | `[1.0000, 1.0000]` | With `cap_part_length` (`1.5M` split) |
+| `1_break_null_gaps_sorted` | `[b12-oracle]` | `train_curves_b12.csv` / `curve_pq` | `0.9132` | `0.0174` | `[0.8767, 0.9450]` | Length-sorted before `[:300]`; `-0.0868` vs GT |
+| `2a_jumps_replaced_by_null` | `[b12-oracle]` | `train_curves_b12.csv` / `curve_pq` | `0.9843` | `0.0033` | `[0.9773, 0.9901]` | Only `-0.0157` if jumps emit `null` |
+| `2b_jumps_split_sorted` | `[b12-oracle]` | `train_curves_b12.csv` / `curve_pq` | `0.8085` | `0.0276` | `[0.7520, 0.8604]` | Splitting jumps into separate curves loses `-0.1915` |
+| `4_comb_baseline_w1` | `[b12-oracle]` | `train_curves_b12.csv` / `curve_pq` | `0.6530` | `0.0353` | `[0.5831, 0.7204]` | Pure junction merging on 1px GT mask |
+| `5_comb_tracker_v2_rgb_w1` | `[b12-oracle]` | `train_curves_b12.csv` / `curve_pq` | `0.3931` | `0.0385` | `[0.3191, 0.4698]` | FAILED (`delta = -0.2599`, `P=0.0000`) |
+| `6_comb_baseline_w5` | `[b12-oracle]` | `train_curves_b12.csv` / `curve_pq` | `0.5514` | `0.0353` | `[0.4827, 0.6204]` | Thick 5px baseline reference |
+| `7_comb_tracker_v2_rgb_w5` | `[b12-oracle]` | `train_curves_b12.csv` / `curve_pq` | `0.2821` | `0.0323` | `[0.2210, 0.3463]` | FAILED (`delta = -0.2693`, `P=0.0000`) |
+| `8_official_png_baseline_rgb` | `[b12-oracle]` | `train_curves_b12.csv` / `curve_pq` | `0.6365` | `0.0348` | `[0.5676, 0.7042]` | Official baseline on `train_masks_b12/*.png` + RGB |
+| `9_official_png_tracker_v2_gray` | `[b12-oracle]` | `train_curves_b12.csv` / `curve_pq` | `0.3704` | `0.0372` | `[0.2990, 0.4441]` | `tracker_v2` gray on PNG |
+| `10_official_png_tracker_v2_rgb` | `[b12-oracle]` | `train_curves_b12.csv` / `curve_pq` | `0.3669` | `0.0366` | `[0.2970, 0.4399]` | `delta = -0.2696` vs `8_official_png_baseline_rgb` (`SE=0.0397`, `P=0.0000`) |
+| `11_official_png_tracker_v2_rgb_nojump` | `[b12-oracle]` | `train_curves_b12.csv` / `curve_pq` | `0.3655` | `0.0365` | `[0.2956, 0.4385]` | Jump links `ON` vs `OFF`: `+0.0014` (`P=0.9999`) |
+
+### Path B `zone` Predictability Verdict (`b12`, `n=60`)
+- `n_zones` per well ranges `1..12` (`{2: 15, 1: 12, 4: 11, 6: 11, 3: 9, 12: 1, 8: 1}`).
+- `zone` width coverage `< 0.70` in `25/60` wells (`min = 0.227`); height coverage `< 0.85` in `14/60` wells (`min = 0.466`).
+- Curve-like ink **outside vs inside `zone`** in the same `y`-band: **`median_ratio = 0.672`**, with `43/60` (`71.7%`) wells having `ratio > 0.40`.
+- Verified in `src/metric_native.rs` (`cut_window`) that `metric.py` clips predictions to `zone` before scoring `spurious`, so predictions outside `zone` incur zero penalty. **Decision:** Retire Path B (`zone` cropping at test time); keep `zone`-masked training loss under Path A.
+
+### Root Cause of `tracker_v2` Regression (`0.6365 -> 0.3669`)
+1. `if both_junc and len(ordered) <= 65: continue` deleted real 15–65 px inter-crossing segments in densely woven log curves.
+2. `junc_radius = 3` + 24px tangent chord (`_fit_outward_tangent`) failed on high-frequency oscillating curves (`dx/dy >> 1`), while downward-only Stage-1 `p_end -> p_start` matching rejected horizontal/upward crossings.
+- **Fix:** Replace `tracker_v2` with Directed Depth-Sweep Horizontal-Run Reeb Graph + Bounded Flow-Multiplicity Shared-Stem Contraction (`src/tracker_reeb.py`, `curves_from_mask_reeb`).
