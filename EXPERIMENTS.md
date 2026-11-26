@@ -71,3 +71,23 @@ Run: `adamppal/rogii-b12-reeb-v4` (`978.8s`, Kaggle CPU, unmodified official `me
 
 - **Paired bootstrap highlights:** `stem80 vs stem0` (`+0.0275, SE=0.0049, P=1.0000`), `stem200 vs stem80` (`+0.0087, SE=0.0021, P=1.0000`), `stem80_rgb vs gray` (`+0.0287, SE=0.0095, P=0.9996`).
 - **Error analysis (`3_png_reeb_rgb_stem80` vs baseline):** Only **3 of 60** wells regressed (`fecd1620`: `0.5230 -> 0.3406`, `n_gt=9, n_reeb=55`; `fde67e61`: `0.7048 -> 0.6175`, `n_gt=6, n_reeb=21`; `fe2dbcbc`: `0.8260 -> 0.7679`, `n_gt=1, n_reeb=29`) — all 3 due to over-fragmentation, whereas top gains reached `+0.8008` (`f0c0bbef`), `+0.6582` (`f7056751`), and `+0.5726` (`fbad7388`).
+
+
+## Real `[b12-oracle]` Reeb Graph v5 Ablation + Forensics (`n=60` wells of `415`, `train_curves_b12.csv`)
+
+Run: `adamppal/rogii-b12-reeb-v5` (`900.2s`, Kaggle CPU, unmodified official `metric.py`, `10,000x` well-level bootstrap, seed=`2026`). Source log: `work/kaggle_out/rogii-b12-reeb-v5/b12_reeb_v5_summary.txt`.
+
+| Stage | Tag | Curve-PQ | Boot SE | 95% CI | Pairs/well | Missed/well | Spurious/well | Notes |
+|---|---|---:|---:|---|---:|---:|---:|---|
+| `0_png_reeb_v5_stem200_nocap` | `[b12-oracle]` | `0.8246` | `0.0290` | `[0.7662, 0.8783]` | `3.21` | `1.05` | `1.36` | Wedge-skip RGB + anti-sawtooth gain over v4 (`0.8213`) |
+| `1_png_reeb_stem400_nocap` | `[b12-oracle]` | `0.8310` | `0.0278` | `[0.7744, 0.8827]` | `3.27` | `0.99` | `1.28` | `delta = +0.0063` vs stem200 (`P=1.0000`) |
+| `2_png_reeb_stem800_nocap` | `[b12-oracle]` | **`0.8335`** | `0.0277` | `[0.7776, 0.8853]` | `3.29` | `0.96` | `1.29` | **`+0.0089` vs stem200 (`P=0.9987`), `+0.1970` vs baseline `0.6365`** |
+| `3_png_reeb_stem400_caps` | `[b12-oracle]` | `0.8312` | `0.0278` | `[0.7748, 0.8828]` | `3.27` | `0.99` | `1.26` | Residual caps vs nocap (`+0.0002`, `P=0.9923`) |
+| `4_png_reeb_stem400_caps_min120` | `[b12-oracle]` | `0.8327` | `0.0276` | `[0.7770, 0.8839]` | `3.27` | `0.99` | `1.22` | `min_track_len=120` (`+0.0016` over stem400_caps, `P=1.0000`) |
+| `5_png_reeb_stem400_caps_widegap` | `[b12-oracle]` | `0.8320` | `0.0276` | `[0.7759, 0.8835]` | `3.27` | `0.99` | `1.24` | Wider dashed gap tolerance (`+0.0008`, `P=0.8091`) |
+| `6_w1_reeb_stem400_caps` | `[b12-oracle]` | `0.8697` | `0.0228` | `[0.8238, 0.9120]` | `3.74` | `0.51` | `1.22` | 1px rasterized GT reference (`2.01s` median on `stem800`) |
+
+- **Forensic breakthroughs:**
+  1. `fde67e61` jumped from `0.6549` (`stem200`) to **`0.8194`** (`stem800`, `missed 0.5 -> 0.0`, `n_pred 19 -> 12`).
+  2. `fe2dbcbc` has **`n_zones: 0`** (pure 96 dashed/gapped collinear arcs; `widegap` raised `0.7679 -> 0.7876`).
+  3. `fecd1620` exposed a **172-cycle backward-matching bug** (`n_arcs=1133, n_matched=1104`, yet `n_sc_after_stitch=201`) caused by `dy = max(1.0, pb[1] - pa[1])` clamping negative `pb[1] - pa[1]` inside tall super-zones to `dy = +1.0`. Fixed via `if a == b or pb[1] - pa[1] < -2.0: continue`.

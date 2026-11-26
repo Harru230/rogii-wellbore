@@ -342,14 +342,14 @@ def _extract_reeb_core(
     prob_u8: np.ndarray | None = None,
     absorb_h: int = 8,
     stub_h: int = 3,
-    max_stem_h: int = 200,
-    max_super_zone_h: int = 260,
-    max_hops: int = 4,
-    max_super_deg: int = 16,
+    max_stem_h: int = 800,
+    max_super_zone_h: int = 1000,
+    max_hops: int = 6,
+    max_super_deg: int = 24,
     enable_residual_caps: bool = True,
     vel_win: int = 8,
     max_zone_cost: float = 12.0,
-    min_track_len: float = 80.0,
+    min_track_len: float = 120.0,
     gap_max: float = 1500.0,
     gap_dx_base: float = 14.0,
     gap_dx_slope: float = 0.06,
@@ -537,8 +537,13 @@ def _extract_reeb_core(
             anga = arcs[a]["ang_bot"]
             cola = arcs[a]["col_bot"]
             for jj, b in enumerate(out_list):
+                if a == b:
+                    continue
                 pb = arcs[b]["pts"][0]
-                dy = max(1.0, float(pb[1] - pa[1]))
+                dy_raw = float(pb[1] - pa[1])
+                if dy_raw < -2.0:
+                    continue
+                dy = max(1.0, dy_raw)
                 dx_raw = abs(float(pb[0] - pa[0]))
                 col_diff = float(np.linalg.norm(cola - arcs[b]["col_top"])) if image is not None else 0.0
                 normal_ok = dx_raw <= max(200.0, 35.0 * dy)
@@ -769,6 +774,7 @@ def _extract_reeb_core(
             "n_unmatched_out": int(sum(1 for z in range(n_zones) for b in zone_out.get(z, []) if b not in prev_arc)),
             "n_caps_cand": int(len(same_side_caps)),
             "n_caps_merged": int(caps_merged),
+            "n_cycles": int(sum(1 for seq in stitched_seqs if next_arc.get(seq[-1]) == seq[0])),
             "n_sc_after_stitch": int(n_sc),
         })
     if n_sc == 0:
@@ -863,14 +869,14 @@ def curves_from_mask_reeb(
     image: np.ndarray | None = None,
     absorb_h: int = 8,
     stub_h: int = 3,
-    max_stem_h: int = 200,
-    max_super_zone_h: int = 260,
-    max_hops: int = 4,
-    max_super_deg: int = 16,
+    max_stem_h: int = 800,
+    max_super_zone_h: int = 1000,
+    max_hops: int = 6,
+    max_super_deg: int = 24,
     enable_residual_caps: bool = True,
     vel_win: int = 8,
     max_zone_cost: float = 12.0,
-    min_track_len: float = 80.0,
+    min_track_len: float = 120.0,
     gap_max: float = 1500.0,
     gap_dx_base: float = 14.0,
     gap_dx_slope: float = 0.06,

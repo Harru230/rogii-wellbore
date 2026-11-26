@@ -205,3 +205,28 @@ def test_reeb_resolves_u_turn_touching_crossing_curve():
     pred = curves_from_mask_reeb(mask > 0, rgb, enable_residual_caps=True)
     pq = float(score_well(_to_parts(gt), _to_parts(pred), zone))
     assert pq > 0.96, f"Expected Reeb residual U-cap Curve-PQ > 0.96, got {pq:.4f}"
+
+
+def test_reeb_no_backward_cycles_in_tall_super_zone():
+    """Tall super-zone (>250 px) containing multiple exits/entries must never form backward cycles."""
+    H, W = 900, 500
+    ys = np.arange(40.0, 860.0, 4.0)
+    # 3 colored curves forming a tall ~300px multi-junction super-zone (exits at y~300,550,650 and entries at y~150,200,450)
+    k1 = [[170.0 + (80.0 if 200 <= y <= 550 else (80.0 * (y - 140) / 60 if 140 < y < 200 else (80.0 * (610 - y) / 60 if 550 < y < 610 else 0.0))), float(y)] for y in ys]
+    k2 = [[330.0 - (80.0 if 450 <= y <= 650 else (80.0 * (y - 390) / 60 if 390 < y < 450 else (80.0 * (710 - y) / 60 if 650 < y < 710 else 0.0))), float(y)] for y in ys]
+    k3 = [[250.0 + (0.0 if 150 <= y <= 300 else (-75.0 * (150 - y) / 60 if 90 < y < 150 else (-75.0 if y <= 90 else (75.0 * (y - 300) / 60 if y < 360 else 75.0)))), float(y)] for y in ys]
+    gt = [k1, k2, k3]
+    zone = np.array([[40.0, 20.0, 460.0, 880.0]])
+
+    mask = np.zeros((H, W), dtype=np.uint8)
+    rgb = np.full((H, W, 3), 252, dtype=np.uint8)
+    for curve, col in ((k1, (200, 30, 30)), (k2, (30, 80, 210)), (k3, (20, 140, 40))):
+        arr = np.rint(np.array(curve)).astype(np.int32).reshape(-1, 1, 2)
+        cv2.polylines(mask, [arr], False, 1, thickness=3, lineType=cv2.LINE_8)
+        cv2.polylines(rgb, [arr], False, col, thickness=3, lineType=cv2.LINE_8)
+
+    stats = {}
+    pred = curves_from_mask_reeb(mask > 0, rgb, return_stats=stats)
+    assert stats["n_cycles"] == 0, f"Expected 0 cycles, got {stats}"
+    pq = float(score_well(_to_parts(gt), _to_parts(pred), zone))
+    assert pq > 0.95, f"Expected Curve-PQ > 0.95 in tall super-zone, got {pq:.4f} (stats={stats})"

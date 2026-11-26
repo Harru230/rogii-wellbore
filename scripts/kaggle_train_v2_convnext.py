@@ -42,10 +42,10 @@ EMA_DECAY = 0.998
 SEED = 2026
 
 MAX_CURVES, MAX_POINTS, INF = 300, 4_800_000, 1e6
-REEB_MAX_STEM_H = 200
-REEB_MAX_SUPER_H = 260
-REEB_MAX_HOPS = 4
-REEB_MAX_SUPER_DEG = 16
+REEB_MAX_STEM_H = 800
+REEB_MAX_SUPER_H = 1000
+REEB_MAX_HOPS = 6
+REEB_MAX_SUPER_DEG = 24
 REEB_RESIDUAL_CAPS = True
 
 
@@ -523,7 +523,7 @@ def extract_scored_curves_reeb(
     enable_residual_caps: bool = REEB_RESIDUAL_CAPS,
     vel_win: int = 8,
     max_zone_cost: float = 12.0,
-    min_track_len: float = 80.0,
+    min_track_len: float = 120.0,
     gap_max: float = 1500.0,
     gap_dx_base: float = 14.0,
     gap_dx_slope: float = 0.06,
@@ -682,8 +682,13 @@ def extract_scored_curves_reeb(
         for ii, a in enumerate(in_list):
             pa, vxa, anga, cola = arcs[a]["pts"][-1], arcs[a]["vx_bot"], arcs[a]["ang_bot"], arcs[a]["col_bot"]
             for jj, b in enumerate(out_list):
+                if a == b:
+                    continue
                 pb = arcs[b]["pts"][0]
-                dy = max(1.0, float(pb[1] - pa[1]))
+                dy_raw = float(pb[1] - pa[1])
+                if dy_raw < -2.0:
+                    continue
+                dy = max(1.0, dy_raw)
                 dx_raw = abs(float(pb[0] - pa[0]))
                 col_diff = float(np.linalg.norm(cola - arcs[b]["col_top"])) if image is not None else 0.0
                 if not (dx_raw <= max(200.0, 35.0 * dy) or (dx_raw <= 1600.0 and dy <= 35.0 and (image is None or col_diff <= 75.0))):
