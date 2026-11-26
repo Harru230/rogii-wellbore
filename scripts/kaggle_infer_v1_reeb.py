@@ -34,7 +34,7 @@ REEB_MAX_SUPER_H = 260
 REEB_MAX_HOPS = 4
 REEB_MAX_SUPER_DEG = 16
 REEB_RESIDUAL_CAPS = True
-USE_HFLIP_TTA = False
+USE_VFLIP_TTA = True
 
 CROP_H, CROP_W = 768, 1792
 VAL_LIMIT = 80
@@ -1033,7 +1033,7 @@ if __name__ == "__main__":
     nets = [copy.deepcopy(base_net).to(d).eval() for d in devices]
     for m in nets:
         assert not m.training
-    print(f"Loaded {ckpt_path} on {len(devices)} device(s): {devices} | HFLIP_TTA={USE_HFLIP_TTA}", flush=True)
+    print(f"Loaded {ckpt_path} on {len(devices)} device(s): {devices} | VFLIP_TTA={USE_VFLIP_TTA}", flush=True)
 
     @torch.no_grad()
     def predict_prob_u8(img_path: str, gpu_i: int) -> tuple[np.ndarray, np.ndarray]:
@@ -1060,9 +1060,9 @@ if __name__ == "__main__":
             t = torch.from_numpy(batch).to(d).permute(0, 3, 1, 2).float() / 255.0
             with torch.autocast("cuda", dtype=torch.float16, enabled=(d != "cpu")):
                 p = torch.sigmoid(m(t).float()[:, 0])
-                if USE_HFLIP_TTA:
-                    p_hf = torch.sigmoid(m(t.flip(3)).float()[:, 0]).flip(2)
-                    p = 0.5 * (p + p_hf)
+                if USE_VFLIP_TTA:
+                    p_vf = torch.sigmoid(m(t.flip(2)).float()[:, 0]).flip(1)
+                    p = 0.5 * (p + p_vf)
                 pc = (p * 255.0).round().byte().cpu().numpy()
             for j, (y, x) in enumerate(sel):
                 hh, ww = min(th, H - y), min(tw, W - x)
@@ -1129,7 +1129,7 @@ if __name__ == "__main__":
 
     b_m, b_se, b_lo, b_hi = _boot(base_pw)
     report_lines = [
-        f"=== ROGII PHASE 1 INFER v1 + REEB REPORT (ckpt={ckpt_path}, stem={REEB_MAX_STEM_H}, caps={REEB_RESIDUAL_CAPS}, HFLIP_TTA={USE_HFLIP_TTA}) ===",
+        f"=== ROGII PHASE 1 INFER v1 + REEB REPORT (ckpt={ckpt_path}, stem={REEB_MAX_STEM_H}, caps={REEB_RESIDUAL_CAPS}, VFLIP_TTA={USE_VFLIP_TTA}) ===",
         f"Baseline on resnet34d prob (thr=0.32) [b12-oof-apriori]: curve_pq={b_m:.4f} (SE={b_se:.4f}, CI=[{b_lo:.4f}, {b_hi:.4f}], "
         f"pairs={base_arr[:,1].mean():.2f}, missed={base_arr[:,2].mean():.2f}, spurious={base_arr[:,3].mean():.2f})",
         "\n=== REEB GRID OVER `(hi_thr, lo_thr) x min_conf` ON HELD-OUT `b12` (`n=80`) ===",
