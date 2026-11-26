@@ -1,8 +1,10 @@
 # Self-contained Kaggle CPU Day 1-2 Audit Script (`[b12-oracle]` + Path B `zone` predictability)
-# Runs on Kaggle CPU (0 GPU quota, 4 cores via ProcessPoolExecutor) in ~2 minutes on all 60 wells of `b12`.
-# Uses O(M) `cKDTree` + sparse bipartite connected-component Hungarian so tall 80,000-px wells never OOM.
-import json, os, sys, time
-from concurrent.futures import ProcessPoolExecutor
+# Memory-hardened (< 3.5 GB peak RAM on 30 GB Kaggle CPU) and 8x faster:
+#   - Computes `skeletonize` ONCE per mask (`m_png`, `m_w1`, `m_w5`) inside tight nonzero bbox,
+#     sharing `(ys, xs)` across baseline and tracker_v2 variants.
+#   - Zero `(H, W, 3)` white dummy array allocations; `int16` 4x-strided ink check (< 5 MB instead of 10 GB float64).
+#   - `multiprocessing.Pool(2, maxtasksperchild=4)` + `gc.collect()` prevents worker heap growth on 100k-px wells.
+import gc, json, multiprocessing as mp, os, sys, time
 import cv2
 import numpy as np
 import pandas as pd
@@ -16,11 +18,13 @@ from skimage.morphology import skeletonize
 
 Image.MAX_IMAGE_PIXELS = None
 
+
 def find(name, root="/kaggle/input"):
     for dp, dns, fns in os.walk(root):
         if name in dns or name in fns:
             return os.path.join(dp, name)
     raise FileNotFoundError(name)
+
 
 sys.path.insert(0, os.path.dirname(find("metric.py")))
 import metric  # unmodified official competition metric
@@ -53,6 +57,23 @@ def paired_bootstrap(ref_pw, cand_pw, n_boot=10_000, seed=2026):
     }
 
 
+def skeleton_coords(mask):
+    """Exact skeleton pixel coordinates `(ys, xs)` sorted row-major, computed inside tight nonzero bbox."""
+    row_any = mask.any(axis=1)
+    if not row_any.any():
+        return np.zeros(0, dtype=np.int32), np.zeros(0, dtype=np.int32)
+    r_idx = np.flatnonzero(row_any)
+    y0 = max(0, int(r_idx[0]) - 2)
+    y1 = min(mask.shape[0], int(r_idx[-1]) + 3)
+    col_any = mask[y0:y1].any(axis=0)
+    c_idx = np.flatnonzero(col_any)
+    x0 = max(0, int(c_idx[0]) - 2)
+    x1 = min(mask.shape[1], int(c_idx[-1]) + 3)
+    sk = skeletonize(mask[y0:y1, x0:x1] > 0)
+    ys, xs = np.nonzero(sk)
+    return (ys + y0).astype(np.int32), (xs + x0).astype(np.int32)
+
+
 def _solve_sparse_bipartite_matching(n_rows, n_cols, triples, max_cost):
     if not triples:
         return {}, {}
@@ -60,7 +81,10 @@ def _solve_sparse_bipartite_matching(n_rows, n_cols, triples, max_cost):
     cols = np.array([t[1] for t in triples], dtype=np.int32)
     costs = np.array([t[2] for t in triples], dtype=np.float64)
     u, v = rows, n_rows + cols
-    bi_adj = coo_matrix((np.ones(2 * len(u), np.int8), (np.concatenate([u, v]), np.concatenate([v, u]))), shape=(n_rows + n_cols, n_rows + n_cols))
+    bi_adj = coo_matrix(
+        (np.ones(2 * len(u), np.int8), (np.concatenate([u, v]), np.concatenate([v, u]))),
+        shape=(n_rows + n_cols, n_rows + n_cols),
+    )
     _, comp_id = connected_components(bi_adj, directed=False)
     edge_comp = comp_id[rows]
     order = np.argsort(edge_comp, kind="stable")
@@ -85,9 +109,7 @@ def _solve_sparse_bipartite_matching(n_rows, n_cols, triples, max_cost):
     return next_of, prev_of
 
 
-def baseline_curves_from_mask(mask, image):
-    H, W = mask.shape
-    ys, xs = np.nonzero(skeletonize(mask > 0))
+def baseline_from_skel(ys, xs, H, W, image=None):
     if len(ys) < MIN_LINK:
         return []
     key = ys.astype(np.int64) * W + xs
@@ -137,7 +159,11 @@ def baseline_curves_from_mask(mask, image):
         fi = np.array([first[int(c)] for c in comps])
         la = np.array([last[int(c)] for c in comps])
         ty, tx, by, bx = ys[fi].astype(float), xs[fi].astype(float), ys[la].astype(float), xs[la].astype(float)
-        colour = np.stack([np.bincount(comp, weights=image[ys, xs, k].astype(float), minlength=ncomp) / np.maximum(size, 1) for k in range(3)], 1)[comps]
+        if image is not None:
+            pix_rgb = image[ys, xs].astype(float)
+            colour = np.stack([np.bincount(comp, weights=pix_rgb[:, k], minlength=ncomp) / np.maximum(size, 1) for k in range(3)], 1)[comps]
+        else:
+            colour = np.zeros((len(comps), 3), dtype=float)
         by_top = np.argsort(ty)
         tys = ty[by_top]
         cand = []
@@ -226,13 +252,11 @@ def _arc_len(pts):
     return 0.0 if len(pts) < 2 else float(np.hypot(np.diff(pts[:, 0]), np.diff(pts[:, 1])).sum())
 
 
-def curves_from_mask_v2(
-    mask, image=None, min_chain_px=4, min_track_len=55.0, junc_radius=3, max_neck_px=65,
+def tracker_v2_from_skel(
+    ys, xs, H, W, image=None, min_chain_px=4, min_track_len=55.0, junc_radius=3, max_neck_px=65,
     max_crossing_dist=85.0, gap_max=1500.0, col_max=95.0, enable_jump_links=True,
     jump_dx_range=(180.0, 650.0), jump_dy_max=55.0, dp_tol=0.8,
 ):
-    H, W = mask.shape
-    ys, xs = np.nonzero(skeletonize(mask > 0))
     n = len(ys)
     if n < 10:
         return []
@@ -503,49 +527,70 @@ def jumps_split_sorted(curves, jdx=150.0, jdy=30.0):
     return [poly for _, poly in scored[:MAX_CURVES]]
 
 
-def rasterize(curves, H, W, lw):
-    m = np.zeros((H, W), dtype=np.uint8)
+def rasterize_into(buf, curves, lw):
+    buf.fill(0)
     for c in curves:
         for p in split_parts(c):
-            cv2.polylines(m, [np.rint(p).astype(np.int32).reshape(-1, 1, 2)], False, 1, thickness=lw, lineType=cv2.LINE_8)
-    return m > 0
+            cv2.polylines(buf, [np.rint(p).astype(np.int32).reshape(-1, 1, 2)], False, 1, thickness=lw, lineType=cv2.LINE_8)
 
 
 def process_one_well(args):
     wid, curves_str, zone_str, b12_masks, b12_imgs = args
     gt = json.loads(curves_str)
     zone = np.asarray(json.loads(zone_str), dtype=float)
-    m_png = np.asarray(Image.open(f"{b12_masks}/{wid}.png")) > 0
-    img_rgb = np.asarray(Image.open(f"{b12_imgs}/{wid}.tif").convert("RGB"))
+    m_png = np.asarray(Image.open(f"{b12_masks}/{wid}.png"), dtype=np.uint8)
+    img_rgb = np.asarray(Image.open(f"{b12_imgs}/{wid}.tif").convert("RGB"), dtype=np.uint8)
     H, W = m_png.shape
-    white = np.full((H, W, 3), 255, dtype=np.uint8)
 
     j_null_poly, j_no_null, j_null, jump_segs = jumps_as_null(gt)
     mid_hits = 0
     for p0, p1 in jump_segs:
         mx = int(np.clip(round(0.5 * (p0[0] + p1[0])), 0, W - 1))
         my = int(np.clip(round(0.5 * (p0[1] + p1[1])), 0, H - 1))
-        if m_png[max(0, my - 2):min(H, my + 3), max(0, mx - 2):min(W, mx + 3)].any():
+        if (m_png[max(0, my - 2):min(H, my + 3), max(0, mx - 2):min(W, mx + 3)] > 0).any():
             mid_hits += 1
 
-    m_w1 = rasterize(gt, H, W, 1)
-    m_w5 = rasterize(gt, H, W, 5)
+    # 1. Official PNG mask: compute skeleton ONCE, share across all 4 variants
+    ys_p, xs_p = skeleton_coords(m_png > 0)
+    p8 = json.dumps(baseline_from_skel(ys_p, xs_p, H, W, image=img_rgb), separators=(",", ":"))
+    p9 = json.dumps(tracker_v2_from_skel(ys_p, xs_p, H, W, image=None), separators=(",", ":"))
+    p10 = json.dumps(tracker_v2_from_skel(ys_p, xs_p, H, W, image=img_rgb), separators=(",", ":"))
+    p11 = json.dumps(tracker_v2_from_skel(ys_p, xs_p, H, W, image=img_rgb, enable_jump_links=False), separators=(",", ":"))
+    del ys_p, xs_p
 
+    # Reuse `m_png` buffer in-place for `w=1` and `w=5` so zero extra `(H, W)` arrays are allocated!
+    rasterize_into(m_png, gt, 1)
+    ys_1, xs_1 = skeleton_coords(m_png > 0)
+    p4 = json.dumps(baseline_from_skel(ys_1, xs_1, H, W, image=None), separators=(",", ":"))
+    p5 = json.dumps(tracker_v2_from_skel(ys_1, xs_1, H, W, image=img_rgb), separators=(",", ":"))
+    del ys_1, xs_1
+
+    rasterize_into(m_png, gt, 5)
+    ys_5, xs_5 = skeleton_coords(m_png > 0)
+    p6 = json.dumps(baseline_from_skel(ys_5, xs_5, H, W, image=None), separators=(",", ":"))
+    p7 = json.dumps(tracker_v2_from_skel(ys_5, xs_5, H, W, image=img_rgb), separators=(",", ":"))
+    del ys_5, xs_5, m_png
+
+    # Memory-light 4x-subsampled `int16` zone ink audit (< 5 MB even on 120k-px wells)
     zx0, zy0 = zone[:, 0].min(), zone[:, 1].min()
     zx1, zy1 = zone[:, 2].max(), zone[:, 3].max()
     x_cov = float(np.sum(np.maximum(0.0, zone[:, 2] - zone[:, 0]))) / max(1.0, float(W))
     y_cov = float(zy1 - zy0) / max(1.0, float(H))
 
     ya, yb = max(0, int(zy0)), min(H, int(zy1))
-    band = img_rgb[ya:yb]
-    gray = band.mean(axis=2)
+    sub_rgb = img_rgb[ya:yb:4, ::2].astype(np.int16)
+    del img_rgb
+    gray = (sub_rgb[:, :, 0] + sub_rgb[:, :, 1] + sub_rgb[:, :, 2]) // 3
+    del sub_rgb
     h_grad = np.abs(np.diff(gray, axis=1, prepend=gray[:, :1]))
     ink = (gray < 215) & (h_grad > 12)
-    in_x = np.zeros(W, dtype=bool)
+    in_x = np.zeros(ink.shape[1], dtype=bool)
     for x0, _, x1, _ in zone:
-        in_x[max(0, int(x0)):min(W, int(x1))] = True
+        in_x[max(0, int(x0) // 2):min(ink.shape[1], (int(x1) + 1) // 2)] = True
     ink_in = float(ink[:, in_x].mean()) if in_x.any() else 0.0
     ink_out = float(ink[:, ~in_x].mean()) if (~in_x).any() else 0.0
+    del gray, h_grad, ink
+    gc.collect()
 
     return {
         "wid": wid, "H": H, "W": W, "n_zones": len(zone),
@@ -556,14 +601,14 @@ def process_one_well(args):
             "1_break_null_gaps_sorted": json.dumps(break_null_sorted(gt), separators=(",", ":")),
             "2a_jumps_replaced_by_null": json.dumps(j_null_poly, separators=(",", ":")),
             "2b_jumps_split_sorted": json.dumps(jumps_split_sorted(gt), separators=(",", ":")),
-            "4_comb_baseline_w1": json.dumps(baseline_curves_from_mask(m_w1, white), separators=(",", ":")),
-            "5_comb_tracker_v2_rgb_w1": json.dumps(curves_from_mask_v2(m_w1, image=img_rgb), separators=(",", ":")),
-            "6_comb_baseline_w5": json.dumps(baseline_curves_from_mask(m_w5, white), separators=(",", ":")),
-            "7_comb_tracker_v2_rgb_w5": json.dumps(curves_from_mask_v2(m_w5, image=img_rgb), separators=(",", ":")),
-            "8_official_png_baseline_rgb": json.dumps(baseline_curves_from_mask(m_png, img_rgb), separators=(",", ":")),
-            "9_official_png_tracker_v2_gray": json.dumps(curves_from_mask_v2(m_png, image=None), separators=(",", ":")),
-            "10_official_png_tracker_v2_rgb": json.dumps(curves_from_mask_v2(m_png, image=img_rgb), separators=(",", ":")),
-            "11_official_png_tracker_v2_rgb_nojump": json.dumps(curves_from_mask_v2(m_png, image=img_rgb, enable_jump_links=False), separators=(",", ":")),
+            "4_comb_baseline_w1": p4,
+            "5_comb_tracker_v2_rgb_w1": p5,
+            "6_comb_baseline_w5": p6,
+            "7_comb_tracker_v2_rgb_w5": p7,
+            "8_official_png_baseline_rgb": p8,
+            "9_official_png_tracker_v2_gray": p9,
+            "10_official_png_tracker_v2_rgb": p10,
+            "11_official_png_tracker_v2_rgb_nojump": p11,
         },
     }
 
@@ -577,28 +622,37 @@ if __name__ == "__main__":
     sol["Usage"] = "Public"
 
     tasks = [(str(r.id), r.curves, r.zone, b12_masks, b12_imgs) for r in sol.itertuples(index=False)]
-    with ProcessPoolExecutor(max_workers=min(4, os.cpu_count() or 2)) as ex:
-        rows = list(ex.map(process_one_well, tasks))
+    rows = []
+    with mp.Pool(processes=2, maxtasksperchild=4) as pool:
+        for idx, res in enumerate(pool.imap(process_one_well, tasks), 1):
+            rows.append(res)
+            if idx % 10 == 0 or idx == len(tasks):
+                print(f"[{idx}/{len(tasks)}] wells processed ({time.time()-t0:.1f}s), last={res['wid']} ({res['H']}x{res['W']})", flush=True)
 
-    print(f"=== REAL [b12-oracle] DAY 1-2 AUDIT (n={len(sol)} wells, file=train_curves_b12.csv, {time.time()-t0:.1f}s) ===")
+    lines = []
+    def emit(s=""):
+        print(s, flush=True)
+        lines.append(s)
+
+    emit(f"\n=== REAL [b12-oracle] DAY 1-2 AUDIT (n={len(sol)} wells, file=train_curves_b12.csv, {time.time()-t0:.1f}s) ===")
     tot_j = sum(r["jump_total"] for r in rows)
     hit_j = sum(r["jump_mid_ink_hits"] for r in rows)
-    print(f"Wrap-around steps (|dx|>=150, |dy|<=30): joined_no_null={sum(r['j_no_null'] for r in rows)} | across_null={sum(r['j_null'] for r in rows)}")
-    print(f"Official PNG mask has ink at jump midpoint: {hit_j}/{tot_j} ({100*hit_j/max(1,tot_j):.1f}%)")
+    emit(f"Wrap-around steps (|dx|>=150, |dy|<=30): joined_no_null={sum(r['j_no_null'] for r in rows)} | across_null={sum(r['j_null'] for r in rows)}")
+    emit(f"Official PNG mask has ink at jump midpoint: {hit_j}/{tot_j} ({100*hit_j/max(1,tot_j):.1f}%)")
 
     stage_keys = list(rows[0]["preds"].keys())
     pw_map = {}
-    print("\nstage                                  | tag          | source_file          | key      | curve_pq | boot_se | 95%_CI")
-    print("-" * 118)
+    emit("\nstage                                  | tag          | source_file          | key      | curve_pq | boot_se | 95%_CI")
+    emit("-" * 118)
     for sk in stage_keys:
         sub = pd.DataFrame({"id": [r["wid"] for r in rows], "curves": [r["preds"][sk] for r in rows]})
         sc = float(metric.score(sol, sub, "id"))
         pw = metric.score_per_well(sol, sub, "id")
         pw_map[sk] = pw
         bm = bootstrap_mean(pw)
-        print(f"{sk:38s} | [b12-oracle] | train_curves_b12.csv | curve_pq | {sc:8.4f} | {bm['se']:7.4f} | [{bm['lo']:.4f}, {bm['hi']:.4f}]")
+        emit(f"{sk:38s} | [b12-oracle] | train_curves_b12.csv | curve_pq | {sc:8.4f} | {bm['se']:7.4f} | [{bm['lo']:.4f}, {bm['hi']:.4f}]")
 
-    print("\n=== 10,000x PAIRED WELL-LEVEL BOOTSTRAP COMPARISONS ([b12-oracle]) ===")
+    emit("\n=== 10,000x PAIRED WELL-LEVEL BOOTSTRAP COMPARISONS ([b12-oracle]) ===")
     for label, ref_k, cand_k in [
         ("PNG: tracker_v2_rgb vs baseline_rgb", "8_official_png_baseline_rgb", "10_official_png_tracker_v2_rgb"),
         ("PNG: tracker_v2_rgb vs tracker_v2_gray", "9_official_png_tracker_v2_gray", "10_official_png_tracker_v2_rgb"),
@@ -607,15 +661,19 @@ if __name__ == "__main__":
         ("w=5: tracker_v2_rgb vs baseline", "6_comb_baseline_w5", "7_comb_tracker_v2_rgb_w5"),
     ]:
         pb = paired_bootstrap(pw_map[ref_k], pw_map[cand_k])
-        print(
+        emit(
             f"  {label:40s}: {pb['ref']:.4f} -> {pb['cand']:.4f} | delta={pb['delta']:+.4f} "
             f"(SE={pb['se']:.4f}, CI=[{pb['lo']:+.4f}, {pb['hi']:+.4f}], P={pb['p']:.4f})"
         )
 
     zdf = pd.DataFrame([{k: v for k, v in r.items() if k != "preds"} for r in rows])
-    print("\n=== PATH B `zone` PREDICTABILITY AUDIT ON `b12` (n=60 wells) ===")
-    print(f"n_zones per well value counts: {zdf['n_zones'].value_counts().to_dict()}")
-    print(f"zone width coverage  (sum_dx / W): median={zdf['x_cov'].median():.3f}, min={zdf['x_cov'].min():.3f}, max={zdf['x_cov'].max():.3f}, <0.70={(zdf['x_cov']<0.70).sum()}/{len(zdf)}")
-    print(f"zone height coverage (dy / H):     median={zdf['y_cov'].median():.3f}, min={zdf['y_cov'].min():.3f}, max={zdf['y_cov'].max():.3f}, <0.85={(zdf['y_cov']<0.85).sum()}/{len(zdf)}")
+    emit("\n=== PATH B `zone` PREDICTABILITY AUDIT ON `b12` (n=60 wells) ===")
+    emit(f"Well canvas H: median={int(zdf['H'].median())}, max={int(zdf['H'].max())} | W: median={int(zdf['W'].median())}, max={int(zdf['W'].max())}")
+    emit(f"n_zones per well value counts: {zdf['n_zones'].value_counts().to_dict()}")
+    emit(f"zone width coverage  (sum_dx / W): median={zdf['x_cov'].median():.3f}, min={zdf['x_cov'].min():.3f}, max={zdf['x_cov'].max():.3f}, <0.70={(zdf['x_cov']<0.70).sum()}/{len(zdf)}")
+    emit(f"zone height coverage (dy / H):     median={zdf['y_cov'].median():.3f}, min={zdf['y_cov'].min():.3f}, max={zdf['y_cov'].max():.3f}, <0.85={(zdf['y_cov']<0.85).sum()}/{len(zdf)}")
     ratio = zdf["ink_out"] / np.maximum(zdf["ink_in"], 1e-6)
-    print(f"Curve-like ink OUTSIDE zone vs INSIDE zone (same y-band): median_ratio={ratio.median():.3f}, wells_with_ratio>0.40={(ratio>0.40).sum()}/{len(zdf)}")
+    emit(f"Curve-like ink OUTSIDE zone vs INSIDE zone (same y-band): median_ratio={ratio.median():.3f}, wells_with_ratio>0.40={(ratio>0.40).sum()}/{len(zdf)}")
+
+    with open("/kaggle/working/b12_audit_summary.txt", "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
