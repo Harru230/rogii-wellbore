@@ -550,26 +550,29 @@ def process_one_well(args):
         if (m_png[max(0, my - 2):min(H, my + 3), max(0, mx - 2):min(W, mx + 3)] > 0).any():
             mid_hits += 1
 
-    # 1. Official PNG mask: compute skeleton ONCE, share across all 4 variants
+    # 1. Official PNG mask: compute skeleton ONCE, then free read-only Pillow view
     ys_p, xs_p = skeleton_coords(m_png > 0)
+    del m_png
     p8 = json.dumps(baseline_from_skel(ys_p, xs_p, H, W, image=img_rgb), separators=(",", ":"))
     p9 = json.dumps(tracker_v2_from_skel(ys_p, xs_p, H, W, image=None), separators=(",", ":"))
     p10 = json.dumps(tracker_v2_from_skel(ys_p, xs_p, H, W, image=img_rgb), separators=(",", ":"))
     p11 = json.dumps(tracker_v2_from_skel(ys_p, xs_p, H, W, image=img_rgb, enable_jump_links=False), separators=(",", ":"))
     del ys_p, xs_p
 
-    # Reuse `m_png` buffer in-place for `w=1` and `w=5` so zero extra `(H, W)` arrays are allocated!
-    rasterize_into(m_png, gt, 1)
-    ys_1, xs_1 = skeleton_coords(m_png > 0)
+    # Writable `(H, W)` buffer reused across `w=1` and `w=5`
+    m_buf = np.zeros((H, W), dtype=np.uint8)
+    rasterize_into(m_buf, gt, 1)
+    ys_1, xs_1 = skeleton_coords(m_buf > 0)
     p4 = json.dumps(baseline_from_skel(ys_1, xs_1, H, W, image=None), separators=(",", ":"))
     p5 = json.dumps(tracker_v2_from_skel(ys_1, xs_1, H, W, image=img_rgb), separators=(",", ":"))
     del ys_1, xs_1
 
-    rasterize_into(m_png, gt, 5)
-    ys_5, xs_5 = skeleton_coords(m_png > 0)
+    rasterize_into(m_buf, gt, 5)
+    ys_5, xs_5 = skeleton_coords(m_buf > 0)
+    del m_buf
     p6 = json.dumps(baseline_from_skel(ys_5, xs_5, H, W, image=None), separators=(",", ":"))
     p7 = json.dumps(tracker_v2_from_skel(ys_5, xs_5, H, W, image=img_rgb), separators=(",", ":"))
-    del ys_5, xs_5, m_png
+    del ys_5, xs_5
 
     # Memory-light 4x-subsampled `int16` zone ink audit (< 5 MB even on 120k-px wells)
     zx0, zy0 = zone[:, 0].min(), zone[:, 1].min()
