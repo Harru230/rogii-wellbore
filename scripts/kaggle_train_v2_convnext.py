@@ -10,6 +10,7 @@ from collections import deque
 import copy
 import gc
 import json
+import multiprocessing as mp
 import os
 import sys
 import time
@@ -26,6 +27,7 @@ from PIL import Image
 from scipy.optimize import linear_sum_assignment
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
+from skimage.morphology import skeletonize
 
 Image.MAX_IMAGE_PIXELS = None
 
@@ -42,11 +44,21 @@ EMA_DECAY = 0.998
 SEED = 2026
 
 MAX_CURVES, MAX_POINTS, INF = 300, 4_800_000, 1e6
-REEB_MAX_STEM_H = 800
-REEB_MAX_SUPER_H = 1000
-REEB_MAX_HOPS = 6
-REEB_MAX_SUPER_DEG = 24
+REEB_MAX_STEM_H = 1200
+REEB_MAX_SUPER_H = 1500
+REEB_MAX_HOPS = 8
+REEB_MAX_SUPER_DEG = 28
 REEB_RESIDUAL_CAPS = True
+
+MASK_CONFIGS = [
+    (0.36, 0.20, False),
+    (0.48, 0.30, False),
+    (0.55, None, False),
+    (0.36, 0.20, True),
+    (0.48, 0.30, True),
+    (0.58, None, True),
+]
+CAND_CONFS = [0.32, 0.42, 0.52, 0.62, 0.70]
 
 
 def find(name, root="/kaggle/input"):
@@ -493,6 +505,26 @@ def hysteresis_mask(prob_u8: np.ndarray, hi_thr: float, lo_thr: float | None = N
     return out
 
 
+def skeletonize_cropped(fg: np.ndarray, chunk_rows: int = 16384, pad: int = 16) -> np.ndarray:
+    """Crop active bounding box and skeletonize in overlapping row chunks to bound RAM."""
+    fg_b = fg if fg.dtype == bool else (fg > 0)
+    row_any = fg_b.any(axis=1)
+    if not row_any.any():
+        return fg.astype(bool, copy=False)
+    r_idx = np.flatnonzero(row_any)
+    by0, by1 = int(r_idx[0]), int(r_idx[-1]) + 1
+    c_idx = np.flatnonzero(fg_b[by0:by1].any(axis=0))
+    bx0, bx1 = int(c_idx[0]), int(c_idx[-1]) + 1
+    out = np.zeros(fg_b.shape, dtype=bool)
+    for y0 in range(by0, by1, chunk_rows):
+        y1 = min(by1, y0 + chunk_rows)
+        py0 = max(by0, y0 - pad)
+        py1 = min(by1, y1 + pad)
+        sk = skeletonize(fg_b[py0:py1, bx0:bx1])
+        out[y0:y1, bx0:bx1] = sk[y0 - py0 : y1 - py0]
+    return out
+
+
 def format_curves_at_conf(scored_list: list[tuple[float, float, list]], min_conf: float) -> list:
     out, total_pts = [], 0
     for conf, _, poly in scored_list:
@@ -509,11 +541,10 @@ def format_curves_at_conf(scored_list: list[tuple[float, float, list]], min_conf
     return out
 
 
-def extract_scored_curves_reeb(
-    prob_u8: np.ndarray,
+def _extract_reeb_core(
+    fg: np.ndarray,
     image: np.ndarray | None = None,
-    pixel_thresh: float = 0.36,
-    lo_thresh: float | None = 0.20,
+    prob_u8: np.ndarray | None = None,
     absorb_h: int = 8,
     stub_h: int = 3,
     max_stem_h: int = REEB_MAX_STEM_H,
@@ -530,7 +561,6 @@ def extract_scored_curves_reeb(
     col_max: float = 110.0,
     dp_tol: float = 1.0,
 ) -> list[tuple[float, float, list]]:
-    fg = hysteresis_mask(prob_u8, hi_thr=pixel_thresh, lo_thr=lo_thresh)
     run_y, run_x0, run_x1, row_ptr, y_min, H_sub = _extract_runs(fg)
     del fg
     n_runs = len(run_y)
@@ -892,6 +922,36 @@ def extract_scored_curves_reeb(
     return scored_tracks
 
 
+def extract_scored_curves_reeb(
+    prob_u8: np.ndarray,
+    image: np.ndarray | None = None,
+    pixel_thresh: float = 0.36,
+    lo_thresh: float | None = 0.20,
+    pre_thin: bool = False,
+    **reeb_kwargs,
+) -> list[tuple[float, float, list]]:
+    fg = hysteresis_mask(prob_u8, hi_thr=pixel_thresh, lo_thr=lo_thresh)
+    if pre_thin:
+        fg = skeletonize_cropped(fg)
+    return _extract_reeb_core(fg, image=image, prob_u8=prob_u8, **reeb_kwargs)
+
+
+def _trace_v2_val_worker(item):
+    wid, img_p, npy_p = item
+    img = np.asarray(Image.open(img_p).convert("RGB"), dtype=np.uint8)
+    prob_u8 = np.load(npy_p)
+    res = {}
+    for cfg in MASK_CONFIGS:
+        hi, lo, pre_thin = cfg
+        res[cfg] = extract_scored_curves_reeb(
+            prob_u8, img, pixel_thresh=hi, lo_thresh=lo, pre_thin=pre_thin
+        )
+    os.remove(npy_p)
+    del img, prob_u8
+    gc.collect()
+    return wid, res
+
+
 if __name__ == "__main__":
     t_global = time.time()
     sys.path.insert(0, os.path.dirname(find("metric.py")))
@@ -1032,6 +1092,8 @@ if __name__ == "__main__":
         )
         print(f"Epoch {ep+1}/{EPOCHS} | loss={ep_loss/max(1,ep_steps):.4f} | {time.time()-ep_t0:.1f}s", flush=True)
 
+    cpu_pool.shutdown(wait=True)
+
     # Validation ONLY on held-out `b12` (80 wells, EMA model, 2x V-flip TTA + Reeb extractor + nested 2-fold select)
     ema_net.eval()
     assert not ema_net.training
@@ -1090,39 +1152,33 @@ if __name__ == "__main__":
         futs = [gpu_execs[i % len(devices)].submit(predict_prob_vflip_tta, p, i % len(devices)) for i, p in enumerate(ch)]
         prob_items.extend(f.result() for f in futs)
 
-    hi_lo_pairs = [(0.30, 0.18), (0.36, 0.20), (0.42, 0.24)]
-    cand_confs = [0.32, 0.40, 0.48, 0.56, 0.64]
+    val_pool = mp.get_context("spawn").Pool(processes=3, maxtasksperchild=20)
+    traces = list(val_pool.map(_trace_v2_val_worker, prob_items))
+    val_pool.close()
+    val_pool.join()
 
-    def _trace_one(item):
-        wid, img_p, npy_p = item
-        img = np.asarray(Image.open(img_p).convert("RGB"), dtype=np.uint8)
-        prob_u8 = np.load(npy_p)
-        res = {hl: extract_scored_curves_reeb(prob_u8, img, pixel_thresh=hl[0], lo_thresh=hl[1]) for hl in hi_lo_pairs}
-        os.remove(npy_p)
-        del img, prob_u8
-        gc.collect()
-        return wid, res
-
-    traces = list(cpu_pool.map(_trace_one, prob_items))
     report_lines = [
-        f"=== ROGII PHASE 2 TRAINING REPORT (arch={BACKBONE}, EMA={EMA_DECAY}, epochs={EPOCHS}, wells/ep={ep_n}/{len(train_jobs)}, 2x V-flip TTA) ===",
-        "\nhi_lo        | conf | tag                    | curve_pq | pairs/win | missed/win | spurious/win",
-        "-" * 92,
+        f"=== ROGII PHASE 2 TRAINING REPORT (arch={BACKBONE}, EMA={EMA_DECAY}, epochs={EPOCHS}, wells/ep={ep_n}/{len(train_jobs)}, 2x V-flip TTA, stem={REEB_MAX_STEM_H}) ===",
+        "\ncfg                  | conf | tag                    | curve_pq | pairs/win | missed/win | spurious/win",
+        "-" * 100,
     ]
     grid_pw, grid_det = {}, {}
-    for hl in hi_lo_pairs:
-        for cf in cand_confs:
+    for cfg in MASK_CONFIGS:
+        lo_s = f"{cfg[1]:.2f}" if cfg[1] is not None else "None"
+        thin_s = "skel" if cfg[2] else "raw "
+        cfg_lbl = f"({cfg[0]:.2f},{lo_s:>4s},{thin_s})"
+        for cf in CAND_CONFS:
             sub_hc = pd.DataFrame({
                 "id": [t[0] for t in traces],
-                "curves": [json.dumps(format_curves_at_conf(t[1][hl], cf), separators=(",", ":")) for t in traces],
+                "curves": [json.dumps(format_curves_at_conf(t[1][cfg], cf), separators=(",", ":")) for t in traces],
             })
             det = metric.score_per_well(sol, sub_hc, "id", details=True, n_jobs=1)
-            grid_det[(hl, cf)] = det
-            grid_pw[(hl, cf)] = {k: (v[0] if v is not None else None) for k, v in det.items()}
+            grid_det[(cfg, cf)] = det
+            grid_pw[(cfg, cf)] = {k: (v[0] if v is not None else None) for k, v in det.items()}
             arr = np.array([v for v in det.values() if v is not None], dtype=np.float64)
-            tag = "[b12-oof-apriori]" if (hl == (0.36, 0.20) and abs(cf - 0.48) < 1e-6) else "[b12-in-sample]"
+            tag = "[b12-oof-apriori]" if (cfg == (0.36, 0.20, False) and abs(cf - 0.42) < 1e-6) else "[b12-in-sample]"
             report_lines.append(
-                f"({hl[0]:.2f},{hl[1]:.2f}) | {cf:.2f} | {tag:22s} | {arr[:,0].mean():8.4f} | {arr[:,1].mean():9.2f} | {arr[:,2].mean():10.2f} | {arr[:,3].mean():12.2f}"
+                f"{cfg_lbl:20s} | {cf:.2f} | {tag:22s} | {arr[:,0].mean():8.4f} | {arr[:,1].mean():9.2f} | {arr[:,2].mean():10.2f} | {arr[:,3].mean():12.2f}"
             )
 
     ids_all = list(sol["id"])
@@ -1131,9 +1187,12 @@ if __name__ == "__main__":
     all_keys = list(grid_pw.keys())
     best_for_b = max(all_keys, key=lambda kk: np.mean([grid_pw[kk][k] for k in half_a if grid_pw[kk][k] is not None]))
     best_for_a = max(all_keys, key=lambda kk: np.mean([grid_pw[kk][k] for k in half_b if grid_pw[kk][k] is not None]))
-    nested_pw = np.array([grid_pw[best_for_a][k] if k in half_a else grid_pw[best_for_b][k] for k in ids_all], dtype=np.float64)
+    nested_pw = np.array(
+        [grid_pw[best_for_a][k] if k in half_a else grid_pw[best_for_b][k] for k in ids_all if (grid_pw[best_for_a][k] if k in half_a else grid_pw[best_for_b][k]) is not None],
+        dtype=np.float64,
+    )
     nested_det = np.array(
-        [grid_det[best_for_a][k] if k in half_a else grid_det[best_for_b][k] for k in ids_all],
+        [grid_det[best_for_a][k] if k in half_a else grid_det[best_for_b][k] for k in ids_all if (grid_det[best_for_a][k] if k in half_a else grid_det[best_for_b][k]) is not None],
         dtype=np.float64,
     )
     boot = nested_pw[rng.integers(0, len(nested_pw), size=(10_000, len(nested_pw)))].mean(axis=1)
@@ -1148,6 +1207,5 @@ if __name__ == "__main__":
         print(l, flush=True)
     with open("/kaggle/working/train_v2_convnext_report.txt", "w", encoding="utf-8") as f:
         f.write("\n".join(report_lines) + "\n")
-    cpu_pool.shutdown(wait=True)
     for ex in gpu_execs:
         ex.shutdown(wait=True)

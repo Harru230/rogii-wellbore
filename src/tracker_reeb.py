@@ -20,6 +20,7 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
+from skimage.morphology import skeletonize
 
 MAX_CURVES = 300
 MAX_POINTS = 4_800_000
@@ -315,6 +316,26 @@ def hysteresis_mask(prob_u8: np.ndarray, hi_thr: float, lo_thr: float | None = N
     keep[0] = False
     out = np.zeros(prob_u8.shape, dtype=bool)
     out[y0:y1, x0:x1] = keep[labels]
+    return out
+
+
+def skeletonize_cropped(fg: np.ndarray, chunk_rows: int = 16384, pad: int = 16) -> np.ndarray:
+    """Crop active bounding box and skeletonize in overlapping row chunks to bound RAM."""
+    fg_b = fg if fg.dtype == bool else (fg > 0)
+    row_any = fg_b.any(axis=1)
+    if not row_any.any():
+        return fg.astype(bool, copy=False)
+    r_idx = np.flatnonzero(row_any)
+    by0, by1 = int(r_idx[0]), int(r_idx[-1]) + 1
+    c_idx = np.flatnonzero(fg_b[by0:by1].any(axis=0))
+    bx0, bx1 = int(c_idx[0]), int(c_idx[-1]) + 1
+    out = np.zeros(fg_b.shape, dtype=bool)
+    for y0 in range(by0, by1, chunk_rows):
+        y1 = min(by1, y0 + chunk_rows)
+        py0 = max(by0, y0 - pad)
+        py1 = min(by1, y1 + pad)
+        sk = skeletonize(fg_b[py0:py1, bx0:bx1])
+        out[y0:y1, bx0:bx1] = sk[y0 - py0 : y1 - py0]
     return out
 
 
@@ -882,11 +903,15 @@ def curves_from_mask_reeb(
     gap_dx_slope: float = 0.06,
     col_max: float = 110.0,
     dp_tol: float = 1.0,
+    pre_thin: bool = False,
     return_stats: dict | None = None,
 ) -> list:
     """Extract continuous curves from binary `mask` via Directed Depth-Sweep Reeb Graph decomposition."""
+    fg = mask > 0
+    if pre_thin:
+        fg = skeletonize_cropped(fg)
     scored_tracks = _extract_reeb_core(
-        mask > 0,
+        fg,
         image=image,
         prob_u8=None,
         absorb_h=absorb_h,
@@ -922,8 +947,11 @@ def extract_scored_curves_reeb(
     image: np.ndarray | None = None,
     pixel_thresh: float = 0.32,
     lo_thresh: float | None = 0.20,
+    pre_thin: bool = False,
     **reeb_kwargs,
 ) -> list[tuple[float, float, list]]:
     """Extract confidence-scored curves `[(mean_conf, total_arc, poly), ...]` from uint8 probability map."""
     fg = hysteresis_mask(prob_u8, hi_thr=pixel_thresh, lo_thr=lo_thresh)
+    if pre_thin:
+        fg = skeletonize_cropped(fg)
     return _extract_reeb_core(fg, image=image, prob_u8=prob_u8, **reeb_kwargs)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import cv2
 import numpy as np
+from skimage.morphology import skeletonize
 
 from src.baseline_post import curves_from_mask, rasterize_curves
 from src.curve_pq import score_well
@@ -12,6 +13,7 @@ from src.tracker_reeb import (
     extract_scored_curves_reeb,
     format_curves_at_conf,
     hysteresis_mask,
+    skeletonize_cropped,
 )
 from src.tracker_v3 import curves_from_mask_v3
 
@@ -230,3 +232,43 @@ def test_reeb_no_backward_cycles_in_tall_super_zone():
     assert stats["n_cycles"] == 0, f"Expected 0 cycles, got {stats}"
     pq = float(score_well(_to_parts(gt), _to_parts(pred), zone))
     assert pq > 0.95, f"Expected Curve-PQ > 0.95 in tall super-zone, got {pq:.4f} (stats={stats})"
+
+
+def test_skeletonize_cropped_chunked_equivalence():
+    """Chunked cropped skeletonization must exactly match full-frame skimage skeletonize."""
+    H, W = 220, 160
+    fg = np.zeros((H, W), dtype=np.uint8)
+    c1 = np.rint([[40 + 0.35 * (y - 20), y] for y in range(20, 200, 10)]).astype(np.int32).reshape(-1, 1, 2)
+    c2 = np.rint([[120 - 0.35 * (y - 20), y] for y in range(20, 200, 10)]).astype(np.int32).reshape(-1, 1, 2)
+    cv2.polylines(fg, [c1], False, 1, thickness=5, lineType=cv2.LINE_8)
+    cv2.polylines(fg, [c2], False, 1, thickness=5, lineType=cv2.LINE_8)
+    fg_b = fg > 0
+    assert np.array_equal(skeletonize_cropped(fg_b, chunk_rows=64, pad=16), skeletonize(fg_b))
+
+
+def test_reeb_pre_thin_thick_sigma15_zigzag():
+    """Pre-thinning thick noisy sigma=1.5 probability maps before Reeb must preserve zig-zag accuracy."""
+    H, W = 1200, 640
+    ys = np.arange(40.0, 1160.0, 8.0)
+    c1 = [[320.0 + 140.0 * np.sin(2.0 * np.pi * y / 96.0), float(y)] for y in ys]
+    c2 = [[320.0 + 140.0 * np.cos(2.0 * np.pi * y / 132.0), float(y)] for y in ys]
+    gt = [c1, c2]
+    zone = np.array([[60.0, 20.0, 580.0, 1180.0]])
+
+    raw = np.zeros((H, W), dtype=np.uint8)
+    rgb = np.full((H, W, 3), 252, dtype=np.uint8)
+    for curve, col in ((c1, (20, 20, 20)), (c2, (20, 60, 210))):
+        arr = np.rint(np.array(curve)).astype(np.int32).reshape(-1, 1, 2)
+        cv2.polylines(raw, [arr], False, 1, thickness=1, lineType=cv2.LINE_8)
+        cv2.polylines(rgb, [arr], False, col, thickness=3, lineType=cv2.LINE_8)
+
+    dist = cv2.distanceTransform(1 - raw, cv2.DIST_L2, 5)
+    prob = np.exp(-0.5 * (dist / 1.5) ** 2) * 0.92
+    rng = np.random.default_rng(42)
+    prob = np.clip(prob + rng.normal(0.0, 0.03, size=prob.shape), 0.0, 1.0)
+    prob_u8 = np.rint(prob * 255.0).astype(np.uint8)
+
+    scored = extract_scored_curves_reeb(prob_u8, rgb, pixel_thresh=0.45, lo_thresh=0.25, pre_thin=True)
+    pred = format_curves_at_conf(scored, min_conf=0.35)
+    pq = float(score_well(_to_parts(gt), _to_parts(pred), zone))
+    assert pq >= 0.90, f"Expected pre-thinned sigma=1.5 zig-zag Curve-PQ >= 0.90, got {pq:.4f}"

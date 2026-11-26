@@ -91,3 +91,27 @@ Run: `adamppal/rogii-b12-reeb-v5` (`900.2s`, Kaggle CPU, unmodified official `me
   1. `fde67e61` jumped from `0.6549` (`stem200`) to **`0.8194`** (`stem800`, `missed 0.5 -> 0.0`, `n_pred 19 -> 12`).
   2. `fe2dbcbc` has **`n_zones: 0`** (pure 96 dashed/gapped collinear arcs; `widegap` raised `0.7679 -> 0.7876`).
   3. `fecd1620` exposed a **172-cycle backward-matching bug** (`n_arcs=1133, n_matched=1104`, yet `n_sc_after_stitch=201`) caused by `dy = max(1.0, pb[1] - pa[1])` clamping negative `pb[1] - pa[1]` inside tall super-zones to `dy = +1.0`. Fixed via `if a == b or pb[1] - pa[1] < -2.0: continue`.
+
+
+## Real `[b12-oracle]` Reeb Graph v6 Verification (`n=60` wells of `415`, `train_curves_b12.csv`)
+
+Run: `adamppal/rogii-b12-reeb-v6` (`622.8s`, Kaggle CPU, unmodified official `metric.py`, `10,000x` well-level bootstrap, seed=`2026`). Source log: `work/kaggle_out/rogii-b12-reeb-v6/b12_reeb_v6_summary.txt`.
+
+| Stage | Tag | Curve-PQ | Boot SE | 95% CI | Pairs/well | Missed/well | Spurious/well | Notes |
+|---|---|---:|---:|---|---:|---:|---:|---|
+| `0_png_reeb_v6_stem400_min120` | `[b12-oracle]` | `0.8441` | `0.0263` | `[0.7911, 0.8933]` | `3.29` | `0.97` | `0.96` | `dy_raw >= -2.0` fix eliminates cycles |
+| `1_png_reeb_v6_stem800_min120` | `[b12-oracle]` | `0.8464` | `0.0262` | `[0.7935, 0.8954]` | `3.31` | `0.95` | `0.97` | `mean=3.27s`, `median=1.84s`, `max=12.94s/well` (`2.88x` faster than baseline) |
+| `2_png_reeb_v6_stem1200_min120` | `[b12-oracle]` | **`0.8476`** | `0.0259` | `[0.7954, 0.8959]` | `3.36` | `0.89` | `1.00` | **`+0.2111` vs official baseline `0.6365`**; `mean=3.35s`, `median=1.87s`, `max=13.19s/well` |
+| `3_png_reeb_v6_stem800_min120_widegap` | `[b12-oracle]` | `0.8475` | `0.0261` | `[0.7947, 0.8963]` | `3.31` | `0.95` | `0.95` | Dashed gap tolerance (`P=0.8810` vs stem800) |
+| `4_w1_reeb_v6_stem800_min120` | `[b12-oracle]` | **`0.8867`** | `0.0205` | `[0.8444, 0.9250]` | `3.81` | `0.45` | `0.86` | 1px rasterized GT reference (`+0.0391` headroom over PNG `0.8476`) |
+
+- **Zero backward cycles:** `Total backward cycles across all 60 wells (stem800): 0`.
+- **10,000x paired well-level bootstrap (`[b12-oracle]`):**
+  - `stem800 vs stem400`: `0.8441 -> 0.8464` (`delta=+0.0024, SE=0.0022, CI=[-0.0011, +0.0072], P=0.8728`)
+  - `stem1200 vs stem800`: `0.8464 -> 0.8476` (`delta=+0.0012, SE=0.0016, CI=[-0.0018, +0.0043], P=0.7825`)
+  - `widegap vs stem800`: `0.8464 -> 0.8475` (`delta=+0.0011, SE=0.0009, CI=[-0.0008, +0.0028], P=0.8810`)
+- **Forensic recovery of all 3 formerly losing wells:**
+  1. `fecd1620` (`32309x909, n_gt=9`): `0.3406` (`v4`) -> `0.4600` (`v5`) -> **`0.6279`** (`stem1200`, beating baseline `0.5230` by `+0.1049`; `n_cycles=0`, `n_sc=29`, `n_pred=13`).
+  2. `fde67e61` (`15439x1720, n_gt=6`): `0.6175` (`v4`) -> **`0.8358`** (`stem1200`, beating baseline `0.7048`; `missed=0.0`, `n_pred=11`).
+  3. `fe2dbcbc` (`71996x1275, n_gt=1`): `0.7679` -> **`0.7876`** (`widegap`, `n_zones=0`, `missed=0.0`).
+
