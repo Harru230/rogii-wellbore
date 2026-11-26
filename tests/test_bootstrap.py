@@ -71,3 +71,20 @@ def test_sparse_bipartite_matching_equals_global_hungarian():
 
     got_next, _ = _solve_sparse_bipartite_matching(n_r, n_c, triples, max_cost=max_cost)
     assert got_next == expected
+
+
+def test_gaussian_centerline_and_junction_targets():
+    from src.dataset import build_crop_targets
+
+    c1 = [[100, 20], [100, 180]]
+    c2 = [[20, 100], [180, 100]]
+    zone = [[10, 10, 190, 190]]
+    tg, zm = build_crop_targets([c1, c2], zone, x0=0, y0=0, crop_w=200, crop_h=200, gaussian_sigma=1.5)
+    assert tg.shape == (4, 200, 200)
+    assert zm.shape == (1, 200, 200)
+    # Exact centerline pixel has peak 1.0; 2px away has smooth decay `exp(-2 / 2.25) ~ 0.41`
+    assert abs(float(tg[0, 50, 100]) - 1.0) < 1e-5
+    assert 0.30 < float(tg[0, 50, 102]) < 0.55
+    # Crossing at (100, 100) has junction peak 1.0; outside zone (5, 5) is strictly masked to 0
+    assert abs(float(tg[1, 100, 100]) - 1.0) < 1e-5
+    assert float(zm[0, 5, 5]) == 0.0
