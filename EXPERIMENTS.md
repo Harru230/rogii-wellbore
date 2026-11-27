@@ -2,6 +2,7 @@
 
 Tags follow `SOLAR_KNOWHOW.md`:
 - `[b12-oracle]`: GT-mask / GT-annotation diagnostic on `b12` (no trained model; extraction upper bound only).
+- `[b12-oracle-unseen355]`: frozen extractor evaluated once on the `355` `b12` wells never used during Reeb development.
 - `[in-sample]`: evaluated on data used to fit weights or thresholds.
 - `[nested]` / `[b12-oof]`: model and all thresholds selected strictly outside `b12`, evaluated once on held-out `b12`.
 
@@ -154,5 +155,14 @@ Run: `adamppal/rogii-b12-reeb-v7-thin` (`590.4s`, Kaggle CPU, unmodified officia
 - **Fix:** Decouple inference into clean `adamppal/rogii-infer-v1-reeb` (`processes=2, maxtasksperchild=4`, worker-side JSON formatting, `TILE_BATCH=4`, lean 12-config nested grid, built-in real neural spurious breakdown, `1x` vs `2x` V-flip TTA audit on `b12`, fast `1x` test inference).
 
 
+## Real `[b12-oracle-unseen355]` Frozen Reeb Graph v7 Generalization Check (`n=355` unseen wells of `415`, `train_curves_b12.csv`)
 
+Run: `adamppal/rogii-b12-reeb-v7-unseen355` (`2136.4s`, Kaggle CPU, unmodified official `metric.py`, `10,000x` well-level bootstrap, seed=`2026`). Source log: `work/kaggle_out/rogii-b12-reeb-v7-unseen355/b12_reeb_v7_unseen355_summary.txt`.
 
+| Stage | Tag | Curve-PQ | Boot SE | 95% CI | Pairs/well | Missed/well | Spurious/well | Notes |
+|---|---|---:|---:|---|---:|---:|---:|---|
+| `0_png_baseline_rgb` | `[b12-oracle-unseen355]` | `0.6056` | `0.0141` | `[0.5779, 0.6333]` | `1.94` | `2.49` | `0.34` | Official baseline (`mean=6.19s`, `median=4.50s`, `max=25.69s`) |
+| `1_png_reeb_v7_frozen` | `[b12-oracle-unseen355]` | **`0.8518`** | `0.0103` | `[0.8313, 0.8719]` | `3.45` | `0.97` | `0.88` | Frozen `stem1200 + widegap` (`mean=3.05s`, `median=1.55s`, `max=15.53s`, `0` cycles) |
+
+- **10,000x paired well-level bootstrap (`[b12-oracle-unseen355]`):** `0.6056 -> 0.8518`, **`delta = +0.2462`** (`SE = 0.0105`, `CI = [+0.2256, +0.2669]`, **`P = 1.0000`**), **`wins/ties/losses = 339 / 2 / 14`** (95.5% wins), **`0` backward cycles** across all 355 unseen wells.
+- **Generalization verdict vs 60-well dev oracle:** On the 60-well dev split, frozen v7 scored `0.8488` (baseline `0.6365`, `+0.2123`); on the 355 completely unseen `b12` wells, frozen v7 scored **`0.8518`** (baseline `0.6056`, `+0.2462`). Zero overfitting on PNG oracle extraction — note this remains a `[b12-oracle-unseen355]` upper bound on clean masks; real neural `[nested]` `[b12-oof]` performance awaits `adamppal/rogii-infer-v1-reeb`.
