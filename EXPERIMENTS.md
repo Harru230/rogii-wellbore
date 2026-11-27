@@ -143,4 +143,16 @@ Run: `adamppal/rogii-b12-reeb-v7-thin` (`590.4s`, Kaggle CPU, unmodified officia
   2. 4-thread async chunk prefetching (`prefetch_exec` overlapping CPU sampling with GPU training) + `CROPS_PER_WELL=6` + `EMA(0.998)` + wall-clock safety guard (`MAX_TRAIN_S`).
 
 
+## Phase 1 Training Run: `rogii-train-v1-reeb` (3 Epochs EMA Saved, Eval OOM Diagnosis)
+
+- `adamppal/rogii-train-v1-reeb` (`2x T4`) trained 3 full epochs (`1,000` wells/ep x `6` crops = `18,000` crops, `EMA(0.998)`, V-flip/H-flip/RGB-perm augmentations) with `>99.5%` GPU utilization (`wait=12.0–15.8s/ep` vs `gpu=4591–4624s/ep`, `~1.29h/ep` — down from `3.3h/ep`):
+  - Epoch 1/6: `loss=0.5053` (`4618.8s`)
+  - Epoch 2/6: `loss=0.3604` (`4643.4s`)
+  - Epoch 3/6: `loss=0.3426` (`4651.8s`)
+  - Clean budget stop at `3.89h` saved intact `200.9 MB` checkpoint `resnet34d_v1_ema.pt` (`testzip() == None`, backed up to private Kaggle dataset `adamppal/rogii-v1-weights`).
+- `b12` 80-well GPU probability inference finished in `1989.8s` (`33.2 min`, `~24.9s/well` with `2x` V-flip TTA); then Linux OOM killer (`Killed`) terminated the 3-worker `spawn` Pool because training state (`train_jobs`, optimizer/model tensors) remained in parent RAM alongside 3 heavy TIFF tracing workers.
+- **Fix:** Decouple inference into clean `adamppal/rogii-infer-v1-reeb` (`processes=2, maxtasksperchild=4`, worker-side JSON formatting, `TILE_BATCH=4`, lean 12-config nested grid, built-in real neural spurious breakdown, `1x` vs `2x` V-flip TTA audit on `b12`, fast `1x` test inference).
+
+
+
 

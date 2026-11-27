@@ -56,13 +56,11 @@ REEB_GAP_DX_SLOPE = 0.08
 
 MASK_CONFIGS = [
     (0.36, 0.20, False),  # a-priori baseline hysteresis (~6px wide)
-    (0.45, 0.28, False),  # medium hysteresis (~4.5px)
-    (0.52, 0.36, False),  # tight hysteresis (~3.8px)
     (0.50, None, False),  # single threshold (~4.0px, no lo-contour fattening)
     (0.60, None, False),  # crisp single threshold (~3.2px, PNG-like thickness)
     (0.70, None, False),  # razor-crisp single threshold (~2.4px)
 ]
-CAND_CONFS = [0.32, 0.44, 0.56, 0.68, 0.78]
+CAND_CONFS = [0.36, 0.50, 0.64]
 
 
 def find(name, root="/kaggle/input"):
@@ -1003,16 +1001,19 @@ def _trace_v2_val_worker(item):
     wid, img_p, npy_p = item
     img = np.asarray(Image.open(img_p).convert("RGB"), dtype=np.uint8)
     prob_u8 = np.load(npy_p)
-    res = {}
+    res_jsons = {}
     for cfg in MASK_CONFIGS:
         hi, lo, pre_thin = cfg
-        res[cfg] = extract_scored_curves_reeb(
+        scored = extract_scored_curves_reeb(
             prob_u8, img, pixel_thresh=hi, lo_thresh=lo, pre_thin=pre_thin
         )
+        for cf in CAND_CONFS:
+            res_jsons[(cfg, cf)] = json.dumps(format_curves_at_conf(scored, cf), separators=(",", ":"))
+        del scored
     os.remove(npy_p)
     del img, prob_u8
     gc.collect()
-    return wid, res
+    return wid, res_jsons
 
 
 if __name__ == "__main__":
@@ -1204,6 +1205,10 @@ if __name__ == "__main__":
 
     prefetch_exec.shutdown(wait=True)
     cpu_pool.shutdown(wait=True)
+    del train_jobs, model, net, opt, sched, scaler
+    gc.collect()
+    if dev0 != "cpu":
+        torch.cuda.empty_cache()
 
     # Validation ONLY on held-out `b12` (80 wells, EMA model, 2x V-flip TTA + Reeb extractor + nested 2-fold select)
     ema_net.eval()
@@ -1263,7 +1268,7 @@ if __name__ == "__main__":
         futs = [gpu_execs[i % len(devices)].submit(predict_prob_vflip_tta, p, i % len(devices)) for i, p in enumerate(ch)]
         prob_items.extend(f.result() for f in futs)
 
-    val_pool = mp.get_context("spawn").Pool(processes=3, maxtasksperchild=20)
+    val_pool = mp.get_context("spawn").Pool(processes=2, maxtasksperchild=4)
     traces = list(val_pool.map(_trace_v2_val_worker, prob_items))
     val_pool.close()
     val_pool.join()
@@ -1281,13 +1286,13 @@ if __name__ == "__main__":
         for cf in CAND_CONFS:
             sub_hc = pd.DataFrame({
                 "id": [t[0] for t in traces],
-                "curves": [json.dumps(format_curves_at_conf(t[1][cfg], cf), separators=(",", ":")) for t in traces],
+                "curves": [t[1][(cfg, cf)] for t in traces],
             })
             det = metric.score_per_well(sol, sub_hc, "id", details=True, n_jobs=1)
             grid_det[(cfg, cf)] = det
             grid_pw[(cfg, cf)] = {k: (v[0] if v is not None else None) for k, v in det.items()}
             arr = np.array([v for v in det.values() if v is not None], dtype=np.float64)
-            tag = "[b12-oof-apriori]" if (cfg == (0.36, 0.20, False) and abs(cf - 0.44) < 1e-6) else "[b12-in-sample]"
+            tag = "[b12-oof-apriori]" if (cfg == (0.36, 0.20, False) and abs(cf - 0.50) < 1e-6) else "[b12-in-sample]"
             report_lines.append(
                 f"{cfg_lbl:20s} | {cf:.2f} | {tag:22s} | {arr[:,0].mean():8.4f} | {arr[:,1].mean():9.2f} | {arr[:,2].mean():10.2f} | {arr[:,3].mean():12.2f}"
             )

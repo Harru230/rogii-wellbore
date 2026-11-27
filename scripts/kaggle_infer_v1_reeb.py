@@ -24,6 +24,7 @@ from PIL import Image
 from scipy.optimize import linear_sum_assignment
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
+from scipy.spatial import cKDTree
 from skimage.measure import approximate_polygon
 from skimage.morphology import skeletonize
 
@@ -38,17 +39,18 @@ REEB_RESIDUAL_CAPS = True
 REEB_GAP_MAX = 2500.0
 REEB_GAP_DX_BASE = 20.0
 REEB_GAP_DX_SLOPE = 0.08
-USE_VFLIP_TTA = True
+TILE_BATCH = 4
+TEST_USE_VFLIP_TTA = False
+MAX_TOTAL_S = 10.0 * 3600
 
 MASK_CONFIGS = [
     (0.36, 0.20, False),  # a-priori baseline hysteresis (~6px wide)
-    (0.45, 0.28, False),  # medium hysteresis (~4.5px)
-    (0.52, 0.36, False),  # tight hysteresis (~3.8px)
     (0.50, None, False),  # single threshold (~4.0px, no lo-contour fattening)
     (0.60, None, False),  # crisp single threshold (~3.2px, PNG-like thickness)
     (0.70, None, False),  # razor-crisp single threshold (~2.4px)
 ]
-CAND_CONFS = [0.32, 0.44, 0.56, 0.68, 0.78]
+CAND_CONFS = [0.36, 0.50, 0.64]
+TTA_AUDIT_CFGS = [(0.50, None, False), (0.60, None, False)]
 
 CROP_H, CROP_W = 768, 1792
 VAL_LIMIT = 80
@@ -1053,22 +1055,205 @@ def extract_scored_curves_reeb(
     return _extract_reeb_core(fg, image=image, prob_u8=prob_u8, **reeb_kwargs)
 
 
+def _resample_in_zone(curves_list: list, zones_arr: np.ndarray, step_px: float = 2.0) -> tuple[list[np.ndarray], list[float]]:
+    """Sample curves at ~step_px resolution strictly inside union of `zone` rectangles without large masks."""
+    out_pts: list[np.ndarray] = []
+    out_arcs: list[float] = []
+    for c in curves_list:
+        pts_acc, arc_acc = [], 0.0
+        cur_pts = []
+        for pt in c:
+            if pt is None:
+                if len(cur_pts) >= 2:
+                    arr = np.asarray(cur_pts, dtype=np.float64)
+                    segs = np.hypot(np.diff(arr[:, 0]), np.diff(arr[:, 1]))
+                    for s_i, sl in enumerate(segs):
+                        if sl < 1e-6:
+                            continue
+                        n_sub = max(2, int(np.ceil(sl / step_px)) + 1)
+                        xs_s = np.linspace(arr[s_i, 0], arr[s_i + 1, 0], n_sub)
+                        ys_s = np.linspace(arr[s_i, 1], arr[s_i + 1, 1], n_sub)
+                        if len(zones_arr) > 0:
+                            in_z = (
+                                (xs_s[:, None] >= zones_arr[:, 0][None, :])
+                                & (xs_s[:, None] <= zones_arr[:, 2][None, :])
+                                & (ys_s[:, None] >= zones_arr[:, 1][None, :])
+                                & (ys_s[:, None] <= zones_arr[:, 3][None, :])
+                            ).any(axis=1)
+                        else:
+                            in_z = np.ones(len(xs_s), dtype=bool)
+                        if in_z.any():
+                            pts_acc.append(np.column_stack([xs_s[in_z], ys_s[in_z]]))
+                            arc_acc += float(sl) * float(in_z.mean())
+                cur_pts = []
+            else:
+                cur_pts.append(pt)
+        if len(cur_pts) >= 2:
+            arr = np.asarray(cur_pts, dtype=np.float64)
+            segs = np.hypot(np.diff(arr[:, 0]), np.diff(arr[:, 1]))
+            for s_i, sl in enumerate(segs):
+                if sl < 1e-6:
+                    continue
+                n_sub = max(2, int(np.ceil(sl / step_px)) + 1)
+                xs_s = np.linspace(arr[s_i, 0], arr[s_i + 1, 0], n_sub)
+                ys_s = np.linspace(arr[s_i, 1], arr[s_i + 1, 1], n_sub)
+                if len(zones_arr) > 0:
+                    in_z = (
+                        (xs_s[:, None] >= zones_arr[:, 0][None, :])
+                        & (xs_s[:, None] <= zones_arr[:, 2][None, :])
+                        & (ys_s[:, None] >= zones_arr[:, 1][None, :])
+                        & (ys_s[:, None] <= zones_arr[:, 3][None, :])
+                    ).any(axis=1)
+                else:
+                    in_z = np.ones(len(xs_s), dtype=bool)
+                if in_z.any():
+                    pts_acc.append(np.column_stack([xs_s[in_z], ys_s[in_z]]))
+                    arc_acc += float(sl) * float(in_z.mean())
+        if arc_acc >= 50.0 and pts_acc:
+            out_pts.append(np.vstack(pts_acc))
+            out_arcs.append(arc_acc)
+    return out_pts, out_arcs
+
+
+def analyze_b12_spurious(sol_df: pd.DataFrame, pred_map: dict[str, str], b12_img_dir: str) -> list[str]:
+    """Memory-safe cKDTree spurious error breakdown: fragment vs grid line vs unannotated ink vs bg noise."""
+    counts = {
+        "n_wells": 0,
+        "n_gt": 0,
+        "n_pred_zone": 0,
+        "n_matched": 0,
+        "spurious_fragment": 0,
+        "spurious_grid_line": 0,
+        "spurious_unannotated_ink": 0,
+        "spurious_bg_noise": 0,
+    }
+    for r in sol_df.itertuples(index=False):
+        wid = str(r.id)
+        img_p = os.path.join(b12_img_dir, f"{wid}.tif")
+        if not os.path.isfile(img_p):
+            continue
+        img = np.asarray(Image.open(img_p).convert("RGB"), dtype=np.uint8)
+        H, W = img.shape[:2]
+        gt_raw = json.loads(r.curves)
+        pred_raw = json.loads(pred_map.get(wid, "[]"))
+        z_str = getattr(r, "zone", None)
+        z_arr = np.asarray(json.loads(z_str), dtype=np.float64) if z_str else np.array([[0.0, 0.0, float(W), float(H)]])
+        if z_arr.ndim != 2 or len(z_arr) == 0:
+            z_arr = np.array([[0.0, 0.0, float(W), float(H)]], dtype=np.float64)
+
+        gt_pts, _ = _resample_in_zone(gt_raw, z_arr)
+        pred_pts, _ = _resample_in_zone(pred_raw, z_arr)
+        counts["n_wells"] += 1
+        counts["n_gt"] += len(gt_pts)
+        counts["n_pred_zone"] += len(pred_pts)
+
+        gt_trees = [cKDTree(g) for g in gt_pts]
+        all_gt_tree = cKDTree(np.vstack(gt_pts)) if gt_pts else None
+        gt_bboxes = [(g[:, 0].min(), g[:, 1].min(), g[:, 0].max(), g[:, 1].max()) for g in gt_pts]
+
+        cands = []
+        p_meta = []
+        for p_idx, pp in enumerate(pred_pts):
+            if all_gt_tree is not None:
+                d_all, _ = all_gt_tree.query(pp, k=1)
+                prec_gt = float((d_all <= 4.5).mean())
+            else:
+                prec_gt = 0.0
+            px0, py0 = float(pp[:, 0].min()), float(pp[:, 1].min())
+            px1, py1 = float(pp[:, 0].max()), float(pp[:, 1].max())
+            ys_i = np.clip(np.rint(pp[:, 1]).astype(np.int32), 0, H - 1)
+            xs_i = np.clip(np.rint(pp[:, 0]).astype(np.int32), 0, W - 1)
+            dark_ink_frac = float((img[ys_i, xs_i].min(axis=1) < 210).mean())
+            p_meta.append((prec_gt, px1 - px0, py1 - py0, dark_ink_frac))
+
+            p_tree = None
+            for g_idx, (gx0, gy0, gx1, gy1) in enumerate(gt_bboxes):
+                if px1 < gx0 - 8.0 or px0 > gx1 + 8.0 or py1 < gy0 - 8.0 or py0 > gy1 + 8.0:
+                    continue
+                dp, _ = gt_trees[g_idx].query(pp, k=1)
+                prec_g = float((dp <= 4.5).mean())
+                if prec_g < 0.15:
+                    continue
+                if p_tree is None:
+                    p_tree = cKDTree(pp)
+                dg, _ = p_tree.query(gt_pts[g_idx], k=1)
+                rec_g = float((dg <= 4.5).mean())
+                f_score = (2.0 * prec_g * rec_g / (prec_g + rec_g)) if (prec_g + rec_g) > 0.0 else 0.0
+                if f_score >= 0.50:
+                    cands.append((f_score, p_idx, g_idx))
+
+        cands.sort(key=lambda t: -t[0])
+        matched_p, matched_g = set(), set()
+        for _, p_idx, g_idx in cands:
+            if p_idx not in matched_p and g_idx not in matched_g:
+                matched_p.add(p_idx)
+                matched_g.add(g_idx)
+        counts["n_matched"] += len(matched_p)
+
+        for p_idx, (prec_gt, x_span, y_span, dark_ink_frac) in enumerate(p_meta):
+            if p_idx in matched_p:
+                continue
+            if prec_gt >= 0.45:
+                counts["spurious_fragment"] += 1
+            elif x_span <= 10.0 or y_span <= 10.0:
+                counts["spurious_grid_line"] += 1
+            elif dark_ink_frac >= 0.35:
+                counts["spurious_unannotated_ink"] += 1
+            else:
+                counts["spurious_bg_noise"] += 1
+        del img
+        gc.collect()
+
+    n_spur = max(
+        1,
+        counts["spurious_fragment"]
+        + counts["spurious_grid_line"]
+        + counts["spurious_unannotated_ink"]
+        + counts["spurious_bg_noise"],
+    )
+    tot_spur = (
+        counts["spurious_fragment"]
+        + counts["spurious_grid_line"]
+        + counts["spurious_unannotated_ink"]
+        + counts["spurious_bg_noise"]
+    )
+    return [
+        f"\n=== REAL NEURAL SPURIOUS BREAKDOWN ({counts['n_wells']} wells | gt={counts['n_gt']} | pred_in_zone={counts['n_pred_zone']} | matched={counts['n_matched']} | spurious={tot_spur}) ===",
+        f"  spurious_fragment       : {counts['spurious_fragment']:4d} ({100.0 * counts['spurious_fragment'] / n_spur:5.1f}%)",
+        f"  spurious_grid_line      : {counts['spurious_grid_line']:4d} ({100.0 * counts['spurious_grid_line'] / n_spur:5.1f}%)",
+        f"  spurious_unannotated_ink: {counts['spurious_unannotated_ink']:4d} ({100.0 * counts['spurious_unannotated_ink'] / n_spur:5.1f}%)",
+        f"  spurious_bg_noise       : {counts['spurious_bg_noise']:4d} ({100.0 * counts['spurious_bg_noise'] / n_spur:5.1f}%)",
+    ]
+
+
 def _trace_b12_worker(item):
-    wid, img_p, npy_p = item
+    wid, img_p, raw_npy_p, tta_npy_p = item
     img = np.asarray(Image.open(img_p).convert("RGB"), dtype=np.uint8)
-    prob_u8 = np.load(npy_p)
-    base_poly = baseline_from_prob(prob_u8, img, pixel_thresh=0.32)
+    prob_raw = np.load(raw_npy_p)
+    base_poly = baseline_from_prob(prob_raw, img, pixel_thresh=0.32)
     base_json = json.dumps([c for c in base_poly if len(c) >= 2], separators=(",", ":"))
-    reeb_by_cfg = {}
+    raw_jsons = {}
     for cfg in MASK_CONFIGS:
         hi, lo, pre_thin = cfg
-        reeb_by_cfg[cfg] = extract_scored_curves_reeb(
-            prob_u8, img, pixel_thresh=hi, lo_thresh=lo, pre_thin=pre_thin
-        )
-    os.remove(npy_p)
-    del img, prob_u8
+        scored = extract_scored_curves_reeb(prob_raw, img, pixel_thresh=hi, lo_thresh=lo, pre_thin=pre_thin)
+        for cf in CAND_CONFS:
+            raw_jsons[(cfg, cf)] = json.dumps(format_curves_at_conf(scored, cf), separators=(",", ":"))
+        del scored
+    del prob_raw
+    os.remove(raw_npy_p)
+
+    prob_tta = np.load(tta_npy_p)
+    tta_jsons = {}
+    for cfg in TTA_AUDIT_CFGS:
+        hi, lo, pre_thin = cfg
+        scored = extract_scored_curves_reeb(prob_tta, img, pixel_thresh=hi, lo_thresh=lo, pre_thin=pre_thin)
+        for cf in CAND_CONFS:
+            tta_jsons[(cfg, cf)] = json.dumps(format_curves_at_conf(scored, cf), separators=(",", ":"))
+        del scored
+    del prob_tta, img
+    os.remove(tta_npy_p)
     gc.collect()
-    return wid, base_json, reeb_by_cfg
+    return wid, base_json, raw_jsons, tta_jsons
 
 
 def _trace_test_worker(item):
@@ -1092,7 +1277,10 @@ if __name__ == "__main__":
 
     import torch
 
-    ckpt_path = find("resnet34d_v1.pt")
+    try:
+        ckpt_path = find("resnet34d_v1_ema.pt")
+    except FileNotFoundError:
+        ckpt_path = find("resnet34d_v1.pt")
     dev0 = "cuda:0" if torch.cuda.is_available() else "cpu"
     if dev0 != "cpu":
         torch.backends.cudnn.benchmark = True
@@ -1105,23 +1293,26 @@ if __name__ == "__main__":
     base_net.load_state_dict(state)
     base_net.eval()
     nets = [copy.deepcopy(base_net).to(d).eval() for d in devices]
+    del base_net, ckpt, state
+    gc.collect()
     for m in nets:
         assert not m.training
-    print(f"Loaded {ckpt_path} on {len(devices)} device(s): {devices} | VFLIP_TTA={USE_VFLIP_TTA}", flush=True)
+    print(f"Loaded {ckpt_path} on {len(devices)} device(s): {devices} | TILE_BATCH={TILE_BATCH} | TEST_TTA={TEST_USE_VFLIP_TTA}", flush=True)
 
-    @torch.no_grad()
-    def predict_prob_u8(img_path: str, gpu_i: int) -> tuple[np.ndarray, np.ndarray]:
+    @torch.inference_mode()
+    def predict_prob_u8(img_path: str, gpu_i: int, return_both_tta: bool = False):
         d, m = devices[gpu_i], nets[gpu_i]
         assert not m.training
         img = np.asarray(Image.open(img_path).convert("RGB"), dtype=np.uint8)
         H, W, _ = img.shape
-        prob_out = np.zeros((H, W), dtype=np.uint8)
+        prob_raw = np.zeros((H, W), dtype=np.uint8)
+        prob_tta = np.zeros((H, W), dtype=np.uint8) if return_both_tta else None
         gx_lut = np.rint(np.linspace(0.0, 255.0, max(2, W))).astype(np.uint8)
         ov = 64
         th, tw = CROP_H - 2 * ov, CROP_W - 2 * ov
         tiles = [(y, x) for y in range(0, H, th) for x in range(0, W, tw)]
-        for b0 in range(0, len(tiles), 2):
-            sel = tiles[b0:b0 + 2]
+        for b0 in range(0, len(tiles), TILE_BATCH):
+            sel = tiles[b0:b0 + TILE_BATCH]
             batch = np.full((len(sel), CROP_H, CROP_W, 4), 255, dtype=np.uint8)
             origins = []
             for j, (y, x) in enumerate(sel):
@@ -1133,18 +1324,26 @@ if __name__ == "__main__":
                 origins.append((y - y0, x - x0))
             t = torch.from_numpy(batch).to(d).permute(0, 3, 1, 2).float() / 255.0
             with torch.autocast("cuda", dtype=torch.float16, enabled=(d != "cpu")):
-                p = torch.sigmoid(m(t).float()[:, 0])
-                if USE_VFLIP_TTA:
+                p1 = torch.sigmoid(m(t).float()[:, 0])
+                if return_both_tta:
                     p_vf = torch.sigmoid(m(t.flip(2)).float()[:, 0]).flip(1)
-                    p = 0.5 * (p + p_vf)
-                pc = (p * 255.0).round().byte().cpu().numpy()
+                    pc1 = (p1 * 255.0).round().byte().cpu().numpy()
+                    pc2 = (0.5 * (p1 + p_vf) * 255.0).round().byte().cpu().numpy()
+                elif TEST_USE_VFLIP_TTA:
+                    p_vf = torch.sigmoid(m(t.flip(2)).float()[:, 0]).flip(1)
+                    pc1 = (0.5 * (p1 + p_vf) * 255.0).round().byte().cpu().numpy()
+                else:
+                    pc1 = (p1 * 255.0).round().byte().cpu().numpy()
             for j, (y, x) in enumerate(sel):
                 hh, ww = min(th, H - y), min(tw, W - x)
                 oy, ox = origins[j]
-                prob_out[y:y + hh, x:x + ww] = pc[j, oy:oy + hh, ox:ox + ww]
-        return img, prob_out
+                prob_raw[y:y + hh, x:x + ww] = pc1[j, oy:oy + hh, ox:ox + ww]
+                if return_both_tta:
+                    prob_tta[y:y + hh, x:x + ww] = pc2[j, oy:oy + hh, ox:ox + ww]
+        del img
+        return (prob_raw, prob_tta) if return_both_tta else prob_raw
 
-    # 1. Held-out `b12` (VAL_LIMIT=80, SEED=2026) head-to-head comparison on IDENTICAL prob maps
+    # 1. Held-out `b12` (`n=80`) head-to-head comparison + `1x` vs `2x` TTA audit + spurious breakdown
     b12_csv = find("train_curves_b12.csv")
     b12_img = find("train_images_b12")
     sol_full = pd.read_csv(b12_csv, dtype={"id": str})
@@ -1158,18 +1357,20 @@ if __name__ == "__main__":
     step = max(2, len(devices) * 2)
     for c0 in range(0, len(val_paths), step):
         ch = val_paths[c0:c0 + step]
-        futs = [gpu_execs[i % len(devices)].submit(predict_prob_u8, p, i % len(devices)) for i, p in enumerate(ch)]
+        futs = [gpu_execs[i % len(devices)].submit(predict_prob_u8, p, i % len(devices), True) for i, p in enumerate(ch)]
         for p, fut in zip(ch, futs):
             wid = Path(p).stem
-            _, prob_u8 = fut.result()
-            npy_p = f"/tmp/rogii_prob/{wid}.npy"
-            np.save(npy_p, prob_u8)
-            prob_files.append((wid, p, npy_p))
-            del prob_u8
+            prob_raw, prob_tta = fut.result()
+            raw_p = f"/tmp/rogii_prob/{wid}_raw.npy"
+            tta_p = f"/tmp/rogii_prob/{wid}_tta.npy"
+            np.save(raw_p, prob_raw)
+            np.save(tta_p, prob_tta)
+            prob_files.append((wid, p, raw_p, tta_p))
+            del prob_raw, prob_tta
         if c0 == 0 or (c0 + len(ch)) % 20 == 0 or (c0 + len(ch)) == len(val_paths):
             print(f"  b12 GPU probs {c0 + len(ch)}/{len(val_paths)} ({time.time()-t_global:.1f}s)", flush=True)
 
-    cpu_pool = mp.get_context("spawn").Pool(processes=3, maxtasksperchild=20)
+    cpu_pool = mp.get_context("spawn").Pool(processes=2, maxtasksperchild=4)
     b12_traces = list(cpu_pool.map(_trace_b12_worker, prob_files))
 
     base_sub = pd.DataFrame({"id": [t[0] for t in b12_traces], "curves": [t[1] for t in b12_traces]})
@@ -1184,12 +1385,19 @@ if __name__ == "__main__":
         lo, hi = np.percentile(bm, [2.5, 97.5])
         return float(vals.mean()), float(bm.std(ddof=1)), float(lo), float(hi)
 
+    def _paired(ref_d, cand_d):
+        pkeys = sorted(k for k in ref_d if ref_d.get(k) is not None and cand_d.get(k) is not None)
+        diffs = np.array([cand_d[k] - ref_d[k] for k in pkeys], dtype=np.float64)
+        bd = diffs[rng.integers(0, len(pkeys), size=(10_000, len(pkeys)))].mean(axis=1)
+        lo, hi = np.percentile(bd, [2.5, 97.5])
+        return float(np.mean([ref_d[k] for k in pkeys])), float(np.mean([cand_d[k] for k in pkeys])), float(diffs.mean()), float(bd.std(ddof=1)), float(lo), float(hi), float((bd > 0).mean())
+
     b_m, b_se, b_lo, b_hi = _boot(base_pw)
     report_lines = [
-        f"=== ROGII PHASE 1 INFER v1 + REEB REPORT (ckpt={ckpt_path}, stem={REEB_MAX_STEM_H}, wg={int(REEB_GAP_MAX)}, caps={REEB_RESIDUAL_CAPS}, VFLIP_TTA={USE_VFLIP_TTA}) ===",
-        f"Baseline on resnet34d prob (thr=0.32) [b12-oof-apriori]: curve_pq={b_m:.4f} (SE={b_se:.4f}, CI=[{b_lo:.4f}, {b_hi:.4f}], "
+        f"=== ROGII PHASE 1 INFER v1 + REEB REPORT (ckpt={ckpt_path}, stem={REEB_MAX_STEM_H}, wg={int(REEB_GAP_MAX)}, caps={REEB_RESIDUAL_CAPS}, TILE_BATCH={TILE_BATCH}) ===",
+        f"Baseline on resnet34d 1x prob (thr=0.32) [b12-oof-apriori]: curve_pq={b_m:.4f} (SE={b_se:.4f}, CI=[{b_lo:.4f}, {b_hi:.4f}], "
         f"pairs={base_arr[:,1].mean():.2f}, missed={base_arr[:,2].mean():.2f}, spurious={base_arr[:,3].mean():.2f})",
-        "\n=== REEB GRID OVER `(hi_thr, lo_thr, pre_thin) x min_conf` ON HELD-OUT `b12` (`n=80`) ===",
+        "\n=== LEAN 12-CONFIG REEB GRID ON HELD-OUT `b12` (`n=80`, `1x` prob) ===",
         "cfg                  | conf | tag                    | curve_pq | pairs/win | missed/win | spurious/win",
         "-" * 100,
     ]
@@ -1204,13 +1412,13 @@ if __name__ == "__main__":
         for cf in CAND_CONFS:
             sub_hc = pd.DataFrame({
                 "id": [t[0] for t in b12_traces],
-                "curves": [json.dumps(format_curves_at_conf(t[2][cfg], cf), separators=(",", ":")) for t in b12_traces],
+                "curves": [t[2][(cfg, cf)] for t in b12_traces],
             })
             det = metric.score_per_well(sol, sub_hc, "id", details=True, n_jobs=1)
             grid_det[(cfg, cf)] = det
             grid_pw[(cfg, cf)] = {k: (v[0] if v is not None else None) for k, v in det.items()}
             arr = np.array([v for v in det.values() if v is not None], dtype=np.float64)
-            tag = "[b12-oof-apriori]" if (cfg == (0.36, 0.20, False) and abs(cf - 0.44) < 1e-6) else "[b12-in-sample]"
+            tag = "[b12-oof-apriori]" if (cfg == (0.36, 0.20, False) and abs(cf - 0.50) < 1e-6) else "[b12-in-sample]"
             line = f"{cfg_lbl:20s} | {cf:.2f} | {tag:22s} | {arr[:,0].mean():8.4f} | {arr[:,1].mean():9.2f} | {arr[:,2].mean():10.2f} | {arr[:,3].mean():12.2f}"
             print(line, flush=True)
             report_lines.append(line)
@@ -1228,23 +1436,57 @@ if __name__ == "__main__":
         dtype=np.float64,
     )
     nm, nse, nlo, nhi = _boot(nested_pw)
+    rm_rb, cm_rb, dm_rb, se_rb, dlo_rb, dhi_rb, p_rb = _paired(base_pw, nested_pw)
 
-    pkeys = sorted(k for k in ids_all if base_pw.get(k) is not None and nested_pw.get(k) is not None)
-    diffs = np.array([nested_pw[k] - base_pw[k] for k in pkeys], dtype=np.float64)
-    bd = diffs[rng.integers(0, len(pkeys), size=(10_000, len(pkeys)))].mean(axis=1)
-    dlo, dhi = np.percentile(bd, [2.5, 97.5])
+    best_full = max(all_keys, key=lambda kk: np.mean([v for v in grid_pw[kk].values() if v is not None]))
+    sel_cfg = best_full[0]
+    sel_hi, sel_lo, sel_thin = sel_cfg
+    sel_conf = best_full[1]
 
     summary_lines = [
-        f"\n=== STRICT [nested] [b12-oof] SCORE (file=train_curves_b12.csv, key=curve_pq) ===",
+        "\n=== STRICT [nested] [b12-oof] SCORE (file=train_curves_b12.csv, key=curve_pq) ===",
         f"  Reeb [nested] : curve_pq={nm:.4f} (SE={nse:.4f}, CI=[{nlo:.4f}, {nhi:.4f}], pairs={nested_det[:,1].mean():.2f}, missed={nested_det[:,2].mean():.2f}, spurious={nested_det[:,3].mean():.2f})",
         f"  Half choices  : for_A={best_for_a}, for_B={best_for_b}",
-        f"  Reeb vs Base  : delta={diffs.mean():+.4f} (SE={bd.std(ddof=1):.4f}, CI=[{dlo:+.4f}, {dhi:+.4f}], P={(bd > 0).mean():.4f})",
+        f"  Reeb vs Base  : {rm_rb:.4f} -> {cm_rb:.4f} | delta={dm_rb:+.4f} (SE={se_rb:.4f}, CI=[{dlo_rb:+.4f}, {dhi_rb:+.4f}], P={p_rb:.4f})",
+        "\n=== 2x V-FLIP TTA vs 1x PAIRED AUDIT (`b12`, at selected min_conf) ===",
     ]
-    best_full = max(all_keys, key=lambda kk: np.mean([v for v in grid_pw[kk].values() if v is not None]))
-    sel_hi, sel_lo, sel_thin = best_full[0]
-    sel_conf = best_full[1]
+    for acfg in TTA_AUDIT_CFGS:
+        sub_tta = pd.DataFrame({"id": [t[0] for t in b12_traces], "curves": [t[3][(acfg, sel_conf)] for t in b12_traces]})
+        det_tta = metric.score_per_well(sol, sub_tta, "id", details=True, n_jobs=1)
+        pw_tta = {k: (v[0] if v is not None else None) for k, v in det_tta.items()}
+        r_m, c_m, d_m, d_se, d_lo, d_hi, p_v = _paired(grid_pw[(acfg, sel_conf)], pw_tta)
+        summary_lines.append(
+            f"  cfg=({acfg[0]:.2f},None)@{sel_conf:.2f}: 1x={r_m:.4f} -> 2x_Vflip={c_m:.4f} | delta={d_m:+.4f} (SE={d_se:.4f}, CI=[{d_lo:+.4f}, {d_hi:+.4f}], P={p_v:.4f})"
+        )
+
+    b12_win_map = {t[0]: t[2][best_full] for t in b12_traces}
+    pd.DataFrame({"id": list(sol["id"]), "curves": [b12_win_map[i] for i in sol["id"]]}).to_csv(
+        "/kaggle/working/b12_v1_pred_curves.csv", index=False
+    )
+    summary_lines.extend(analyze_b12_spurious(sol, b12_win_map, b12_img))
+
+    summary_lines.append("\n=== TOP 10 WORST `b12` WELLS (`curve_pq`, winning Reeb config) ===")
+    summary_lines.append("wid      | n_gt | n_pred | base_pq | reeb_pq |  delta  | pairs | missed | spurious")
+    summary_lines.append("-" * 82)
+    worst = []
+    win_det = grid_det[best_full]
+    for r_row in sol.itertuples(index=False):
+        wid = str(r_row.id)
+        dr = win_det.get(wid)
+        if dr is None:
+            continue
+        bpq = float(base_pw[wid]) if base_pw.get(wid) is not None else float("nan")
+        n_gt_w = len(json.loads(r_row.curves))
+        n_pr_w = len(json.loads(b12_win_map[wid]))
+        worst.append((float(dr[0]), bpq, wid, n_gt_w, n_pr_w, dr))
+    worst.sort(key=lambda t: t[0])
+    for rpq, bpq, wid, n_gt_w, n_pr_w, dr in worst[:10]:
+        summary_lines.append(
+            f"{wid:8s} | {n_gt_w:4d} | {n_pr_w:6d} | {bpq:7.4f} | {rpq:7.4f} | {rpq - bpq:+7.4f} | {dr[1]:5.1f} | {dr[2]:6.1f} | {dr[3]:8.1f}"
+        )
+
     summary_lines.append(
-        f"Selected test config: hi={sel_hi:.2f}, lo={sel_lo}, pre_thin={sel_thin}, min_conf={sel_conf:.2f} -> running 1,000 test wells..."
+        f"\nSelected test config: hi={sel_hi:.2f}, lo={sel_lo}, pre_thin={sel_thin}, min_conf={sel_conf:.2f}, TEST_TTA={TEST_USE_VFLIP_TTA} -> running 1,000 test wells..."
     )
     for l in summary_lines:
         print(l, flush=True)
@@ -1261,16 +1503,18 @@ if __name__ == "__main__":
     os.makedirs("/tmp/rogii_test_prob", exist_ok=True)
     pred_map, waiting = {}, []
     for c0 in range(0, len(t_paths), step):
+        if (time.time() - t_global) > MAX_TOTAL_S:
+            print(f"Runtime guard triggered at {c0}/{len(t_paths)} test wells; flushing.", flush=True)
+            break
         ch = t_paths[c0:c0 + step]
-        futs = [gpu_execs[i % len(devices)].submit(predict_prob_u8, p, i % len(devices)) for i, p in enumerate(ch)]
+        futs = [gpu_execs[i % len(devices)].submit(predict_prob_u8, p, i % len(devices), False) for i, p in enumerate(ch)]
         for wid_p, rp in waiting:
             _, out_json = rp.get()
             pred_map[wid_p] = out_json
         new_waiting = []
         for p, f in zip(ch, futs):
             wid = Path(p).stem
-            img_tmp, prob_u8 = f.result()
-            del img_tmp
+            prob_u8 = f.result()
             npy_p = f"/tmp/rogii_test_prob/{wid}.npy"
             np.save(npy_p, prob_u8)
             del prob_u8
