@@ -165,4 +165,45 @@ Run: `adamppal/rogii-b12-reeb-v7-unseen355` (`2136.4s`, Kaggle CPU, unmodified o
 | `1_png_reeb_v7_frozen` | `[b12-oracle-unseen355]` | **`0.8518`** | `0.0103` | `[0.8313, 0.8719]` | `3.45` | `0.97` | `0.88` | Frozen `stem1200 + widegap` (`mean=3.05s`, `median=1.55s`, `max=15.53s`, `0` cycles) |
 
 - **10,000x paired well-level bootstrap (`[b12-oracle-unseen355]`):** `0.6056 -> 0.8518`, **`delta = +0.2462`** (`SE = 0.0105`, `CI = [+0.2256, +0.2669]`, **`P = 1.0000`**), **`wins/ties/losses = 339 / 2 / 14`** (95.5% wins), **`0` backward cycles** across all 355 unseen wells.
-- **Generalization verdict vs 60-well dev oracle:** On the 60-well dev split, frozen v7 scored `0.8488` (baseline `0.6365`, `+0.2123`); on the 355 completely unseen `b12` wells, frozen v7 scored **`0.8518`** (baseline `0.6056`, `+0.2462`). Zero overfitting on PNG oracle extraction — note this remains a `[b12-oracle-unseen355]` upper bound on clean masks; real neural `[nested]` `[b12-oof]` performance awaits `adamppal/rogii-infer-v1-reeb`.
+- **Generalization verdict vs 60-well dev oracle:** On the 60-well dev split, frozen v7 scored `0.8488` (baseline `0.6365`, `+0.2123`); on the 355 completely unseen `b12` wells, frozen v7 scored **`0.8518`** (baseline `0.6056`, `+0.2462`). Zero overfitting on PNG oracle extraction — note this remains a `[b12-oracle-unseen355]` upper bound on clean masks; real neural `[nested]` `[b12-oof]` performance was subsequently measured in `adamppal/rogii-infer-v1-reeb`.
+
+
+## Real Neural `[nested]` `[b12-oof]` Phase 0 Benchmark: `resnet34d` v1 (3ep EMA) + Reeb v7 (`n=80` wells, `train_curves_b12.csv`)
+
+Run: `adamppal/rogii-infer-v1-reeb` (`305.4 min`, `2x T4`, weights `resnet34d_v1_ema.pt` from `adamppal/rogii-v1-weights`, `1,000/1,000` test wells inferred cleanly, unmodified official `metric.py`, `10,000x` paired well-level bootstrap, seed=`2026`). Source: `work/kaggle_out/rogii-infer-v1-reeb/infer_v1_reeb_report.txt` & `rogii-infer-v1-reeb.log`.
+
+- **Baseline on `resnet34d` `1x` prob (`thr=0.32`) `[b12-oof-apriori]`:** `curve_pq = 0.4203` (`SE = 0.0263`, `95% CI = [0.3698, 0.4721]`, `pairs/win = 1.97`, `missed/win = 3.04`, `spurious/win = 2.10`).
+
+### Lean 12-Config Reeb Grid on Held-Out `b12` (`n=80`, `1x` prob, `stem1200 + wg2500 + caps`)
+
+| Config `(hi, lo, thin)` | `min_conf` | Tag | `curve_pq` | `pairs/win` | `missed/win` | `spurious/win` |
+|---|---:|---|---:|---:|---:|---:|
+| `(0.36, 0.20, raw)` | `0.36` | `[b12-in-sample]` | `0.5425` | `3.04` | `1.97` | `4.22` |
+| `(0.36, 0.20, raw)` | `0.50` | `[b12-oof-apriori]` | `0.5600` | `3.04` | `1.98` | `3.74` |
+| `(0.36, 0.20, raw)` | `0.64` | `[b12-in-sample]` | **`0.5753`** | `2.98` | `2.03` | `3.14` |
+| `(0.50, None, raw)` | `0.36` | `[b12-in-sample]` | `0.5488` | `3.24` | `1.77` | `4.86` |
+| `(0.50, None, raw)` | `0.50` | `[b12-in-sample]` | `0.5488` | `3.24` | `1.77` | `4.86` |
+| `(0.50, None, raw)` | `0.64` | `[b12-in-sample]` | `0.5564` | `3.24` | `1.77` | `4.61` |
+| `(0.60, None, raw)` | `0.36` | `[b12-in-sample]` | `0.5347` | `3.22` | `1.79` | `5.35` |
+| `(0.60, None, raw)` | `0.50` | `[b12-in-sample]` | `0.5347` | `3.22` | `1.79` | `5.35` |
+| `(0.60, None, raw)` | `0.64` | `[b12-in-sample]` | `0.5348` | `3.22` | `1.79` | `5.34` |
+| `(0.70, None, raw)` | `0.36` | `[b12-in-sample]` | `0.5013` | `3.15` | `1.86` | `6.40` |
+| `(0.70, None, raw)` | `0.50` | `[b12-in-sample]` | `0.5013` | `3.15` | `1.86` | `6.40` |
+| `(0.70, None, raw)` | `0.64` | `[b12-in-sample]` | `0.5013` | `3.15` | `1.86` | `6.40` |
+
+- **Strict `[nested]` `[b12-oof]` (`40 -> 40`):** **`0.5753`** (`SE = 0.0272`, `95% CI = [0.5219, 0.6287]`, `pairs = 2.98`, `missed = 2.03`, `spurious = 3.14`; `for_A = for_B = ((0.36, 0.20, False), 0.64)`).
+- **Paired `Reeb v7 vs Baseline` (same `resnet34d_v1_ema` `1x` prob):** `0.4203 -> 0.5753`, **`delta = +0.1550`** (`SE = 0.0218`, `95% CI = [+0.1140, +0.1986]`, **`P = 1.0000`**). Already `+0.1430` above host official baseline (`0.4323`).
+- **`2x V-flip TTA vs 1x` paired audit (`b12`, at `min_conf = 0.64`):**
+  - `(0.50, None)`: `0.5564 -> 0.5624`, **`delta = +0.0061`** (`SE = 0.0023`, `CI = [+0.0017, +0.0109]`, **`P = 0.9971`**)
+  - `(0.60, None)`: `0.5348 -> 0.5418`, **`delta = +0.0070`** (`SE = 0.0018`, `CI = [+0.0035, +0.0106]`, **`P = 1.0000`**)
+- **Real neural spurious breakdown (`80` wells | `gt=668` | `pred_in_zone=3330` | `matched=249` | `spurious=3081`):**
+  - `spurious_fragment`: **`2,447 (79.4%)`**
+  - `spurious_unannotated_ink`: `548 (17.8%)`
+  - `spurious_bg_noise`: `75 (2.4%)`
+  - `spurious_grid_line`: `11 (0.4%)`
+- **Worst `b12` wells & diagnostic findings:**
+  - Fragmentation dominates (`79.4%` of all spurious curves; worst wells `fb4c2baf`: `1 GT -> 238 pred, pq=0.0000`; `fff8a87b`: `1 GT -> 300 pred, pq=0.1446`; `f36cd50e`: `12 GT -> 113 pred, spurious=16.2/win, pq=0.2366`).
+  - Raising single threshold (`0.50..0.70`) without hysteresis (`lo=0.20`) improved `pairs/win` (`2.98 -> 3.24`) and reduced `missed/win` (`2.03 -> 1.77`), but shattered curves across neural probability dips (`spurious 3.14 -> 6.40`).
+  - At `(0.36, 0.20)`, score was still monotonically rising at the upper edge `min_conf=0.64` (`0.5425 -> 0.5600 -> 0.5753`), motivating Phase 1 fragmentation fixes (tile logit blending + hysteresis `(hi>=0.50, lo=0.20)` + `min_conf`/`min_track_len` + orientation-perpendicular Continuous Ridge NMS) and `v2` before Curve-Level Ranker for the `17.8%` unannotated ink.
+- **First Submission (`submission.csv.zip`):** Validated `1,000/1,000` non-empty wells (`0` empty, `0` nulls, `min/med/max_curves = 1 / 31.0 / 300`, `304 MB`, `testzip: None`); Public LB status: `submitted 2026-11-27 22:32 UTC` (`SubmissionStatus.PENDING` at log time).
+
