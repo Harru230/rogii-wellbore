@@ -134,3 +134,13 @@ Run: `adamppal/rogii-b12-reeb-v7-thin` (`590.4s`, Kaggle CPU, unmodified officia
   - **Decision:** Adopt `stem1200 + widegap` (`0.8488` PNG, `0` cycles, `median=1.33s/well`) as default; drop `pre_thin=True` from CNN inference/val sweeps and control stroke thickness directly via higher raw probability thresholds (`0.50`–`0.70`) on continuous `sigma=1.5` probability maps.
 
 
+## Phase 1 Training Forensics: `rogii-train-v1-resnet34d` Timeout & 29x Target Speedup
+
+- `adamppal/rogii-train-v1-resnet34d` (`2x T4`) trained Epochs 1–3 (`loss: 0.4718 -> 0.3379 -> 0.3364`) at `~12,000s` (`~3.3h`) per epoch and hit Kaggle's 12h timeout (`CANCEL_ACKNOWLEDGED`, `files: []`) during Epoch 4.
+- **Root cause:** Inside `build_crop_targets_f16`, allocating/clearing a full `768x1792` `seg_canvas` and scanning 4 full-frame arrays per curve segment without clipping full-well polylines took `3,097 ms/crop` locally (`>90%` GPU idle time).
+- **Fix (applied to `scripts/kaggle_train_v1_reeb.py` and `scripts/kaggle_train_v2_convnext.py`):**
+  1. Pre-split curves once per well + vectorized bbox pre-filter + Liang-Barsky float clipping into crop bounds + direct clipped `cv2.line` rendering into `c2`/`s2` (`106 ms/crop` locally = **`29.1x` speedup** with exact `cm`/`jm` parity and `0.992` orientation correlation).
+  2. 4-thread async chunk prefetching (`prefetch_exec` overlapping CPU sampling with GPU training) + `CROPS_PER_WELL=6` + `EMA(0.998)` + wall-clock safety guard (`MAX_TRAIN_S`).
+
+
+

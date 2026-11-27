@@ -33,15 +33,16 @@ Image.MAX_IMAGE_PIXELS = None
 
 BACKBONE = "convnext_tiny.fb_in1k"
 CROP_H, CROP_W = 768, 1792
-WELLS_PER_EPOCH = 2200
-CROPS_PER_WELL, POS_CROPS = 4, 3
+WELLS_PER_EPOCH = 1100
+CROPS_PER_WELL, POS_CROPS = 6, 4
 EPOCHS = 8
-WELL_CHUNK = 24
+WELL_CHUNK = 16
 VAL_LIMIT = 80
 LR = 5e-4
 WEIGHT_DECAY = 1e-2
 EMA_DECAY = 0.998
 SEED = 2026
+MAX_TRAIN_S = 4.5 * 3600
 
 MAX_CURVES, MAX_POINTS, INF = 300, 4_800_000, 1e6
 REEB_MAX_STEM_H = 1200
@@ -119,7 +120,43 @@ def split_parts(c):
     return parts
 
 
-def build_crop_targets_f16(curves, z_arr, x0, y0, crop_w=CROP_W, crop_h=CROP_H, sigma_c=1.5, sigma_j=2.5):
+def _clip_seg_to_box(
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+    xmin: float,
+    ymin: float,
+    xmax: float,
+    ymax: float,
+) -> tuple[tuple[int, int], tuple[int, int]] | None:
+    """Liang-Barsky segment clipping preventing int16/int32 OpenCV overflow on tall wells."""
+    dx = bx - ax
+    dy = by - ay
+    t0, t1 = 0.0, 1.0
+    for p, q in ((-dx, ax - xmin), (dx, xmax - ax), (-dy, ay - ymin), (dy, ymax - ay)):
+        if abs(p) < 1e-12:
+            if q < 0.0:
+                return None
+        else:
+            t = q / p
+            if p < 0.0:
+                if t > t1:
+                    return None
+                if t > t0:
+                    t0 = t
+            else:
+                if t < t0:
+                    return None
+                if t < t1:
+                    t1 = t
+    return (
+        (int(round(ax + t0 * dx)), int(round(ay + t0 * dy))),
+        (int(round(ax + t1 * dx)), int(round(ay + t1 * dy))),
+    )
+
+
+def build_crop_targets_f16(parsed_curves, z_arr, x0, y0, crop_w=CROP_W, crop_h=CROP_H, sigma_c=1.5, sigma_j=2.5):
     zone_mask = np.zeros((crop_h, crop_w), dtype=np.uint8)
     for zx0, zy0, zx1, zy1 in z_arr:
         ix0, iy0 = max(0, int(np.floor(zx0 - x0))), max(0, int(np.floor(zy0 - y0)))
@@ -129,38 +166,60 @@ def build_crop_targets_f16(curves, z_arr, x0, y0, crop_w=CROP_W, crop_h=CROP_H, 
 
     raw_1px = np.zeros((crop_h, crop_w), dtype=np.uint8)
     junc_count = np.zeros((crop_h, crop_w), dtype=np.uint16)
-    cos2_sum = np.zeros((crop_h, crop_w), dtype=np.float32)
-    sin2_sum = np.zeros((crop_h, crop_w), dtype=np.float32)
-    dir_hits = np.zeros((crop_h, crop_w), dtype=np.uint16)
     touched_j = np.zeros((crop_h, crop_w), dtype=np.uint8)
-    seg_canvas = np.zeros((crop_h, crop_w), dtype=np.uint8)
+    c2 = np.zeros((crop_h, crop_w), dtype=np.float32)
+    s2 = np.zeros((crop_h, crop_w), dtype=np.float32)
 
-    for c in curves:
+    x_lo, x_hi = float(x0) - 16.0, float(x0 + crop_w) + 16.0
+    y_lo, y_hi = float(y0) - 16.0, float(y0 + crop_h) + 16.0
+    bx_max, by_max = float(crop_w + 8), float(crop_h + 8)
+
+    for parts in parsed_curves:
         touched_j.fill(0)
         has_any = False
-        for part in split_parts(c):
-            if part[:, 0].max() < x0 - 16 or part[:, 0].min() > x0 + crop_w + 16 or part[:, 1].max() < y0 - 16 or part[:, 1].min() > y0 + crop_h + 16:
+        for part in parts:
+            if (
+                part[:, 0].max() < x_lo
+                or part[:, 0].min() > x_hi
+                or part[:, 1].max() < y_lo
+                or part[:, 1].min() > y_hi
+            ):
                 continue
-            local = part - np.array([[x0, y0]], dtype=np.float64)
-            pts_i = np.rint(local).astype(np.int32)
-            cv2.polylines(raw_1px, [pts_i.reshape(-1, 1, 2)], False, 1, thickness=1, lineType=cv2.LINE_8)
-            cv2.polylines(touched_j, [pts_i.reshape(-1, 1, 2)], False, 1, thickness=5, lineType=cv2.LINE_8)
-            has_any = True
-            diffs = np.diff(local, axis=0)
+            p0, p1 = part[:-1], part[1:]
+            in_box = (
+                (np.maximum(p0[:, 1], p1[:, 1]) >= y_lo)
+                & (np.minimum(p0[:, 1], p1[:, 1]) <= y_hi)
+                & (np.maximum(p0[:, 0], p1[:, 0]) >= x_lo)
+                & (np.minimum(p0[:, 0], p1[:, 0]) <= x_hi)
+            )
+            idxs = np.flatnonzero(in_box)
+            if len(idxs) == 0:
+                continue
+            diffs = p1 - p0
             norms = np.hypot(diffs[:, 0], diffs[:, 1])
-            for s_idx in range(len(diffs)):
-                if norms[s_idx] < 1e-6:
+            for s_idx in idxs.tolist():
+                nrm = float(norms[s_idx])
+                if nrm < 1e-6:
                     continue
-                pa, pb = pts_i[s_idx], pts_i[s_idx + 1]
-                if max(pa[0], pb[0]) < -4 or min(pa[0], pb[0]) >= crop_w + 4 or max(pa[1], pb[1]) < -4 or min(pa[1], pb[1]) >= crop_h + 4:
+                clipped = _clip_seg_to_box(
+                    float(p0[s_idx, 0] - x0),
+                    float(p0[s_idx, 1] - y0),
+                    float(p1[s_idx, 0] - x0),
+                    float(p1[s_idx, 1] - y0),
+                    -8.0,
+                    -8.0,
+                    bx_max,
+                    by_max,
+                )
+                if clipped is None:
                     continue
-                ux, uy = diffs[s_idx, 0] / norms[s_idx], diffs[s_idx, 1] / norms[s_idx]
-                seg_canvas.fill(0)
-                cv2.line(seg_canvas, tuple(pa.tolist()), tuple(pb.tolist()), 1, thickness=4, lineType=cv2.LINE_8)
-                sel = seg_canvas > 0
-                cos2_sum[sel] += float(ux * ux - uy * uy)
-                sin2_sum[sel] += float(2.0 * ux * uy)
-                dir_hits[sel] += 1
+                pa, pb = clipped
+                cv2.line(raw_1px, pa, pb, 1, thickness=1, lineType=cv2.LINE_8)
+                cv2.line(touched_j, pa, pb, 1, thickness=5, lineType=cv2.LINE_8)
+                has_any = True
+                ux, uy = float(diffs[s_idx, 0] / nrm), float(diffs[s_idx, 1] / nrm)
+                cv2.line(c2, pa, pb, float(ux * ux - uy * uy), thickness=4, lineType=cv2.LINE_8)
+                cv2.line(s2, pa, pb, float(2.0 * ux * uy), thickness=4, lineType=cv2.LINE_8)
         if has_any:
             junc_count += touched_j
 
@@ -178,10 +237,9 @@ def build_crop_targets_f16(curves, z_arr, x0, y0, crop_w=CROP_W, crop_h=CROP_H, 
     else:
         jm = np.zeros((crop_h, crop_w), dtype=np.float32)
 
-    denom = np.maximum(np.hypot(cos2_sum, sin2_sum), 1e-6)
-    vd = (dir_hits > 0) & (junc_count < 2) & (zone_mask > 0)
-    c2 = np.where(vd, cos2_sum / denom, 0.0).astype(np.float32)
-    s2 = np.where(vd, sin2_sum / denom, 0.0).astype(np.float32)
+    invalid = (junc_count >= 2) | (zone_mask == 0)
+    c2[invalid] = 0.0
+    s2[invalid] = 0.0
     return np.stack([cm, jm, c2, s2], axis=0).astype(np.float16), zone_mask[None, :, :]
 
 
@@ -190,9 +248,11 @@ def worker_sample_well(args):
     rng = np.random.default_rng((zlib.crc32(wid.encode("utf-8")) + ep_seed * 1_000_003) & 0xFFFFFFFF)
     img = np.asarray(Image.open(img_path).convert("RGB"), dtype=np.uint8)
     H, W = img.shape[:2]
-    curves = json.loads(curves_str)
+    parsed_curves = [split_parts(c) for c in json.loads(curves_str)]
     z_arr = np.asarray(json.loads(zone_str), dtype=np.float64)
-    all_pts = [p for c in curves for p in split_parts(c)]
+    if z_arr.ndim != 2 or len(z_arr) == 0:
+        z_arr = np.array([[0.0, 0.0, float(W), float(H)]], dtype=np.float64)
+    all_pts = [p for parts in parsed_curves for p in parts]
     pts_cat = np.concatenate(all_pts, axis=0) if all_pts else np.zeros((0, 2))
 
     xs = np.full((CROPS_PER_WELL, CROP_H, CROP_W, 4), 255, dtype=np.uint8)
@@ -226,7 +286,7 @@ def worker_sample_well(args):
         hh, ww = min(CROP_H, H - y0), min(CROP_W, W - x0)
         xs[k, :hh, :ww, :3] = img[y0:y0 + hh, x0:x0 + ww]
         xs[k, :, :ww, 3] = gx_lut[x0:x0 + ww][None, :]
-        tg[k], zm[k] = build_crop_targets_f16(curves, z_arr, x0, y0)
+        tg[k], zm[k] = build_crop_targets_f16(parsed_curves, z_arr, x0, y0)
     del img
     return xs, tg, zm
 
@@ -964,7 +1024,8 @@ if __name__ == "__main__":
     import torch.nn as nn
     import torch.nn.functional as F
 
-    cpu_pool = ThreadPoolExecutor(max_workers=2)
+    cpu_pool = ThreadPoolExecutor(max_workers=4)
+    prefetch_exec = ThreadPoolExecutor(max_workers=1)
     train_jobs = []
     for b_idx in range(1, 12):
         b_name = f"b{b_idx:02d}"
@@ -1032,19 +1093,39 @@ if __name__ == "__main__":
         for be, b in zip(ema_net.buffers(), net.buffers()):
             be.copy_(b)
 
+    def _fetch_chunk(sub_jobs):
+        sampled = list(cpu_pool.map(worker_sample_well, sub_jobs))
+        return (
+            np.concatenate([s[0] for s in sampled], axis=0),
+            np.concatenate([s[1] for s in sampled], axis=0),
+            np.concatenate([s[2] for s in sampled], axis=0),
+        )
+
     for ep in range(EPOCHS):
+        if ep >= 1 and (time.time() - t_global) > MAX_TRAIN_S:
+            print(f"Training budget reached at epoch {ep}/{EPOCHS} ({(time.time()-t_global)/3600:.2f}h); moving to eval.", flush=True)
+            break
         model.train()
         ep_t0 = time.time()
         start_w = (ep * ep_n) % len(train_jobs)
         order_w = np.take(order_all, np.arange(start_w, start_w + ep_n), mode="wrap")
-        ep_loss, ep_steps = 0.0, 0
-        for c0 in range(0, len(order_w), WELL_CHUNK):
-            sub_jobs = [(*train_jobs[i], ep * 100 + c0) for i in order_w[c0:c0 + WELL_CHUNK]]
-            sampled = list(cpu_pool.map(worker_sample_well, sub_jobs))
-            Xc = np.concatenate([s[0] for s in sampled], axis=0)
-            Tc = np.concatenate([s[1] for s in sampled], axis=0)
-            Zc = np.concatenate([s[2] for s in sampled], axis=0)
-            del sampled
+        chunk_starts = list(range(0, len(order_w), WELL_CHUNK))
+
+        def _jobs_for(c0):
+            return [(*train_jobs[i], ep * 1000 + c0) for i in order_w[c0:c0 + WELL_CHUNK]]
+
+        ep_loss, ep_steps, wait_t, gpu_t = 0.0, 0, 0.0, 0.0
+        next_fut = prefetch_exec.submit(_fetch_chunk, _jobs_for(chunk_starts[0])) if chunk_starts else None
+        for ch_idx, c0 in enumerate(chunk_starts):
+            t_w0 = time.time()
+            Xc, Tc, Zc = next_fut.result()
+            wait_t += time.time() - t_w0
+            if ch_idx + 1 < len(chunk_starts):
+                next_fut = prefetch_exec.submit(_fetch_chunk, _jobs_for(chunk_starts[ch_idx + 1]))
+            else:
+                next_fut = None
+
+            t_g0 = time.time()
             perm = rng.permutation(len(Xc))
             opt.zero_grad(set_to_none=True)
             accum_cnt = 0
@@ -1087,14 +1168,24 @@ if __name__ == "__main__":
                 if sched_steps < total_steps:
                     sched.step()
                     sched_steps += 1
+            gpu_t += time.time() - t_g0
+            if ep == 0 and ch_idx == 0:
+                print(
+                    f"  [Ep 1 chunk 1/{len(chunk_starts)}] wait={wait_t:.1f}s gpu={gpu_t:.1f}s loss={ep_loss/max(1,ep_steps):.4f}",
+                    flush=True,
+                )
             del Xc, Tc, Zc
             gc.collect()
         torch.save(
             {"arch": BACKBONE, "epoch": ep, "model": ema_net.state_dict(), "raw_model": net.state_dict()},
             "/kaggle/working/convnext_tiny_v2.pt",
         )
-        print(f"Epoch {ep+1}/{EPOCHS} | loss={ep_loss/max(1,ep_steps):.4f} | {time.time()-ep_t0:.1f}s", flush=True)
+        print(
+            f"Epoch {ep+1}/{EPOCHS} | loss={ep_loss/max(1,ep_steps):.4f} | total={time.time()-ep_t0:.1f}s | wait={wait_t:.1f}s | gpu={gpu_t:.1f}s",
+            flush=True,
+        )
 
+    prefetch_exec.shutdown(wait=True)
     cpu_pool.shutdown(wait=True)
 
     # Validation ONLY on held-out `b12` (80 wells, EMA model, 2x V-flip TTA + Reeb extractor + nested 2-fold select)
