@@ -1101,6 +1101,7 @@ if __name__ == "__main__":
             np.concatenate([s[2] for s in sampled], axis=0),
         )
 
+    budget_hit = False
     for ep in range(EPOCHS):
         if ep >= 1 and (time.time() - t_global) > MAX_TRAIN_S:
             print(f"Training budget reached at epoch {ep}/{EPOCHS} ({(time.time()-t_global)/3600:.2f}h); moving to eval.", flush=True)
@@ -1176,6 +1177,22 @@ if __name__ == "__main__":
                 )
             del Xc, Tc, Zc
             gc.collect()
+            if (time.time() - t_global) > MAX_TRAIN_S:
+                torch.save(
+                    {"arch": BACKBONE, "epoch": ep, "chunk": ch_idx + 1, "model": ema_net.state_dict(), "raw_model": net.state_dict()},
+                    "/kaggle/working/convnext_tiny_v2.pt",
+                )
+                print(
+                    f"Mid-epoch budget reached at epoch {ep+1}/{EPOCHS} chunk {ch_idx+1}/{len(chunk_starts)} ({(time.time()-t_global)/3600:.2f}h); saved checkpoint & moving to eval.",
+                    flush=True,
+                )
+                budget_hit = True
+                break
+        if budget_hit:
+            if next_fut is not None:
+                _ = next_fut.result()
+                del _
+            break
         torch.save(
             {"arch": BACKBONE, "epoch": ep, "model": ema_net.state_dict(), "raw_model": net.state_dict()},
             "/kaggle/working/convnext_tiny_v2.pt",
