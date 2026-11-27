@@ -1,9 +1,9 @@
 # Self-contained Kaggle GPU (`2x T4`) Phase 2 Pipeline: Diverse MIT Backbone `convnext_tiny.fb_in1k` + EMA
 # Upgrades over Phase 1 (`resnet34d`):
-#   1. ConvNeXt-Tiny (`convnext_tiny.fb_in1k`, MIT license per LICENSES.md) + Stride-1/2 Full-Res UNet + `x/W` CoordConv
-#   2. 8 epochs x 2,200 wells/epoch (~3.2 full passes of 5,498 `b01..b11` wells), LR=5e-4, WD=1e-2, EMA(0.998)
-#   3. Rich GPU augmentations: 50% V-flip + 50% H-flip + 50% RGB channel permutation + brightness/contrast jitter
-#   4. Validation-only on held-out `b12` (80 wells, 2x V-flip TTA) with finalized Reeb extractor + nested (40->40) eval.
+#   1. ConvNeXt-Tiny (`convnext_tiny.fb_in1k`, MIT license per LICENSES.md) + Stride-1/2 GroupNorm UNet + `x/W` CoordConv
+#   2. Env-configurable training budget (default: 4 epochs x 1,100 wells/epoch, aligned OneCycleLR cooldown, sigma_c=1.5)
+#   3. Rich active-region augmentations: V-flip + H-flip strictly inside [:hh, :ww] (preserves right/bottom padding) + RGB perm + jitter
+#   4. Decoupled training by default (`ROGII_RUN_VAL=0`); set `ROGII_RUN_VAL=1` for held-out `b12` Reeb + nested eval.
 from __future__ import annotations
 
 from collections import deque
@@ -33,16 +33,19 @@ Image.MAX_IMAGE_PIXELS = None
 
 BACKBONE = "convnext_tiny.fb_in1k"
 CROP_H, CROP_W = 768, 1792
-WELLS_PER_EPOCH = 1100
+WELLS_PER_EPOCH = int(os.environ.get("ROGII_WELLS_PER_EPOCH", "1100"))
 CROPS_PER_WELL, POS_CROPS = 6, 4
-EPOCHS = 8
+EPOCHS = int(os.environ.get("ROGII_EPOCHS", "4"))
 WELL_CHUNK = 16
-VAL_LIMIT = 80
-LR = 5e-4
+VAL_LIMIT = int(os.environ.get("ROGII_VAL_LIMIT", "80"))
+LR = float(os.environ.get("ROGII_LR", "5e-4"))
 WEIGHT_DECAY = 1e-2
 EMA_DECAY = 0.998
 SEED = 2026
-MAX_TRAIN_S = 4.5 * 3600
+MAX_TRAIN_S = float(os.environ.get("ROGII_MAX_TRAIN_HOURS", "9.5")) * 3600.0
+RUN_VAL = os.environ.get("ROGII_RUN_VAL", "0") == "1"
+DATA_ROOT = os.environ.get("ROGII_DATA_ROOT", "/kaggle/input")
+OUT_DIR = Path(os.environ.get("ROGII_OUT_DIR", "/kaggle/working"))
 
 MAX_CURVES, MAX_POINTS, INF = 300, 4_800_000, 1e6
 REEB_MAX_STEM_H = 1200
@@ -63,7 +66,7 @@ MASK_CONFIGS = [
 CAND_CONFS = [0.36, 0.50, 0.64]
 
 
-def find(name, root="/kaggle/input"):
+def find(name, root=DATA_ROOT):
     for dp, dns, fns in os.walk(root):
         if name in dns or name in fns:
             return os.path.join(dp, name)
@@ -256,6 +259,7 @@ def worker_sample_well(args):
     xs = np.full((CROPS_PER_WELL, CROP_H, CROP_W, 4), 255, dtype=np.uint8)
     tg = np.zeros((CROPS_PER_WELL, 4, CROP_H, CROP_W), dtype=np.float16)
     zm = np.zeros((CROPS_PER_WELL, 1, CROP_H, CROP_W), dtype=np.uint8)
+    hw = np.zeros((CROPS_PER_WELL, 2), dtype=np.int16)
     gx_lut = np.rint(np.linspace(0.0, 255.0, max(2, W))).astype(np.uint8)
 
     for k in range(CROPS_PER_WELL):
@@ -282,15 +286,88 @@ def worker_sample_well(args):
         x0 = max(0, min(x0, max(0, W - CROP_W)))
         y0 = max(0, min(y0, max(0, H - CROP_H)))
         hh, ww = min(CROP_H, H - y0), min(CROP_W, W - x0)
+        hw[k, 0] = hh
+        hw[k, 1] = ww
         xs[k, :hh, :ww, :3] = img[y0:y0 + hh, x0:x0 + ww]
         xs[k, :, :ww, 3] = gx_lut[x0:x0 + ww][None, :]
         tg[k], zm[k] = build_crop_targets_f16(parsed_curves, z_arr, x0, y0)
     del img
-    return xs, tg, zm
+    return xs, tg, zm, hw
+
+
+def flip_active_crops_np(
+    x_batch: np.ndarray,
+    tg_batch: np.ndarray,
+    zm_batch: np.ndarray,
+    hw_batch: np.ndarray,
+    do_vflip: bool = False,
+    do_hflip: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Flip RGB/targets/zone strictly inside each crop's active [:hh, :ww] region.
+
+    Keeps white right/bottom padding aligned to the right/bottom edges (matching inference),
+    mirrors x/W CoordConv on active width [:ww] via `255 - reversed`, and negates sin(2*theta)
+    (tg[:, 3]) once per spatial reflection. Returns C-contiguous copies safe for torch.from_numpy.
+    """
+    x = np.array(x_batch, copy=True)
+    tg = np.array(tg_batch, copy=True)
+    zm = np.array(zm_batch, copy=True)
+    if not do_vflip and not do_hflip:
+        return x, tg, zm
+    B, H, W = x.shape[:3]
+    for i in range(B):
+        hh = min(H, max(0, int(hw_batch[i, 0])))
+        ww = min(W, max(0, int(hw_batch[i, 1])))
+        if hh == 0 or ww == 0:
+            continue
+        if do_vflip:
+            x[i, :hh, :ww, :3] = x[i, :hh, :ww, :3][::-1, :, :]
+            tg[i, :, :hh, :ww] = tg[i, :, :hh, :ww][:, ::-1, :]
+            tg[i, 3, :hh, :ww] = -tg[i, 3, :hh, :ww]
+            zm[i, :, :hh, :ww] = zm[i, :, :hh, :ww][:, ::-1, :]
+        if do_hflip:
+            x[i, :hh, :ww, :3] = x[i, :hh, :ww, :3][:, ::-1, :]
+            x[i, :, :ww, 3] = np.uint8(255) - x[i, :, :ww, 3][:, ::-1]
+            tg[i, :, :hh, :ww] = tg[i, :, :hh, :ww][:, :, ::-1]
+            tg[i, 3, :hh, :ww] = -tg[i, 3, :hh, :ww]
+            zm[i, :, :hh, :ww] = zm[i, :, :hh, :ww][:, :, ::-1]
+    return x, tg, zm
+
+
+def compute_total_optimizer_steps(
+    n_train_wells: int,
+    wells_per_epoch: int,
+    epochs: int,
+    well_chunk: int,
+    crops_per_well: int,
+    n_gpus: int,
+) -> tuple[int, int, int, int]:
+    """Exact optimizer step count matching the chunk/micro-batch/grad-accum loop."""
+    micro_batch = 2 * max(1, n_gpus)
+    grad_accum = 2 if n_gpus <= 1 else 1
+    ep_n = min(wells_per_epoch, n_train_wells)
+    steps_per_ep = 0
+    for c0 in range(0, ep_n, well_chunk):
+        n_crops = min(well_chunk, ep_n - c0) * crops_per_well
+        n_micro = 0
+        for s_idx in range(0, n_crops, micro_batch):
+            b_len = min(micro_batch, n_crops - s_idx)
+            if n_gpus > 1 and b_len < n_gpus:
+                continue
+            n_micro += 1
+        steps_per_ep += (n_micro + grad_accum - 1) // grad_accum
+    return epochs * max(1, steps_per_ep), steps_per_ep, micro_batch, grad_accum
+
+
+def _gn_groups(ch: int, target: int = 8) -> int:
+    for g in (target, 4, 2, 1):
+        if ch % g == 0:
+            return g
+    return 1
 
 
 def build_convnext_tiny_unet(backbone: str = BACKBONE, pretrained: bool = True):
-    """Lazy-imported ConvNeXt-Tiny (`convnext_tiny.fb_in1k`, MIT) + Stride-1/2 Full-Res UNet."""
+    """Lazy-imported ConvNeXt-Tiny (`convnext_tiny.fb_in1k`, MIT) + Stride-1/2 GroupNorm UNet."""
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
@@ -300,14 +377,14 @@ def build_convnext_tiny_unet(backbone: str = BACKBONE, pretrained: bool = True):
         def __init__(self, in_ch, out_ch, stride=1):
             super().__init__()
             self.conv1 = nn.Conv2d(in_ch, out_ch, 3, stride=stride, padding=1, bias=False)
-            self.bn1 = nn.BatchNorm2d(out_ch)
+            self.norm1 = nn.GroupNorm(_gn_groups(out_ch), out_ch)
             self.conv2 = nn.Conv2d(out_ch, out_ch, 3, padding=1, bias=False)
-            self.bn2 = nn.BatchNorm2d(out_ch)
+            self.norm2 = nn.GroupNorm(_gn_groups(out_ch), out_ch)
             self.skip = nn.Identity() if (in_ch == out_ch and stride == 1) else nn.Conv2d(in_ch, out_ch, 1, stride=stride, bias=False)
 
         def forward(self, x):
-            h = F.silu(self.bn1(self.conv1(x)), inplace=True)
-            return F.silu(self.bn2(self.conv2(h)) + self.skip(x), inplace=True)
+            h = F.silu(self.norm1(self.conv1(x)), inplace=True)
+            return F.silu(self.norm2(self.conv2(h)) + self.skip(x), inplace=True)
 
     class FullResTimmUNet(nn.Module):
         def __init__(self, enc_name: str, is_pretrained: bool):
@@ -1018,8 +1095,11 @@ def _trace_v2_val_worker(item):
 
 if __name__ == "__main__":
     t_global = time.time()
-    sys.path.insert(0, os.path.dirname(find("metric.py")))
-    import metric  # unmodified official competition metric
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    ckpt_path = OUT_DIR / "convnext_tiny_v2.pt"
+    if RUN_VAL:
+        sys.path.insert(0, os.path.dirname(find("metric.py")))
+        import metric  # unmodified official competition metric
 
     import torch
     import torch.nn as nn
@@ -1070,17 +1150,18 @@ if __name__ == "__main__":
 
     n_gpus = torch.cuda.device_count()
     model = nn.DataParallel(net) if n_gpus > 1 else net
-    MICRO_BATCH = 2 * max(1, n_gpus)
-    GRAD_ACCUM = 2 if n_gpus <= 1 else 1
-    EFF_BATCH = MICRO_BATCH * GRAD_ACCUM
-    print(f"Initialized {BACKBONE} + EMA({EMA_DECAY}) on {n_gpus} GPU(s) (eff_batch={EFF_BATCH}).", flush=True)
-
-    ep_n = min(WELLS_PER_EPOCH, len(train_jobs))
-    steps_per_ep = sum(
-        (min(WELL_CHUNK, ep_n - c0) * CROPS_PER_WELL + EFF_BATCH - 1) // EFF_BATCH
-        for c0 in range(0, ep_n, WELL_CHUNK)
+    total_steps, steps_per_ep, MICRO_BATCH, GRAD_ACCUM = compute_total_optimizer_steps(
+        len(train_jobs), WELLS_PER_EPOCH, EPOCHS, WELL_CHUNK, CROPS_PER_WELL, n_gpus
     )
-    total_steps = EPOCHS * max(1, steps_per_ep)
+    ep_n = min(WELLS_PER_EPOCH, len(train_jobs))
+    EFF_BATCH = MICRO_BATCH * GRAD_ACCUM
+    print(
+        f"Initialized {BACKBONE} (norm=GroupNorm, sigma_c=1.5) + EMA({EMA_DECAY}) on {n_gpus} GPU(s) "
+        f"(eff_batch={EFF_BATCH}, epochs={EPOCHS}, ep_n={ep_n}/{len(train_jobs)}, total_steps={total_steps}, "
+        f"max_train_h={MAX_TRAIN_S/3600:.2f}, run_val={int(RUN_VAL)}).",
+        flush=True,
+    )
+
     opt = torch.optim.AdamW(net.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=LR, total_steps=max(1, total_steps), pct_start=0.1)
     scaler = torch.amp.GradScaler("cuda", enabled=(dev0 != "cpu"))
@@ -1094,18 +1175,30 @@ if __name__ == "__main__":
         for be, b in zip(ema_net.buffers(), net.buffers()):
             be.copy_(b)
 
+    def _optimizer_step():
+        global sched_steps
+        scale_before = scaler.get_scale() if dev0 != "cpu" else 1.0
+        scaler.step(opt)
+        scaler.update()
+        opt.zero_grad(set_to_none=True)
+        update_ema()
+        if (dev0 == "cpu" or scaler.get_scale() >= scale_before) and (sched_steps + 1 < total_steps):
+            sched.step()
+            sched_steps += 1
+
     def _fetch_chunk(sub_jobs):
         sampled = list(cpu_pool.map(worker_sample_well, sub_jobs))
         return (
             np.concatenate([s[0] for s in sampled], axis=0),
             np.concatenate([s[1] for s in sampled], axis=0),
             np.concatenate([s[2] for s in sampled], axis=0),
+            np.concatenate([s[3] for s in sampled], axis=0),
         )
 
     budget_hit = False
     for ep in range(EPOCHS):
         if ep >= 1 and (time.time() - t_global) > MAX_TRAIN_S:
-            print(f"Training budget reached at epoch {ep}/{EPOCHS} ({(time.time()-t_global)/3600:.2f}h); moving to eval.", flush=True)
+            print(f"Training budget reached at epoch {ep}/{EPOCHS} ({(time.time()-t_global)/3600:.2f}h); moving cleanly to next stage.", flush=True)
             break
         model.train()
         ep_t0 = time.time()
@@ -1120,7 +1213,7 @@ if __name__ == "__main__":
         next_fut = prefetch_exec.submit(_fetch_chunk, _jobs_for(chunk_starts[0])) if chunk_starts else None
         for ch_idx, c0 in enumerate(chunk_starts):
             t_w0 = time.time()
-            Xc, Tc, Zc = next_fut.result()
+            Xc, Tc, Zc, HWc = next_fut.result()
             wait_t += time.time() - t_w0
             if ch_idx + 1 < len(chunk_starts):
                 next_fut = prefetch_exec.submit(_fetch_chunk, _jobs_for(chunk_starts[ch_idx + 1]))
@@ -1135,13 +1228,17 @@ if __name__ == "__main__":
                 b_id = perm[s_idx:s_idx + MICRO_BATCH]
                 if n_gpus > 1 and len(b_id) < n_gpus:
                     continue
-                x = torch.from_numpy(Xc[b_id]).to(dev0, non_blocking=True).permute(0, 3, 1, 2).float() / 255.0
-                tg = torch.from_numpy(Tc[b_id]).to(dev0, non_blocking=True)
-                zm = torch.from_numpy(Zc[b_id]).to(dev0, non_blocking=True)
-                if rng.random() < 0.5:
-                    x = x.flip(2); tg = tg.flip(2); tg[:, 3] = -tg[:, 3]; zm = zm.flip(2)
-                if rng.random() < 0.5:
-                    x = x.flip(3); x[:, 3] = 1.0 - x[:, 3]; tg = tg.flip(3); tg[:, 3] = -tg[:, 3]; zm = zm.flip(3)
+                xb, tb, zb = flip_active_crops_np(
+                    Xc[b_id],
+                    Tc[b_id],
+                    Zc[b_id],
+                    HWc[b_id],
+                    do_vflip=(rng.random() < 0.5),
+                    do_hflip=(rng.random() < 0.5),
+                )
+                x = torch.from_numpy(xb).to(dev0, non_blocking=True).permute(0, 3, 1, 2).float() / 255.0
+                tg = torch.from_numpy(tb).to(dev0, non_blocking=True)
+                zm = torch.from_numpy(zb).to(dev0, non_blocking=True)
                 if rng.random() < 0.5:
                     ch_perm = torch.tensor(rng.permutation(3), device=dev0, dtype=torch.long)
                     x[:, :3] = x[:, ch_perm]
@@ -1154,37 +1251,35 @@ if __name__ == "__main__":
                 scaler.scale(loss / GRAD_ACCUM).backward()
                 accum_cnt += 1
                 if accum_cnt == GRAD_ACCUM:
-                    scaler.step(opt)
-                    scaler.update()
-                    opt.zero_grad(set_to_none=True)
-                    update_ema()
-                    if sched_steps < total_steps:
-                        sched.step()
-                        sched_steps += 1
+                    _optimizer_step()
                     accum_cnt = 0
             if accum_cnt > 0:
-                scaler.step(opt)
-                scaler.update()
-                opt.zero_grad(set_to_none=True)
-                update_ema()
-                if sched_steps < total_steps:
-                    sched.step()
-                    sched_steps += 1
+                _optimizer_step()
             gpu_t += time.time() - t_g0
             if ep == 0 and ch_idx == 0:
                 print(
                     f"  [Ep 1 chunk 1/{len(chunk_starts)}] wait={wait_t:.1f}s gpu={gpu_t:.1f}s loss={ep_loss/max(1,ep_steps):.4f}",
                     flush=True,
                 )
-            del Xc, Tc, Zc
+            del Xc, Tc, Zc, HWc
             gc.collect()
             if (time.time() - t_global) > MAX_TRAIN_S:
                 torch.save(
-                    {"arch": BACKBONE, "epoch": ep, "chunk": ch_idx + 1, "model": ema_net.state_dict(), "raw_model": net.state_dict()},
-                    "/kaggle/working/convnext_tiny_v2.pt",
+                    {
+                        "arch": BACKBONE,
+                        "norm": "groupnorm",
+                        "sigma_c": 1.5,
+                        "epoch": ep,
+                        "chunk": ch_idx + 1,
+                        "sched_steps": sched_steps,
+                        "total_steps": total_steps,
+                        "model": ema_net.state_dict(),
+                        "raw_model": net.state_dict(),
+                    },
+                    ckpt_path,
                 )
                 print(
-                    f"Mid-epoch budget reached at epoch {ep+1}/{EPOCHS} chunk {ch_idx+1}/{len(chunk_starts)} ({(time.time()-t_global)/3600:.2f}h); saved checkpoint & moving to eval.",
+                    f"Mid-epoch budget reached at epoch {ep+1}/{EPOCHS} chunk {ch_idx+1}/{len(chunk_starts)} ({(time.time()-t_global)/3600:.2f}h); saved checkpoint & moving cleanly.",
                     flush=True,
                 )
                 budget_hit = True
@@ -1195,11 +1290,21 @@ if __name__ == "__main__":
                 del _
             break
         torch.save(
-            {"arch": BACKBONE, "epoch": ep, "model": ema_net.state_dict(), "raw_model": net.state_dict()},
-            "/kaggle/working/convnext_tiny_v2.pt",
+            {
+                "arch": BACKBONE,
+                "norm": "groupnorm",
+                "sigma_c": 1.5,
+                "epoch": ep,
+                "sched_steps": sched_steps,
+                "total_steps": total_steps,
+                "model": ema_net.state_dict(),
+                "raw_model": net.state_dict(),
+            },
+            ckpt_path,
         )
         print(
-            f"Epoch {ep+1}/{EPOCHS} | loss={ep_loss/max(1,ep_steps):.4f} | total={time.time()-ep_t0:.1f}s | wait={wait_t:.1f}s | gpu={gpu_t:.1f}s",
+            f"Epoch {ep+1}/{EPOCHS} | loss={ep_loss/max(1,ep_steps):.4f} | lr={opt.param_groups[0]['lr']:.2e} | "
+            f"step={sched_steps}/{total_steps} | total={time.time()-ep_t0:.1f}s | wait={wait_t:.1f}s | gpu={gpu_t:.1f}s",
             flush=True,
         )
 
@@ -1210,118 +1315,121 @@ if __name__ == "__main__":
     if dev0 != "cpu":
         torch.cuda.empty_cache()
 
-    # Validation ONLY on held-out `b12` (80 wells, EMA model, 2x V-flip TTA + Reeb extractor + nested 2-fold select)
-    ema_net.eval()
-    assert not ema_net.training
-    devices = [f"cuda:{i}" for i in range(max(1, n_gpus))] if dev0 != "cpu" else ["cpu"]
-    nets = [copy.deepcopy(ema_net).to(d).eval() for d in devices]
+    if not RUN_VAL:
+        print(f"DONE (train-only, RUN_VAL=0) in {(time.time()-t_global)/60:.1f} min -> {ckpt_path}", flush=True)
+    else:
+        # Validation ONLY on held-out `b12` (80 wells, EMA model, 2x V-flip TTA + Reeb extractor + nested 2-fold select)
+        ema_net.eval()
+        assert not ema_net.training
+        devices = [f"cuda:{i}" for i in range(max(1, n_gpus))] if dev0 != "cpu" else ["cpu"]
+        nets = [copy.deepcopy(ema_net).to(d).eval() for d in devices]
 
-    @torch.no_grad()
-    def predict_prob_vflip_tta(img_path: str, gpu_i: int) -> tuple[str, str, np.ndarray]:
-        d, m = devices[gpu_i], nets[gpu_i]
-        assert not m.training
-        img = np.asarray(Image.open(img_path).convert("RGB"), dtype=np.uint8)
-        H, W, _ = img.shape
-        prob_out = np.zeros((H, W), dtype=np.uint8)
-        gx_lut = np.rint(np.linspace(0.0, 255.0, max(2, W))).astype(np.uint8)
-        ov = 64
-        th, tw = CROP_H - 2 * ov, CROP_W - 2 * ov
-        tiles = [(y, x) for y in range(0, H, th) for x in range(0, W, tw)]
-        for b0 in range(0, len(tiles), 2):
-            sel = tiles[b0:b0 + 2]
-            batch = np.full((len(sel), CROP_H, CROP_W, 4), 255, dtype=np.uint8)
-            origins = []
-            for j, (y, x) in enumerate(sel):
-                y0, x0 = max(0, y - ov), max(0, x - ov)
-                crop = img[y0:min(H, y + th + ov), x0:min(W, x + tw + ov)]
-                hh, ww = crop.shape[:2]
-                batch[j, :hh, :ww, :3] = crop
-                batch[j, :, :ww, 3] = gx_lut[x0:x0 + ww][None, :]
-                origins.append((y - y0, x - x0))
-            t = torch.from_numpy(batch).to(d).permute(0, 3, 1, 2).float() / 255.0
-            with torch.autocast("cuda", dtype=torch.float16, enabled=(d != "cpu")):
-                p = 0.5 * (torch.sigmoid(m(t).float()[:, 0]) + torch.sigmoid(m(t.flip(2)).float()[:, 0]).flip(1))
-                pc = (p * 255.0).round().byte().cpu().numpy()
-            for j, (y, x) in enumerate(sel):
-                hh, ww = min(th, H - y), min(tw, W - x)
-                oy, ox = origins[j]
-                prob_out[y:y + hh, x:x + ww] = pc[j, oy:oy + hh, ox:ox + ww]
-        wid = Path(img_path).stem
-        npy_p = f"/tmp/rogii_v2_prob/{wid}.npy"
-        np.save(npy_p, prob_out)
-        del img, prob_out
-        return wid, img_path, npy_p
+        @torch.no_grad()
+        def predict_prob_vflip_tta(img_path: str, gpu_i: int) -> tuple[str, str, np.ndarray]:
+            d, m = devices[gpu_i], nets[gpu_i]
+            assert not m.training
+            img = np.asarray(Image.open(img_path).convert("RGB"), dtype=np.uint8)
+            H, W, _ = img.shape
+            prob_out = np.zeros((H, W), dtype=np.uint8)
+            gx_lut = np.rint(np.linspace(0.0, 255.0, max(2, W))).astype(np.uint8)
+            ov = 64
+            th, tw = CROP_H - 2 * ov, CROP_W - 2 * ov
+            tiles = [(y, x) for y in range(0, H, th) for x in range(0, W, tw)]
+            for b0 in range(0, len(tiles), 2):
+                sel = tiles[b0:b0 + 2]
+                batch = np.full((len(sel), CROP_H, CROP_W, 4), 255, dtype=np.uint8)
+                origins = []
+                for j, (y, x) in enumerate(sel):
+                    y0, x0 = max(0, y - ov), max(0, x - ov)
+                    crop = img[y0:min(H, y + th + ov), x0:min(W, x + tw + ov)]
+                    hh, ww = crop.shape[:2]
+                    batch[j, :hh, :ww, :3] = crop
+                    batch[j, :, :ww, 3] = gx_lut[x0:x0 + ww][None, :]
+                    origins.append((y - y0, x - x0))
+                t = torch.from_numpy(batch).to(d).permute(0, 3, 1, 2).float() / 255.0
+                with torch.autocast("cuda", dtype=torch.float16, enabled=(d != "cpu")):
+                    p = 0.5 * (torch.sigmoid(m(t).float()[:, 0]) + torch.sigmoid(m(t.flip(2)).float()[:, 0]).flip(1))
+                    pc = (p * 255.0).round().byte().cpu().numpy()
+                for j, (y, x) in enumerate(sel):
+                    hh, ww = min(th, H - y), min(tw, W - x)
+                    oy, ox = origins[j]
+                    prob_out[y:y + hh, x:x + ww] = pc[j, oy:oy + hh, ox:ox + ww]
+            wid = Path(img_path).stem
+            npy_p = f"/tmp/rogii_v2_prob/{wid}.npy"
+            np.save(npy_p, prob_out)
+            del img, prob_out
+            return wid, img_path, npy_p
 
-    b12_csv = find("train_curves_b12.csv")
-    b12_img = find("train_images_b12")
-    sol_full = pd.read_csv(b12_csv, dtype={"id": str})
-    sol = sol_full.sample(min(VAL_LIMIT, len(sol_full)), random_state=SEED).reset_index(drop=True)
-    sol["Usage"] = "Public"
-    val_paths = [os.path.join(b12_img, f"{wid}.tif") for wid in sol["id"]]
+        b12_csv = find("train_curves_b12.csv")
+        b12_img = find("train_images_b12")
+        sol_full = pd.read_csv(b12_csv, dtype={"id": str})
+        sol = sol_full.sample(min(VAL_LIMIT, len(sol_full)), random_state=SEED).reset_index(drop=True)
+        sol["Usage"] = "Public"
+        val_paths = [os.path.join(b12_img, f"{wid}.tif") for wid in sol["id"]]
 
-    os.makedirs("/tmp/rogii_v2_prob", exist_ok=True)
-    gpu_execs = [ThreadPoolExecutor(max_workers=1) for _ in devices]
-    prob_items = []
-    step = max(2, len(devices) * 2)
-    for c0 in range(0, len(val_paths), step):
-        ch = val_paths[c0:c0 + step]
-        futs = [gpu_execs[i % len(devices)].submit(predict_prob_vflip_tta, p, i % len(devices)) for i, p in enumerate(ch)]
-        prob_items.extend(f.result() for f in futs)
+        os.makedirs("/tmp/rogii_v2_prob", exist_ok=True)
+        gpu_execs = [ThreadPoolExecutor(max_workers=1) for _ in devices]
+        prob_items = []
+        step = max(2, len(devices) * 2)
+        for c0 in range(0, len(val_paths), step):
+            ch = val_paths[c0:c0 + step]
+            futs = [gpu_execs[i % len(devices)].submit(predict_prob_vflip_tta, p, i % len(devices)) for i, p in enumerate(ch)]
+            prob_items.extend(f.result() for f in futs)
 
-    val_pool = mp.get_context("spawn").Pool(processes=2, maxtasksperchild=4)
-    traces = list(val_pool.map(_trace_v2_val_worker, prob_items))
-    val_pool.close()
-    val_pool.join()
+        val_pool = mp.get_context("spawn").Pool(processes=2, maxtasksperchild=4)
+        traces = list(val_pool.map(_trace_v2_val_worker, prob_items))
+        val_pool.close()
+        val_pool.join()
 
-    report_lines = [
-        f"=== ROGII PHASE 2 TRAINING REPORT (arch={BACKBONE}, EMA={EMA_DECAY}, epochs={EPOCHS}, wells/ep={ep_n}/{len(train_jobs)}, 2x V-flip TTA, stem={REEB_MAX_STEM_H}, wg={int(REEB_GAP_MAX)}) ===",
-        "\ncfg                  | conf | tag                    | curve_pq | pairs/win | missed/win | spurious/win",
-        "-" * 100,
-    ]
-    grid_pw, grid_det = {}, {}
-    for cfg in MASK_CONFIGS:
-        lo_s = f"{cfg[1]:.2f}" if cfg[1] is not None else "None"
-        thin_s = "skel" if cfg[2] else "raw "
-        cfg_lbl = f"({cfg[0]:.2f},{lo_s:>4s},{thin_s})"
-        for cf in CAND_CONFS:
-            sub_hc = pd.DataFrame({
-                "id": [t[0] for t in traces],
-                "curves": [t[1][(cfg, cf)] for t in traces],
-            })
-            det = metric.score_per_well(sol, sub_hc, "id", details=True, n_jobs=1)
-            grid_det[(cfg, cf)] = det
-            grid_pw[(cfg, cf)] = {k: (v[0] if v is not None else None) for k, v in det.items()}
-            arr = np.array([v for v in det.values() if v is not None], dtype=np.float64)
-            tag = "[b12-oof-apriori]" if (cfg == (0.36, 0.20, False) and abs(cf - 0.50) < 1e-6) else "[b12-in-sample]"
-            report_lines.append(
-                f"{cfg_lbl:20s} | {cf:.2f} | {tag:22s} | {arr[:,0].mean():8.4f} | {arr[:,1].mean():9.2f} | {arr[:,2].mean():10.2f} | {arr[:,3].mean():12.2f}"
-            )
+        report_lines = [
+            f"=== ROGII PHASE 2 TRAINING REPORT (arch={BACKBONE}, norm=GroupNorm, EMA={EMA_DECAY}, epochs={EPOCHS}, wells/ep={ep_n}/{len(train_jobs)}, 2x V-flip TTA, stem={REEB_MAX_STEM_H}, wg={int(REEB_GAP_MAX)}) ===",
+            "\ncfg                  | conf | tag                    | curve_pq | pairs/win | missed/win | spurious/win",
+            "-" * 100,
+        ]
+        grid_pw, grid_det = {}, {}
+        for cfg in MASK_CONFIGS:
+            lo_s = f"{cfg[1]:.2f}" if cfg[1] is not None else "None"
+            thin_s = "skel" if cfg[2] else "raw "
+            cfg_lbl = f"({cfg[0]:.2f},{lo_s:>4s},{thin_s})"
+            for cf in CAND_CONFS:
+                sub_hc = pd.DataFrame({
+                    "id": [t[0] for t in traces],
+                    "curves": [t[1][(cfg, cf)] for t in traces],
+                })
+                det = metric.score_per_well(sol, sub_hc, "id", details=True, n_jobs=1)
+                grid_det[(cfg, cf)] = det
+                grid_pw[(cfg, cf)] = {k: (v[0] if v is not None else None) for k, v in det.items()}
+                arr = np.array([v for v in det.values() if v is not None], dtype=np.float64)
+                tag = "[b12-oof-apriori]" if (cfg == (0.36, 0.20, False) and abs(cf - 0.50) < 1e-6) else "[b12-in-sample]"
+                report_lines.append(
+                    f"{cfg_lbl:20s} | {cf:.2f} | {tag:22s} | {arr[:,0].mean():8.4f} | {arr[:,1].mean():9.2f} | {arr[:,2].mean():10.2f} | {arr[:,3].mean():12.2f}"
+                )
 
-    ids_all = list(sol["id"])
-    mid = len(ids_all) // 2
-    half_a, half_b = set(ids_all[:mid]), set(ids_all[mid:])
-    all_keys = list(grid_pw.keys())
-    best_for_b = max(all_keys, key=lambda kk: np.mean([grid_pw[kk][k] for k in half_a if grid_pw[kk][k] is not None]))
-    best_for_a = max(all_keys, key=lambda kk: np.mean([grid_pw[kk][k] for k in half_b if grid_pw[kk][k] is not None]))
-    nested_pw = np.array(
-        [grid_pw[best_for_a][k] if k in half_a else grid_pw[best_for_b][k] for k in ids_all if (grid_pw[best_for_a][k] if k in half_a else grid_pw[best_for_b][k]) is not None],
-        dtype=np.float64,
-    )
-    nested_det = np.array(
-        [grid_det[best_for_a][k] if k in half_a else grid_det[best_for_b][k] for k in ids_all if (grid_det[best_for_a][k] if k in half_a else grid_det[best_for_b][k]) is not None],
-        dtype=np.float64,
-    )
-    boot = nested_pw[rng.integers(0, len(nested_pw), size=(10_000, len(nested_pw)))].mean(axis=1)
-    lo, hi = np.percentile(boot, [2.5, 97.5])
-    report_lines.append(
-        f"\nSTRICT [nested] [b12-oof]: curve_pq={nested_pw.mean():.4f} (SE={boot.std(ddof=1):.4f}, CI=[{lo:.4f}, {hi:.4f}], "
-        f"pairs={nested_det[:,1].mean():.2f}, missed={nested_det[:,2].mean():.2f}, spurious={nested_det[:,3].mean():.2f}, "
-        f"for_A={best_for_a}, for_B={best_for_b})"
-    )
-    report_lines.append(f"DONE in {(time.time()-t_global)/60:.1f} min -> /kaggle/working/convnext_tiny_v2.pt")
-    for l in report_lines:
-        print(l, flush=True)
-    with open("/kaggle/working/train_v2_convnext_report.txt", "w", encoding="utf-8") as f:
-        f.write("\n".join(report_lines) + "\n")
-    for ex in gpu_execs:
-        ex.shutdown(wait=True)
+        ids_all = list(sol["id"])
+        mid = len(ids_all) // 2
+        half_a, half_b = set(ids_all[:mid]), set(ids_all[mid:])
+        all_keys = list(grid_pw.keys())
+        best_for_b = max(all_keys, key=lambda kk: np.mean([grid_pw[kk][k] for k in half_a if grid_pw[kk][k] is not None]))
+        best_for_a = max(all_keys, key=lambda kk: np.mean([grid_pw[kk][k] for k in half_b if grid_pw[kk][k] is not None]))
+        nested_pw = np.array(
+            [grid_pw[best_for_a][k] if k in half_a else grid_pw[best_for_b][k] for k in ids_all if (grid_pw[best_for_a][k] if k in half_a else grid_pw[best_for_b][k]) is not None],
+            dtype=np.float64,
+        )
+        nested_det = np.array(
+            [grid_det[best_for_a][k] if k in half_a else grid_det[best_for_b][k] for k in ids_all if (grid_det[best_for_a][k] if k in half_a else grid_det[best_for_b][k]) is not None],
+            dtype=np.float64,
+        )
+        boot = nested_pw[rng.integers(0, len(nested_pw), size=(10_000, len(nested_pw)))].mean(axis=1)
+        lo, hi = np.percentile(boot, [2.5, 97.5])
+        report_lines.append(
+            f"\nSTRICT [nested] [b12-oof]: curve_pq={nested_pw.mean():.4f} (SE={boot.std(ddof=1):.4f}, CI=[{lo:.4f}, {hi:.4f}], "
+            f"pairs={nested_det[:,1].mean():.2f}, missed={nested_det[:,2].mean():.2f}, spurious={nested_det[:,3].mean():.2f}, "
+            f"for_A={best_for_a}, for_B={best_for_b})"
+        )
+        report_lines.append(f"DONE in {(time.time()-t_global)/60:.1f} min -> {ckpt_path}")
+        for l in report_lines:
+            print(l, flush=True)
+        with open(OUT_DIR / "train_v2_convnext_report.txt", "w", encoding="utf-8") as f:
+            f.write("\n".join(report_lines) + "\n")
+        for ex in gpu_execs:
+            ex.shutdown(wait=True)
