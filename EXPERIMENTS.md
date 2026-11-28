@@ -208,3 +208,73 @@ Run: `adamppal/rogii-infer-v1-reeb` (`305.4 min`, `2x T4`, weights `resnet34d_v1
   - **Local `b12_v1_pred_curves.csv` seam & length forensics (`4,145` full-well curves):** `298 / 8,290` (`3.59%`) endpoints land within `4 px` of `y % 640` hard tile seams (`2.55x` random `1.41%`), confirming hard-crop seams sever curves; median predicted curve arc is `14,529.4 px` (median `y`-span `3,459 px`), and `fff8a87b` hit the `MAX_CURVES = 300` cap (`n_pred=300`).
 - **First Submission (`submission.csv.zip`):** Validated `1,000/1,000` non-empty wells (`0` empty, `0` nulls, `min/med/max_curves = 1 / 31.0 / 300`, `304 MB`, `testzip: None`); **Public LB score: `0.5802`** (`SubmissionStatus.COMPLETE`, `+0.0049` / `0.18 SE` vs local `[nested]` `[b12-oof]` `0.5753` -> tight CV/LB parity; `+0.16` over host baseline `~0.42`).
 
+
+## Real Neural `[nested]` `[b12-fresh200-oof]` Phase 1 Ablation: Tile Blending, 2x Logit TTA, Orientation & Window Spurious Audit (`n=200` fresh wells, `train_curves_b12.csv`)
+
+Run: `adamppal/rogii-phase1-b12-ablation` (`9250.4s` / `154.2 min`, `2x T4`, weights `resnet34d_v1_ema.pt` from `adamppal/rogii-v1-weights`, `n=200` fresh unseen `b12` wells strictly disjoint from the `80` Phase 0 wells, unmodified official `metric.py`, `10,000x` well-level bootstrap, seed=`2026`). Source: `work/kaggle_out/rogii-phase1-b12-ablation/phase1_b12_ablation_report.txt` & `rogii-phase1-b12-ablation.log`.
+
+### 1. Parameter-Free & `MAX_CURVES=300` Ranking Ablations (`(0.36, 0.20) @ min_conf=0.64`, `train_curves_b12.csv` / `curve_pq`)
+
+| Stage | Tag | `curve_pq` | Boot SE | 95% CI | `pairs/win` | `missed/win` | `spurious/win` | `seam_y%640` | `over300` |
+|---|---|---:|---:|---|---:|---:|---:|---:|---:|
+| `A0_hard1x` | `[b12-fresh200-oof]` | `0.6085` | `0.0181` | `[0.5732, 0.6440]` | `2.69` | `1.67` | `2.39` | `3.88%` | `1` |
+| `A0_hard1x_linrank` | `[b12-fresh200-oof]` | `0.6085` | `0.0186` | `[0.5723, 0.6454]` | `2.69` | `1.67` | `2.40` | `same` | `1` |
+| `A1_blend1x` | `[b12-fresh200-oof]` | `0.6094` | `0.0183` | `[0.5732, 0.6453]` | `2.68` | `1.68` | `2.37` | `3.70%` | `-` |
+| `A2_blend2x` | `[b12-fresh200-oof]` | **`0.6164`** | `0.0186` | `[0.5797, 0.6522]` | `2.69` | `1.68` | `2.27` | `3.74%` | `1` |
+| `A2_blend2x_linrank` | `[b12-fresh200-oof]` | `0.6164` | `0.0182` | `[0.5795, 0.6510]` | `2.69` | `1.68` | `2.27` | `same` | `1` |
+
+- **10,000x paired well-level bootstrap (`[b12-fresh200-oof]`, `train_curves_b12.csv` / `curve_pq`):**
+  - `A1_blend1x vs A0_hard1x` (tile logit blend): `0.6085 -> 0.6094`, `delta = +0.0008` (`SE = 0.0008`, `CI = [-0.0008, +0.0023]`, `P = 0.8502`) — below `+0.002` & `P > 0.95` gate on its own.
+  - `A2_blend2x vs A1_blend1x` (2x active logit TTA): `0.6094 -> 0.6164`, **`delta = +0.0071`** (`SE = 0.0026`, `CI = [+0.0022, +0.0123]`, **`P = 0.9979`**) — accepted.
+  - `A2_blend2x vs A0_hard1x` (blend + 2x logit TTA): `0.6085 -> 0.6164`, **`delta = +0.0079`** (`SE = 0.0025`, `CI = [+0.0031, +0.0130]`, **`P = 0.9997`**) — accepted.
+  - `Linear rank (A0_lin vs A0_log)`: `0.6085 -> 0.6085`, `delta = -0.0000` (`SE = 0.0000`, `CI = [-0.0001, +0.0000]`, `P = 0.2999`).
+  - `Linear rank (A2_lin vs A2_log)`: `0.6164 -> 0.6164`, `delta = -0.0000` (`SE = 0.0000`, `CI = [-0.0000, +0.0000]`, `P = 0.3219`).
+
+### 2. GT Orientation Head `(cos 2*theta, sin 2*theta)` & Centerline Prob Audit (`[b12-fresh200-oof]`, `n=27,143,847` non-junction GT pixels)
+
+- `ALL non-junc GT`: `mean = 12.17°`, `med = 4.23°`, `p75 = 13.72°`, `p90 = 36.11°`, `<15° = 76.7%`, `<30° = 87.2%`.
+- `Near-vertical (<45°)`: `n = 11,130,141`, `mean = 19.06°`, `med = 9.98°`, `p75 = 26.84°`, `p90 = 51.59°`, `<15° = 61.2%`, `<30° = 77.4%`.
+- `Near-horiz jumping (>45°)`: `n = 16,013,706`, `mean = 7.38°`, `med = 2.65°`, `p75 = 6.97°`, `p90 = 18.85°`, `<15° = 87.4%`, `<30° = 94.1%`.
+- `GT centerline p1x prob`: `n = 27,143,847`, `p10 = 0.546`, `p25 = 0.735`, `med = 0.838`, `frac<0.20 = 3.7%`, `frac<0.36 = 5.3%`, `frac<0.50 = 8.3%`.
+
+### 3. Window-Level (`1,600 px`) Spurious Breakdown (`[b12-fresh200-oof]`, `16,112` windows, `42,765` GT curves)
+
+- **`A0_hard1x` (`pred = 42,761`, `matched = 24,427`, `spurious = 18,334`):**
+  - `frag_of_matched_gt`: `6,591 (35.9%)`
+  - `frag_of_unmatched_gt`: `6,630 (36.2%)` (total fragmentation: **`72.1%`**)
+  - `unannotated_ink`: `3,689 (20.1%)`
+  - `bg_noise`: `908 (5.0%)`
+  - `grid_line`: `516 (2.8%)`
+- **`A2_blend2x` (`pred = 42,407`, `matched = 24,397`, `spurious = 18,010`):**
+  - `frag_of_matched_gt`: `6,584 (36.6%)`
+  - `frag_of_unmatched_gt`: `6,472 (35.9%)` (total fragmentation: **`72.5%`**)
+  - `unannotated_ink`: `3,688 (20.5%)`
+  - `bg_noise`: `769 (4.3%)`
+  - `grid_line`: `497 (2.8%)`
+
+### 4. Lean 4x4 Hysteresis Grid on `A2_blend2x` (`conf*arc` rank, `train_curves_b12.csv` / `curve_pq`)
+
+| `(hi, lo)` | `min_conf` | Tag | `curve_pq` | `pairs/win` | `missed/win` | `spurious/win` |
+|---|---:|---|---:|---:|---:|---:|
+| `(0.36, 0.20)` | `0.50` | `[b12-in-sample]` | `0.6043` | `2.75` | `1.61` | `2.76` |
+| `(0.36, 0.20)` | `0.64` | `[b12-oof-apriori]` | `0.6164` | `2.69` | `1.68` | `2.27` |
+| `(0.36, 0.20)` | `0.72` | `[b12-in-sample]` | `0.6202` | `2.57` | `1.79` | `1.78` |
+| `(0.36, 0.20)` | `0.78` | `[b12-in-sample]` | `0.5683` | `2.18` | `2.19` | `1.08` |
+| `(0.50, 0.20)` | `0.50` | `[b12-in-sample]` | `0.6043` | `2.76` | `1.61` | `2.79` |
+| `(0.50, 0.20)` | `0.64` | `[b12-in-sample]` | `0.6158` | `2.69` | `1.67` | `2.29` |
+| `(0.50, 0.20)` | `0.72` | `[b12-in-sample]` | `0.6212` | `2.57` | `1.79` | `1.76` |
+| `(0.50, 0.20)` | `0.78` | `[b12-in-sample]` | `0.5677` | `2.17` | `2.19` | `1.08` |
+| `(0.60, 0.20)` | `0.50` | `[b12-in-sample]` | `0.6039` | `2.76` | `1.61` | `2.80` |
+| `(0.60, 0.20)` | `0.64` | `[b12-in-sample]` | `0.6160` | `2.69` | `1.67` | `2.30` |
+| `(0.60, 0.20)` | `0.72` | `[b12-in-sample]` | `0.6207` | `2.57` | `1.79` | `1.76` |
+| `(0.60, 0.20)` | `0.78` | `[b12-in-sample]` | `0.5691` | `2.17` | `2.19` | `1.08` |
+| `(0.50, 0.30)` | `0.50` | `[b12-in-sample]` | `0.6044` | `2.84` | `1.52` | `3.26` |
+| `(0.50, 0.30)` | `0.64` | `[b12-in-sample]` | `0.6229` | `2.79` | `1.58` | `2.65` |
+| `(0.50, 0.30)` | `0.72` | `[b12-in-sample]` | **`0.6339`** | `2.72` | `1.65` | `2.12` |
+| `(0.50, 0.30)` | `0.78` | `[b12-in-sample]` | `0.6189` | `2.44` | `1.92` | `1.41` |
+
+- **Strict `[nested]` (`100 -> 100`) `[b12-fresh200-oof]` (`train_curves_b12.csv` / `curve_pq`):** **`0.6339`** (`SE = 0.0181`, `95% CI = [0.5991, 0.6692]`, `pairs/win = 2.72`, `missed/win = 1.65`, `spurious/win = 2.12`; both halves selected `((0.50, 0.30), 0.72)`).
+  - `Nested Grid vs A0_hard1x` (`n=200`): `0.6085 -> 0.6339`, **`delta = +0.0253`** (`SE = 0.0043`, `CI = [+0.0171, +0.0341]`, **`P = 1.0000`**).
+  - `Nested Grid vs A2_blend2x` (`n=200`): `0.6164 -> 0.6339`, **`delta = +0.0174`** (`SE = 0.0040`, `CI = [+0.0096, +0.0253]`, **`P = 1.0000`**).
+
+

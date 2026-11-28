@@ -1,0 +1,219 @@
+"""Unit tests for A6000 full resnet34d training pipeline & Phase 1 single-buffer submission accumulator."""
+from __future__ import annotations
+
+import ast
+import importlib.util
+import inspect
+import pickle
+import sys
+import types
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+A6000_PATH = ROOT / "scripts" / "train_a6000_resnet34d_full.py"
+SUB_PATH = ROOT / "scripts" / "kaggle_sub_v1_phase1.py"
+P1_PATH = ROOT / "scripts" / "kaggle_phase1_b12_ablation.py"
+
+
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_scripts_parse_cleanly():
+    for path in (A6000_PATH, SUB_PATH):
+        ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+
+
+def test_split_b12_cohorts_exact_disjoint_partition():
+    mod = _load_module("train_a6000_resnet34d_full", A6000_PATH)
+    sol_full = pd.DataFrame({"id": [f"w_{i:03d}" for i in range(415)], "curves": ["[]"] * 415})
+    seen80, fresh200, dev280, holdout135 = mod.split_b12_cohorts(sol_full, seed=2026)
+
+    assert len(seen80) == 80
+    assert len(fresh200) == 200
+    assert len(dev280) == 280
+    assert len(holdout135) == 135
+
+    s_ids = set(seen80["id"])
+    f_ids = set(fresh200["id"])
+    d_ids = set(dev280["id"])
+    h_ids = set(holdout135["id"])
+
+    assert s_ids.isdisjoint(f_ids)
+    assert d_ids == (s_ids | f_ids)
+    assert d_ids.isdisjoint(h_ids)
+    assert (d_ids | h_ids) == set(sol_full["id"])
+
+    ref_seen80 = sol_full.sample(80, random_state=2026)
+    ref_fresh200 = sol_full[~sol_full["id"].isin(set(ref_seen80["id"]))].sample(200, random_state=2026)
+    assert list(seen80["id"]) == list(ref_seen80["id"])
+    assert list(fresh200["id"]) == list(ref_fresh200["id"])
+
+
+def test_validate_train_batches_blocks_b11_and_b12():
+    mod = _load_module("train_a6000_resnet34d_full", A6000_PATH)
+    ok = mod.validate_train_batches([f"b{i:02d}" for i in range(1, 11)])
+    assert len(ok) == 10 and ok[0] == "b01" and ok[-1] == "b10"
+
+    with pytest.raises(ValueError, match="b11"):
+        mod.validate_train_batches(["b01", "b11"])
+    with pytest.raises(ValueError, match="b12"):
+        mod.validate_train_batches(["b01", "b12"])
+
+
+def test_resnet34d_uses_batchnorm_and_distinct_epoch_orders():
+    mod = _load_module("train_a6000_resnet34d_full", A6000_PATH)
+    src = A6000_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "build_resnet34d_unet")
+    fn_src = ast.get_source_segment(src, fn_node)
+    assert fn_src is not None
+    assert "BatchNorm2d" in fn_src
+    assert "GroupNorm" not in fn_src
+
+    sig = inspect.signature(mod.build_crop_targets_f16)
+    assert sig.parameters["sigma_c"].default == 1.5
+
+    orders = mod.build_epoch_orders(100, 6, seed=2026)
+    assert orders.shape == (6, 100)
+    ref = np.arange(100)
+    for ep in range(6):
+        assert np.array_equal(np.sort(orders[ep]), ref)
+        for ep2 in range(ep + 1, 6):
+            assert not np.array_equal(orders[ep], orders[ep2])
+
+
+def test_atomic_checkpoint_and_resume_schedule_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    mod = _load_module("train_a6000_resnet34d_full", A6000_PATH)
+
+    if "torch" not in sys.modules:
+        def _fake_save(obj, f):
+            with open(f, "wb") as fp:
+                pickle.dump(obj, fp)
+
+        def _fake_load(f):
+            with open(f, "rb") as fp:
+                return pickle.load(fp)
+
+        fake_torch = types.SimpleNamespace(save=_fake_save, load=_fake_load)
+        monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    n_wells, ep_n, epochs, chunk, cpw = 50, 50, 6, 16, 6
+    total_steps, steps_per_ep = mod.compute_total_optimizer_steps(
+        n_wells, ep_n, epochs, chunk, cpw, micro_batch=4, grad_accum=1, n_gpus=1
+    )
+    assert total_steps == epochs * steps_per_ep
+
+    orders = mod.build_epoch_orders(n_wells, epochs, seed=2026)
+    rng_a = np.random.default_rng(2026)
+
+    # Uninterrupted reference across 2 epochs, recording chunk well-order & RNG draw at each chunk
+    ref_trace = []
+    sched_steps = 0
+    for ep in range(2):
+        order_w = orders[ep, :ep_n]
+        chunk_starts = list(range(0, len(order_w), chunk))
+        for ch_idx, c0 in enumerate(chunk_starts):
+            w_slice = order_w[c0:c0 + chunk].tolist()
+            draw = float(rng_a.random())
+            n_crops = len(w_slice) * cpw
+            sched_steps += (n_crops + 3) // 4
+            ref_trace.append((ep, ch_idx, w_slice, draw, sched_steps))
+
+    # Interrupted & saved atomically after ep=1, ch_idx=1 (so resume starts at ep=1, next_chunk=2)
+    rng_b = np.random.default_rng(2026)
+    resumed_trace = []
+    sched_b = 0
+    ckpt_p = tmp_path / "last.pt"
+    for ep in range(2):
+        order_w = orders[ep, :ep_n]
+        chunk_starts = list(range(0, len(order_w), chunk))
+        for ch_idx, c0 in enumerate(chunk_starts):
+            w_slice = order_w[c0:c0 + chunk].tolist()
+            draw = float(rng_b.random())
+            n_crops = len(w_slice) * cpw
+            sched_b += (n_crops + 3) // 4
+            resumed_trace.append((ep, ch_idx, w_slice, draw, sched_b))
+            if ep == 1 and ch_idx == 1:
+                mod.atomic_torch_save(
+                    {
+                        "epoch": ep,
+                        "next_chunk": ch_idx + 1,
+                        "sched_steps": sched_b,
+                        "total_steps": total_steps,
+                        "order_epochs": orders,
+                        "np_rng_state": rng_b.bit_generator.state,
+                    },
+                    ckpt_p,
+                )
+                break
+        if ckpt_p.is_file():
+            break
+
+    assert ckpt_p.is_file()
+    assert not Path(f"{ckpt_p}.tmp").exists()
+
+    with open(ckpt_p, "rb") as fp:
+        ckpt = pickle.load(fp) if "fake_torch" in locals() else sys.modules["torch"].load(ckpt_p, map_location="cpu", weights_only=False)
+    assert ckpt["total_steps"] == total_steps
+    rng_c = np.random.default_rng()
+    rng_c.bit_generator.state = ckpt["np_rng_state"]
+    sched_c = int(ckpt["sched_steps"])
+    start_ep = int(ckpt["epoch"])
+    start_ch = int(ckpt["next_chunk"])
+    for ep in range(start_ep, 2):
+        order_w = ckpt["order_epochs"][ep, :ep_n]
+        chunk_starts = list(range(0, len(order_w), chunk))
+        ch0 = start_ch if ep == start_ep else 0
+        for ch_idx in range(ch0, len(chunk_starts)):
+            c0 = chunk_starts[ch_idx]
+            w_slice = order_w[c0:c0 + chunk].tolist()
+            draw = float(rng_c.random())
+            n_crops = len(w_slice) * cpw
+            sched_c += (n_crops + 3) // 4
+            resumed_trace.append((ep, ch_idx, w_slice, draw, sched_c))
+
+    assert resumed_trace == ref_trace
+
+
+def test_single_strip_accumulator_bit_exact_with_phase1_blend2x():
+    sub_mod = _load_module("kaggle_sub_v1_phase1", SUB_PATH)
+    p1_mod = _load_module("kaggle_phase1_b12_ablation", P1_PATH)
+
+    H, W = 1600, 2200
+    ov, th, tw = 64, 640, 1664
+    rng = np.random.default_rng(42)
+    yy, xx = np.meshgrid(np.linspace(-2.0, 2.0, H), np.linspace(-2.0, 2.0, W), indexing="ij")
+    full_l1 = (np.sin(3.0 * yy) + 0.7 * np.cos(2.0 * xx) + 0.15 * rng.normal(size=(H, W))).astype(np.float64)
+    full_l2 = (0.8 * full_l1 + 0.3 * np.cos(yy - xx)).astype(np.float64)
+
+    acc_dual = p1_mod.BlendStripAccumulator(H, W, ov=ov, th=th, ramp_px=2 * ov)
+    acc_single = sub_mod.BlendStripAccumulatorSingle(H, W, ov=ov, th=th, ramp_px=2 * ov)
+
+    ys = list(range(0, H, th))
+    xs = list(range(0, W, tw))
+    for yi, y in enumerate(ys):
+        for xi, x in enumerate(xs):
+            y0, x0 = max(0, y - ov), max(0, x - ov)
+            y1, x1 = min(H, y + th + ov), min(W, x + tw + ov)
+            t1 = full_l1[y0:y1, x0:x1]
+            t2 = full_l2[y0:y1, x0:x1]
+            tr, br, lr, rr = (yi > 0), (yi + 1 < len(ys)), (xi > 0), (xi + 1 < len(xs))
+            acc_dual.add_tile(y0, x0, t1, t2, tr, br, lr, rr)
+            acc_single.add_tile(y0, x0, t2, tr, br, lr, rr)
+        y_flush = y + th - ov if yi + 1 < len(ys) else H
+        acc_dual.flush_up_to(y_flush)
+        acc_single.flush_up_to(y_flush)
+
+    _, got_p1_blend2x = acc_dual.finish()
+    got_single = acc_single.finish()
+    assert np.array_equal(got_single, got_p1_blend2x)
