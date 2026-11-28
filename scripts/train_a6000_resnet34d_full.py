@@ -10,12 +10,16 @@ from __future__ import annotations
 import argparse
 from collections import deque
 import copy
+from datetime import datetime, timezone
 import gc
 import hashlib
 import json
 import multiprocessing as mp
 import os
+import platform
 import queue
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -128,6 +132,121 @@ def sha256_file(path: Path) -> str:
         for blk in iter(lambda: f.read(1 << 20), b""):
             h.update(blk)
     return h.hexdigest()
+
+
+def compute_ema_vs_raw_max_diff(ema_sd: dict, raw_sd: dict) -> float:
+    """Return max absolute difference across floating-point parameters/buffers between EMA and raw weights."""
+    max_diff = 0.0
+    for k, v_ema in ema_sd.items():
+        if k not in raw_sd:
+            continue
+        v_raw = raw_sd[k]
+        if hasattr(v_ema, "is_floating_point"):
+            if not v_ema.is_floating_point():
+                continue
+            d = float((v_ema.detach().float() - v_raw.detach().float()).abs().max().item())
+        elif isinstance(v_ema, np.ndarray) and np.issubdtype(v_ema.dtype, np.floating):
+            d = float(np.max(np.abs(v_ema.astype(np.float64) - v_raw.astype(np.float64))))
+        else:
+            continue
+        if d > max_diff:
+            max_diff = d
+    return max_diff
+
+
+def compute_nested_split_ids(
+    ordered_wids: list[str],
+    seen80_ids: list[str],
+    fresh200_ids: list[str],
+    eval_limit: int = 0,
+) -> tuple[set[str], set[str]]:
+    """Return disjoint non-empty `(half_a, half_b)` ID sets for nested 2-fold evaluation."""
+    if eval_limit > 0:
+        if len(ordered_wids) < 2:
+            raise ValueError(f"Need at least 2 wells for nested split, got {len(ordered_wids)}")
+        mid = max(1, len(ordered_wids) // 2)
+        half_a = set(ordered_wids[:mid])
+        half_b = set(ordered_wids[mid:])
+        return half_a, half_b
+    half_a = set(seen80_ids[:40]) | set(fresh200_ids[:100])
+    half_b = set(ordered_wids) - half_a
+    return half_a, half_b
+
+
+def log_reproducibility_manifest(args, dev0: str, gpu_ids: list[int]) -> Path:
+    """Record git commit, seed, library versions, GPU selection, and disk free space (Rule B.7)."""
+    import torch
+    import timm
+    import scipy
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    repo_root = Path(__file__).resolve().parents[1]
+    try:
+        git_commit = subprocess.check_output(["git", "-C", str(repo_root), "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL).strip()
+        git_dirty = bool(subprocess.check_output(["git", "-C", str(repo_root), "status", "--porcelain"], text=True, stderr=subprocess.DEVNULL).strip())
+    except Exception:
+        git_commit = "unknown"
+        git_dirty = None
+
+    gpus_info = []
+    if torch.cuda.is_available():
+        for i in range(torch.cuda.device_count()):
+            p = torch.cuda.get_device_properties(i)
+            gpus_info.append({"index": i, "name": p.name, "vram_gb": round(p.total_memory / (1024.0 ** 3), 2)})
+
+    data_path = Path(args.data_root) if Path(args.data_root).exists() else repo_root
+    disk_out_gb = shutil.disk_usage(out_dir).free / (1024.0 ** 3)
+    disk_data_gb = shutil.disk_usage(data_path).free / (1024.0 ** 3)
+    disk_tmp_gb = shutil.disk_usage("/tmp").free / (1024.0 ** 3)
+
+    manifest = {
+        "utc_time": datetime.now(timezone.utc).isoformat(),
+        "local_time": datetime.now().astimezone().isoformat(),
+        "seed": int(args.seed),
+        "argv": sys.argv,
+        "git_commit": git_commit,
+        "git_dirty": git_dirty,
+        "platform": platform.platform(),
+        "python": platform.python_version(),
+        "versions": {
+            "torch": torch.__version__,
+            "cuda": torch.version.cuda,
+            "cudnn": torch.backends.cudnn.version() if torch.backends.cudnn.is_available() else None,
+            "timm": timm.__version__,
+            "numpy": np.__version__,
+            "scipy": scipy.__version__,
+            "cv2": cv2.__version__,
+            "PIL": Image.__version__,
+            "pandas": pd.__version__,
+        },
+        "selected_dev0": dev0,
+        "selected_gpu_ids": gpu_ids,
+        "visible_gpus": gpus_info,
+        "disk_free_gb": {
+            "out_dir": round(disk_out_gb, 2),
+            "data_root": round(disk_data_gb, 2),
+            "tmp": round(disk_tmp_gb, 2),
+        },
+    }
+    manifest_path = out_dir / "run_manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    print("=== REPRODUCIBILITY MANIFEST (Rule B.7) ===", flush=True)
+    print(
+        f"  git={git_commit[:12]} (dirty={git_dirty}) | seed={args.seed} | dev0={dev0} (gpus={gpu_ids}) | "
+        f"torch={torch.__version__} cuda={torch.version.cuda} timm={timm.__version__} numpy={np.__version__}",
+        flush=True,
+    )
+    print(
+        f"  disk_free: out_dir={disk_out_gb:.1f} GB, data={disk_data_gb:.1f} GB, /tmp={disk_tmp_gb:.1f} GB | saved {manifest_path}",
+        flush=True,
+    )
+    if disk_out_gb < 6.0:
+        raise RuntimeError(f"Insufficient disk space in {out_dir}: {disk_out_gb:.2f} GB free (need >= 6.0 GB).")
+    if disk_tmp_gb < 3.0:
+        raise RuntimeError(f"Insufficient disk space in /tmp: {disk_tmp_gb:.2f} GB free (need >= 3.0 GB).")
+    return manifest_path
 
 
 def select_devices(gpus_arg: str = "auto") -> tuple[str, list[int], int, int, int]:
@@ -1511,7 +1630,7 @@ def _predict_well_blend2x(
     return prob2x, orient_stats
 
 
-def run_training(args, dev0: str, gpu_ids: list[int], micro_batch: int, grad_accum: int) -> Path:
+def run_training(args, dev0: str, gpu_ids: list[int], micro_batch: int, grad_accum: int) -> tuple[Path, bool]:
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
@@ -1633,19 +1752,24 @@ def run_training(args, dev0: str, gpu_ids: list[int], micro_batch: int, grad_acc
             sched_steps += 1
 
     def _save_state(ckpt_path: Path, ep_val: int, next_ch_val: int):
+        ema_sd = ema_net.state_dict()
+        raw_sd = net.state_dict()
+        ema_diff = compute_ema_vs_raw_max_diff(ema_sd, raw_sd)
         atomic_torch_save(
             {
                 "arch": BACKBONE,
                 "norm": "batchnorm",
                 "sigma_c": 1.5,
+                "is_ema": True,
+                "ema_vs_raw_max_diff": ema_diff,
                 "epoch": ep_val,
                 "next_chunk": next_ch_val,
                 "sched_steps": sched_steps,
                 "total_steps": total_steps,
                 "seed": args.seed,
                 "order_epochs": order_epochs,
-                "model": ema_net.state_dict(),
-                "raw_model": net.state_dict(),
+                "model": ema_sd,
+                "raw_model": raw_sd,
                 "optimizer": opt.state_dict(),
                 "scheduler": sched.state_dict(),
                 "scaler": scaler.state_dict(),
@@ -1668,6 +1792,7 @@ def run_training(args, dev0: str, gpu_ids: list[int], micro_batch: int, grad_acc
             np.concatenate([s[3] for s in sampled], axis=0),
         )
 
+    chunks_run_this_call = 0
     for ep in range(start_epoch, args.epochs):
         model.train()
         ep_t0 = time.time()
@@ -1724,15 +1849,57 @@ def run_training(args, dev0: str, gpu_ids: list[int], micro_batch: int, grad_acc
             if accum_cnt > 0:
                 _optimizer_step()
             gpu_t += time.time() - t_g0
-            if (ch_idx + 1) % 25 == 0 or (ch_idx + 1) == len(chunk_starts):
+            chunks_run_this_call += 1
+
+            elapsed_ep = time.time() - ep_t0
+            done_in_ep = (ch_idx - ch0) + 1
+            sec_per_chunk = elapsed_ep / max(1, done_in_ep)
+            est_ep_h = (sec_per_chunk * len(chunk_starts)) / 3600.0
+            est_total_h = est_ep_h * args.epochs
+            rem_chunks = (len(chunk_starts) - (ch_idx + 1)) + (args.epochs - (ep + 1)) * len(chunk_starts)
+            rem_eta_h = (sec_per_chunk * rem_chunks) / 3600.0
+
+            if (ch_idx + 1) % 25 == 0 or (ch_idx + 1) == len(chunk_starts) or chunks_run_this_call == 100:
                 print(
                     f"  [Ep {ep+1}/{args.epochs} chunk {ch_idx+1}/{len(chunk_starts)}] "
                     f"loss={ep_loss/max(1,ep_steps):.4f} lr={opt.param_groups[0]['lr']:.2e} "
-                    f"step={sched_steps}/{total_steps} wait={wait_t:.1f}s gpu={gpu_t:.1f}s",
+                    f"step={sched_steps}/{total_steps} wait={wait_t:.1f}s gpu={gpu_t:.1f}s | "
+                    f"est_ep={est_ep_h:.2f}h est_{args.epochs}ep={est_total_h:.2f}h rem_eta={rem_eta_h:.2f}h",
+                    flush=True,
+                )
+            if chunks_run_this_call == 100:
+                status_str = "SPEED_WARNING (>15h!)" if est_total_h > 15.0 else "SPEED_OK (<=15h)"
+                print(
+                    f"=== [SPEED CHECK @ 100 CHUNKS] 1 ep = {est_ep_h:.2f}h | {args.epochs} ep = {est_total_h:.2f}h (+ ~0.3h eval) -> {status_str} ===",
                     flush=True,
                 )
             del Xc, Tc, Zc, HWc
             gc.collect()
+
+            if args.stop_after_chunks > 0 and chunks_run_this_call >= args.stop_after_chunks:
+                if (ch_idx + 1) < len(chunk_starts):
+                    _save_state(last_ckpt, ep, ch_idx + 1)
+                    if next_fut is not None:
+                        _ = next_fut.result()
+                        del _
+                else:
+                    _save_state(last_ckpt, ep + 1, 0)
+                    _save_state(out_dir / f"epoch_{ep+1}.pt", ep + 1, 0)
+                    ema_ep_path = out_dir / f"resnet34d_b01_b10_ema_ep{ep+1}.pt"
+                    ema_diff_val = compute_ema_vs_raw_max_diff(ema_net.state_dict(), net.state_dict())
+                    atomic_torch_save(
+                        {"arch": BACKBONE, "norm": "batchnorm", "sigma_c": 1.5, "is_ema": True, "ema_vs_raw_max_diff": ema_diff_val, "epoch": ep + 1, "model": ema_net.state_dict()},
+                        ema_ep_path,
+                    )
+                prefetch_exec.shutdown(wait=True)
+                cpu_pool.shutdown(wait=True)
+                print(f"Stopped cleanly at --stop-after-chunks={args.stop_after_chunks} -> saved {last_ckpt}", flush=True)
+                del train_jobs, model, net, ema_net, opt, sched, scaler
+                gc.collect()
+                if dev0 != "cpu":
+                    torch.cuda.empty_cache()
+                return last_ckpt, True
+
             if args.save_every_chunks > 0 and (ch_idx + 1) % args.save_every_chunks == 0 and (ch_idx + 1) < len(chunk_starts):
                 _save_state(last_ckpt, ep, ch_idx + 1)
                 print(f"  [Checkpoint] Saved mid-epoch state -> {last_ckpt} (ep={ep+1}, next_chunk={ch_idx+1})", flush=True)
@@ -1740,22 +1907,31 @@ def run_training(args, dev0: str, gpu_ids: list[int], micro_batch: int, grad_acc
         _save_state(last_ckpt, ep + 1, 0)
         _save_state(out_dir / f"epoch_{ep+1}.pt", ep + 1, 0)
         ema_ep_path = out_dir / f"resnet34d_b01_b10_ema_ep{ep+1}.pt"
-        atomic_torch_save({"arch": BACKBONE, "norm": "batchnorm", "sigma_c": 1.5, "epoch": ep + 1, "model": ema_net.state_dict()}, ema_ep_path)
+        ema_diff_val = compute_ema_vs_raw_max_diff(ema_net.state_dict(), net.state_dict())
+        atomic_torch_save(
+            {"arch": BACKBONE, "norm": "batchnorm", "sigma_c": 1.5, "is_ema": True, "ema_vs_raw_max_diff": ema_diff_val, "epoch": ep + 1, "model": ema_net.state_dict()},
+            ema_ep_path,
+        )
         print(
             f"Epoch {ep+1}/{args.epochs} DONE | loss={ep_loss/max(1,ep_steps):.4f} | lr={opt.param_groups[0]['lr']:.2e} | "
-            f"step={sched_steps}/{total_steps} | total={(time.time()-ep_t0)/60:.1f} min | wait={wait_t:.1f}s | gpu={gpu_t:.1f}s | saved {ema_ep_path.name}",
+            f"step={sched_steps}/{total_steps} | total={(time.time()-ep_t0)/60:.1f} min | wait={wait_t:.1f}s | gpu={gpu_t:.1f}s | "
+            f"ema_vs_raw_max_diff={ema_diff_val:.6f} | saved {ema_ep_path.name}",
             flush=True,
         )
 
-    atomic_torch_save({"arch": BACKBONE, "norm": "batchnorm", "sigma_c": 1.5, "epoch": args.epochs, "model": ema_net.state_dict()}, ema_final_path)
-    print(f"Saved final EMA weights -> {ema_final_path} (sha256={sha256_file(ema_final_path)})", flush=True)
+    ema_final_diff = compute_ema_vs_raw_max_diff(ema_net.state_dict(), net.state_dict())
+    atomic_torch_save(
+        {"arch": BACKBONE, "norm": "batchnorm", "sigma_c": 1.5, "is_ema": True, "ema_vs_raw_max_diff": ema_final_diff, "epoch": args.epochs, "model": ema_net.state_dict()},
+        ema_final_path,
+    )
+    print(f"Saved final EMA weights -> {ema_final_path} (sha256={sha256_file(ema_final_path)}, ema_vs_raw_max_diff={ema_final_diff:.6f})", flush=True)
     prefetch_exec.shutdown(wait=True)
     cpu_pool.shutdown(wait=True)
     del train_jobs, model, net, ema_net, opt, sched, scaler
     gc.collect()
     if dev0 != "cpu":
         torch.cuda.empty_cache()
-    return ema_final_path
+    return ema_final_path, False
 
 
 def run_eval_b12(args, weights_path: Path, dev0: str, gpu_ids: list[int], tile_batch: int) -> None:
@@ -1776,14 +1952,27 @@ def run_eval_b12(args, weights_path: Path, dev0: str, gpu_ids: list[int], tile_b
         cohort_tag = "b12-holdout135-final"
     else:
         eval_df = dev280.copy()
+        if args.eval_limit > 0:
+            if args.eval_limit < 2:
+                raise ValueError("--eval-limit must be >= 2 for nested 2-fold evaluation")
+            eval_df = eval_df.iloc[:min(args.eval_limit, len(eval_df))].reset_index(drop=True)
         mask_cfgs = EVAL_MASK_CONFIGS
         cand_confs = EVAL_CAND_CONFS
-        cohort_tag = "b12-dev280-nested"
+        cohort_tag = f"b12-dev{len(eval_df)}-nested"
     eval_df["Usage"] = "Public"
 
     eval_devs = [f"cuda:{i}" for i in gpu_ids] if dev0 != "cpu" else ["cpu"]
     ckpt = torch.load(weights_path, map_location="cpu", weights_only=False)
-    state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+    if isinstance(ckpt, dict) and "model" in ckpt:
+        assert ckpt.get("is_ema", True) is True, f"Refusing to evaluate non-EMA checkpoint: {weights_path}"
+        state = ckpt["model"]
+        ema_diff_val = ckpt.get("ema_vs_raw_max_diff")
+        if "raw_model" in ckpt and ckpt.get("sched_steps", 0) > 0:
+            ema_diff_val = compute_ema_vs_raw_max_diff(ckpt["model"], ckpt["raw_model"])
+            assert ema_diff_val > 0.0, f"EMA weights match raw_model exactly despite {ckpt.get('sched_steps')} steps!"
+        print(f"Verified EMA weights loaded from {weights_path} (key='model', is_ema=True, ema_vs_raw_max_diff={ema_diff_val})", flush=True)
+    else:
+        state = ckpt
     base_net = build_resnet34d_unet(pretrained=False)
     base_net.load_state_dict(state)
     base_net.eval()
@@ -1905,8 +2094,12 @@ def run_eval_b12(args, weights_path: Path, dev0: str, gpu_ids: list[int], tile_b
             lines.append(f"({cfg[0]:.2f},{cfg[1]:.2f}) | {cf:.2f} | {tag:16s} |   {arr[:,0].mean():.4f} | {arr[:,1].mean():5.2f} | {arr[:,2].mean():6.2f} | {arr[:,3].mean():8.2f}")
 
     if not args.eval_final_holdout:
-        half_a = set(seen80["id"].astype(str)[:40]) | set(fresh200["id"].astype(str)[:100])
-        half_b = set(ordered_wids) - half_a
+        half_a, half_b = compute_nested_split_ids(
+            ordered_wids,
+            seen80["id"].astype(str).tolist(),
+            fresh200["id"].astype(str).tolist(),
+            eval_limit=args.eval_limit,
+        )
         all_keys = list(grid_pw.keys())
         best_for_b = max(all_keys, key=lambda kk: np.mean([grid_pw[kk][w] for w in half_a if grid_pw[kk][w] is not None]))
         best_for_a = max(all_keys, key=lambda kk: np.mean([grid_pw[kk][w] for w in half_b if grid_pw[kk][w] is not None]))
@@ -1979,7 +2172,16 @@ def run_submission(args, weights_path: Path, dev0: str, gpu_ids: list[int], tile
 
     eval_devs = [f"cuda:{i}" for i in gpu_ids] if dev0 != "cpu" else ["cpu"]
     ckpt = torch.load(weights_path, map_location="cpu", weights_only=False)
-    state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+    if isinstance(ckpt, dict) and "model" in ckpt:
+        assert ckpt.get("is_ema", True) is True, f"Refusing to run submission on non-EMA checkpoint: {weights_path}"
+        state = ckpt["model"]
+        ema_diff_val = ckpt.get("ema_vs_raw_max_diff")
+        if "raw_model" in ckpt and ckpt.get("sched_steps", 0) > 0:
+            ema_diff_val = compute_ema_vs_raw_max_diff(ckpt["model"], ckpt["raw_model"])
+            assert ema_diff_val > 0.0, f"EMA weights match raw_model exactly despite {ckpt.get('sched_steps')} steps!"
+        print(f"Verified EMA weights loaded from {weights_path} (key='model', is_ema=True, ema_vs_raw_max_diff={ema_diff_val})", flush=True)
+    else:
+        state = ckpt
     base_net = build_resnet34d_unet(pretrained=False)
     base_net.load_state_dict(state)
     base_net.eval()
@@ -2075,6 +2277,8 @@ def parse_args():
     ap.add_argument("--num-workers", type=int, default=6)
     ap.add_argument("--eval-workers", type=int, default=4)
     ap.add_argument("--save-every-chunks", type=int, default=100)
+    ap.add_argument("--stop-after-chunks", type=int, default=0, help="Stop cleanly after N chunks in this run after saving last.pt (0 = full run)")
+    ap.add_argument("--eval-limit", type=int, default=0, help="Limit b12 eval cohort to N>=2 wells for smoke testing (0 = full 280 dev wells)")
     ap.add_argument("--resume", default="")
     ap.add_argument("--auto-resume", action="store_true")
     ap.add_argument("--weights", default="", help="Weights path for --mode eval or --mode sub")
@@ -2090,12 +2294,16 @@ def parse_args():
 if __name__ == "__main__":
     args = parse_args()
     dev0, gpu_ids, micro_batch, grad_accum, tile_batch = select_devices(args.gpus)
+    log_reproducibility_manifest(args, dev0, gpu_ids)
+    stopped_early = False
     if args.mode in ("train", "both"):
-        w_path = run_training(args, dev0, gpu_ids, micro_batch, grad_accum)
+        w_path, stopped_early = run_training(args, dev0, gpu_ids, micro_batch, grad_accum)
     else:
         w_path = Path(args.weights) if args.weights else (Path(args.out_dir) / "resnet34d_b01_b10_ema.pt")
         if not w_path.is_file():
             raise FileNotFoundError(f"Weights not found: {w_path}")
+    if stopped_early:
+        sys.exit(0)
     if args.mode in ("eval", "both"):
         run_eval_b12(args, w_path, dev0, gpu_ids, tile_batch)
     elif args.mode == "sub":

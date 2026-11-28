@@ -217,3 +217,48 @@ def test_single_strip_accumulator_bit_exact_with_phase1_blend2x():
     _, got_p1_blend2x = acc_dual.finish()
     got_single = acc_single.finish()
     assert np.array_equal(got_single, got_p1_blend2x)
+
+
+def test_parse_args_and_smoke_flags(monkeypatch: pytest.MonkeyPatch):
+    mod = _load_module("train_a6000_resnet34d_full", A6000_PATH)
+    monkeypatch.setattr(sys, "argv", ["train_a6000_resnet34d_full.py"])
+    args_def = mod.parse_args()
+    assert args_def.stop_after_chunks == 0
+    assert args_def.eval_limit == 0
+    assert args_def.epochs == 6
+    assert args_def.wells_per_epoch == 0
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["train_a6000_resnet34d_full.py", "--stop-after-chunks", "3", "--eval-limit", "2"],
+    )
+    args_smoke = mod.parse_args()
+    assert args_smoke.stop_after_chunks == 3
+    assert args_smoke.eval_limit == 2
+
+
+def test_compute_nested_split_ids_eval_limit_and_full_stratified():
+    mod = _load_module("train_a6000_resnet34d_full", A6000_PATH)
+    # Smoke mode (--eval-limit 2) must yield non-empty disjoint halves
+    ha2, hb2 = mod.compute_nested_split_ids(["w0", "w1"], [], [], eval_limit=2)
+    assert ha2 == {"w0"} and hb2 == {"w1"}
+
+    # Full dev280 mode preserves 40/100 stratified split (140 -> 140)
+    seen = [f"s_{i:02d}" for i in range(80)]
+    fresh = [f"f_{i:03d}" for i in range(200)]
+    ordered = seen + fresh
+    ha_full, hb_full = mod.compute_nested_split_ids(ordered, seen, fresh, eval_limit=0)
+    assert len(ha_full) == 140 and len(hb_full) == 140
+    assert ha_full.isdisjoint(hb_full)
+    assert (ha_full | hb_full) == set(ordered)
+
+
+def test_compute_ema_vs_raw_max_diff():
+    mod = _load_module("train_a6000_resnet34d_full", A6000_PATH)
+    w_a = {"conv.weight": np.array([[1.0, 2.0]], dtype=np.float32), "bn.num_batches_tracked": np.array(10, dtype=np.int64)}
+    w_b = {"conv.weight": np.array([[1.0, 2.0]], dtype=np.float32), "bn.num_batches_tracked": np.array(99, dtype=np.int64)}
+    assert mod.compute_ema_vs_raw_max_diff(w_a, w_b) == 0.0
+
+    w_c = {"conv.weight": np.array([[1.0, 2.25]], dtype=np.float32), "bn.num_batches_tracked": np.array(99, dtype=np.int64)}
+    assert np.isclose(mod.compute_ema_vs_raw_max_diff(w_a, w_c), 0.25)
