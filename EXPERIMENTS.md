@@ -278,3 +278,47 @@ Run: `adamppal/rogii-phase1-b12-ablation` (`9250.4s` / `154.2 min`, `2x T4`, wei
   - `Nested Grid vs A2_blend2x` (`n=200`): `0.6164 -> 0.6339`, **`delta = +0.0174`** (`SE = 0.0040`, `CI = [+0.0096, +0.0253]`, **`P = 1.0000`**).
 
 
+## Real Neural `[nested]` `[b12-dev280-nested]` Phase 2a Full 6-Epoch `resnet34d` (`b01..b10`, `n=280` dev wells, `train_curves_b12.csv`)
+
+Run: Google Colab `NVIDIA A100-SXM4-40GB` (`39.5 GB` VRAM), `6.28 h` training (`4,987` wells across `b01..b10`, `b11` & `b12` strictly excluded, `44,868` optimizer steps, `6` crops/well/epoch = `~179.5k` crops) + `55.6 min` `blend2x` + Reeb v7 evaluation (`seed=2026`, unmodified official `metric.py`, `holdout135` strictly untouched). Final EMA weights: `resnet34d_b01_b10_ema.pt` (`sha256=87af2f3f89ad2cfe2e487aab21ce228d64d0c0bd510554f3b19dd551c656ce8e`, `ema_vs_raw_max_diff=0.000475`). Sources: `work/colab_a100_resnet34d_full/eval_dev280_report.txt` & `work/colab_a100_resnet34d_full/train_summary.txt`.
+
+### 1. 6-Epoch Training Progression (`b01..b10`, `OneCycleLR`)
+- Epoch 1/6: `loss = 0.3968`, `lr = 7.89e-04`, `62.9 min`, `ema_vs_raw_max_diff = 0.143459`
+- Epoch 2/6: `loss = 0.3293`, `lr = 6.75e-04`, `62.7 min`, `ema_vs_raw_max_diff = 0.118558`
+- Epoch 3/6: `loss = 0.3153`, `lr = 4.70e-04`, `62.8 min`, `ema_vs_raw_max_diff = 0.164953`
+- Epoch 4/6: `loss = 0.3046`, `lr = 2.42e-04`, `63.0 min`, `ema_vs_raw_max_diff = 0.037048`
+- Epoch 5/6: `loss = 0.2952`, `lr = 6.60e-05`, `62.9 min`, `ema_vs_raw_max_diff = 0.007270`
+- Epoch 6/6: `loss = 0.2910`, `lr = 3.55e-09`, `62.5 min`, `ema_vs_raw_max_diff = 0.000475`
+
+### 2. GT Orientation Head `(cos 2*theta, sin 2*theta)` & Centerline Prob Audit (`[b12-dev280-nested]`, `n=40,153,156` non-junction GT pixels)
+- `ALL non-junc GT`: `mean = 11.90°`, `med = 3.93°`, `p75 = 13.22°`, `p90 = 35.79°`, `<15° = 77.3%`, `<30° = 87.6%`.
+- `Near-vertical (<45°)`: `n = 16,196,828`, `mean = 19.34°`, `med = 9.81°`, `p75 = 27.24°`, `p90 = 54.86°`, `<15° = 61.2%`, `<30° = 77.0%`. *(Unchanged vs 3ep v1 `19.06°` -> do NOT use orientation-head Ridge NMS on near-vertical curves.)*
+- `Near-horiz jumping (>45°)`: `n = 23,956,328`, `mean = 6.87°`, `med = 2.34°`, `p75 = 6.65°`, `p90 = 17.65°`, `<15° = 88.2%`, `<30° = 94.7%`.
+- `GT centerline p2x prob`: `p10 = 0.551`, `p25 = 0.753`, `med = 0.857`, `frac<0.20 = 3.3%`, `frac<0.36 = 5.2%`, `frac<0.50 = 8.3%`.
+
+### 3. `7x5` Hysteresis Grid & Strict `[nested]` (`140 -> 140`, stratified `40/100`) on `blend2x` (`train_curves_b12.csv` / `curve_pq`)
+
+| `(hi, lo)` | Best `min_conf` | Tag | `curve_pq` | `pairs/win` | `missed/win` | `spurious/win` | Notes |
+|---|---:|---|---:|---:|---:|---:|---|
+| `(0.36, 0.20)` | `0.60` | `[b12-in-sample]` | `0.6674` | `2.82` | `1.73` | `1.82` | `(0.36, 0.20)@0.68 = 0.6660` |
+| `(0.45, 0.25)` | `0.68` | `[b12-in-sample]` | `0.6793` | `2.85` | `1.70` | `1.61` | |
+| `(0.50, 0.30)` | `0.68` | `[b12-in-sample]` | `0.6883` | `2.93` | `1.62` | `1.69` | `(0.50, 0.30)@0.74 = 0.6874` |
+| `(0.55, 0.35)` | `0.74` | `[b12-in-sample]` | `0.6945` | `2.94` | `1.61` | `1.51` | |
+| `(0.60, 0.35)` | `0.74` | `[b12-in-sample]` | `0.6951` | `2.94` | `1.60` | `1.51` | |
+| `(0.60, 0.42)` | `0.74` | `[b12-in-sample]` | `0.7008` | `3.03` | `1.52` | `1.65` | |
+| **`(0.65, 0.42)`** | **`0.74`** | `[b12-in-sample]` | **`0.7030`** | `3.04` | `1.51` | `1.63` | Upper grid edge (`hi=0.65, lo=0.42`) |
+
+- **Strict `[nested]` (`140 -> 140`, stratified `40/100`) `[b12-dev280-nested]` (`train_curves_b12.csv` / `curve_pq`):** **`0.7030`** (`SE = 0.0148`, `95% CI = [0.6733, 0.7318]`, `pairs = 3.04`, `missed = 1.51`, `spurious = 1.63`; `for_A = for_B = full = ((0.65, 0.42), 0.74)`).
+  - `Nested vs (0.36, 0.20)@0.68` (`n=280`): `0.6660 -> 0.7030`, **`delta = +0.0370`** (`SE = 0.0050`, `CI = [+0.0273, +0.0469]`, **`P = 1.0000`**).
+  - `Nested vs (0.50, 0.30)@0.74` (`n=280`): `0.6874 -> 0.7030`, **`delta = +0.0156`** (`SE = 0.0035`, `CI = [+0.0091, +0.0228]`, **`P = 1.0000`**).
+  - **`EDGE_WARNING`:** `hi=0.65`, `lo=0.42` sit on the upper grid boundary (`min_conf=0.74` is strictly interior: `0.6898 -> 0.6970 -> 0.7030 -> 0.6925 -> 0.6039`). Sharper 6-epoch calibration warrants checking `hi >= 0.70, lo >= 0.48`.
+
+### 4. Window-Level (`1,600 px`) Spurious Breakdown at `((0.65, 0.42), 0.74)` (`[b12-dev280-nested]`, `23,269` windows, `61,870` GT curves, `57,201` pred, `38,192` matched, `19,009` spurious)
+- `frag_of_matched_gt`: `7,828 (41.2%)`
+- `frag_of_unmatched_gt`: `7,588 (39.9%)` (total fragmentation: **`81.1%`**)
+- `unannotated_ink`: `2,834 (14.9%)` (down from `20.5%` on 3ep v1)
+- `grid_line`: `521 (2.7%)`
+- `bg_noise`: `238 (1.3%)`
+
+
+
