@@ -95,10 +95,10 @@ def _install_kaggle_credentials() -> None:
 
 
 def _ensure_packages_and_rustc() -> None:
+    import importlib.util
+
     for mod_name, pip_name in (("kaggle", "kaggle"), ("timm", "timm")):
-        try:
-            __import__(mod_name)
-        except ImportError:
+        if importlib.util.find_spec(mod_name) is None:
             print(f"Installing {pip_name} ...", flush=True)
             subprocess.run([sys.executable, "-m", "pip", "install", "-q", pip_name], check=True)
     if shutil.which("rustc") is None and not (Path.home() / ".cargo" / "bin" / "rustc").is_file():
@@ -242,8 +242,8 @@ def stage_setup() -> None:
     DRIVE_ROOT.mkdir(parents=True, exist_ok=True)
     RUN_DIR.mkdir(parents=True, exist_ok=True)
 
-    _ensure_packages_and_rustc()
     _install_kaggle_credentials()
+    _ensure_packages_and_rustc()
 
     test_zip = _download_kaggle_zip("asimandia/rogii-wellbore-test", ZIPS_DIR, "rogii-wellbore-test.zip")
     train_zip = _download_kaggle_zip("asimandia/rogii-wellbore-train", ZIPS_DIR, "rogii-wellbore-train.zip")

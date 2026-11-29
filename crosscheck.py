@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import os
 import sys
@@ -38,9 +37,10 @@ def main():
     print(f"local Rust   Curve-PQ: {s_rs:.8f}")
 
     if os.path.isfile(args.metric_path):
-        spec = importlib.util.spec_from_file_location("official_metric", args.metric_path)
-        official = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(official)
+        metric_dir = os.path.dirname(os.path.abspath(args.metric_path))
+        if metric_dir not in sys.path:
+            sys.path.insert(0, metric_dir)
+        import metric as official
         s_off = float(official.score(sol, sub, "id"))
         print(f"official     Curve-PQ: {s_off:.8f}")
         ok = abs(s_off - s_py) < 1e-6 and abs(s_off - s_rs) < 1e-6
