@@ -1579,7 +1579,6 @@ def _eval_grid_worker(item: tuple) -> dict:
     wid, img_p, gt_curves_str, gt_zone_str, prob_p, mask_configs, cand_confs = item
     img = np.asarray(Image.open(img_p).convert("RGB"), dtype=np.uint8)
     H, W = img.shape[:2]
-    gt_curves = json.loads(gt_curves_str)
     z_ok = isinstance(gt_zone_str, str) and bool(gt_zone_str.strip())
     z_arr = np.asarray(json.loads(gt_zone_str), dtype=np.float64) if z_ok else np.array([[0.0, 0.0, float(W), float(H)]])
     if z_arr.ndim != 2 or len(z_arr) == 0:
@@ -1588,25 +1587,35 @@ def _eval_grid_worker(item: tuple) -> dict:
 
     prob2x = np.load(prob_p)
     grid_scores: dict = {}
-    pred_curves_by_cfg: dict = {}
+    curves_z_by_cfg: dict = {}
     for cfg in mask_configs:
         hi, lo = cfg
         sc_g = extract_scored_curves_reeb(prob2x, img, pixel_thresh=hi, lo_thresh=lo)
         for cf in cand_confs:
             curves_c = format_curves_at_conf(sc_g, cf, linear_rank=True)
             grid_scores[(cfg, cf)] = _score_one(sol_1, wid, curves_c)
-            pred_curves_by_cfg[(cfg, cf)] = curves_c
+            curves_z_by_cfg[(cfg, cf)] = zlib.compress(pickle.dumps(curves_c, protocol=pickle.HIGHEST_PROTOCOL), level=1)
         del sc_g
     os.remove(prob_p)
-    del prob2x
-
-    spur_by_cfg = {
-        k: analyze_spurious_windowed_single_well(gt_curves, c_list, z_arr, img)
-        for k, c_list in pred_curves_by_cfg.items()
-    }
-    del pred_curves_by_cfg, img
+    del prob2x, img
     gc.collect()
-    return {"wid": wid, "grid": grid_scores, "spur": spur_by_cfg}
+    return {"wid": wid, "grid": grid_scores, "curves_z": curves_z_by_cfg}
+
+
+def _eval_spur_single_worker(item: tuple) -> tuple[str, dict[str, int]]:
+    wid, img_p, gt_curves_str, gt_zone_str, best_curves_z = item
+    img = np.asarray(Image.open(img_p).convert("RGB"), dtype=np.uint8)
+    H, W = img.shape[:2]
+    gt_curves = json.loads(gt_curves_str)
+    z_ok = isinstance(gt_zone_str, str) and bool(gt_zone_str.strip())
+    z_arr = np.asarray(json.loads(gt_zone_str), dtype=np.float64) if z_ok else np.array([[0.0, 0.0, float(W), float(H)]])
+    if z_arr.ndim != 2 or len(z_arr) == 0:
+        z_arr = np.array([[0.0, 0.0, float(W), float(H)]], dtype=np.float64)
+    c_list = pickle.loads(zlib.decompress(best_curves_z))
+    res = analyze_spurious_windowed_single_well(gt_curves, c_list, z_arr, img)
+    del img, c_list, gt_curves
+    gc.collect()
+    return wid, res
 
 
 def _trace_sub_worker(item: tuple[str, str, str, float, float, float]) -> tuple[str, str, int]:
@@ -2283,7 +2292,27 @@ def run_eval_b12(args, weights_path: Path, dev0: str, gpu_ids: list[int], tile_b
         hm, hse, hlo, hhi = _boot_vals(vals)
         lines.append(f"\nFINAL HOLDOUT [{cohort_tag}] (n={len(vals)}): curve_pq={hm:.4f} (SE={hse:.4f}, CI=[{hlo:.4f}, {hhi:.4f}])")
 
-    tot = {k: sum(by_wid[w]["spur"][best_full][k] for w in ordered_wids) for k in ("n_windows", "n_gt_win", "n_pred_win", "n_matched_win", "frag_of_matched_gt", "frag_of_unmatched_gt", "grid_line", "unannotated_ink", "bg_noise")}
+    row_by_wid = {str(r.id): (r.curves, getattr(r, "zone", "")) for r in eval_df.itertuples(index=False)}
+    spur_map: dict[str, dict[str, int]] = {}
+    spur_items = []
+    for w in ordered_wids:
+        cached_sp = by_wid[w].get("spur", {}).get(best_full)
+        if cached_sp is not None:
+            spur_map[w] = cached_sp
+        else:
+            gt_c, gt_z = row_by_wid[w]
+            spur_items.append((w, os.path.join(b12_img, f"{w}.tif"), gt_c, gt_z, by_wid[w]["curves_z"][best_full]))
+    if spur_items:
+        if len(spur_items) <= 2 or args.eval_workers <= 1:
+            for item in spur_items:
+                w_sp, res_sp = _eval_spur_single_worker(item)
+                spur_map[w_sp] = res_sp
+        else:
+            with mp.get_context("spawn").Pool(processes=args.eval_workers, maxtasksperchild=8) as spur_pool:
+                for w_sp, res_sp in spur_pool.map(_eval_spur_single_worker, spur_items):
+                    spur_map[w_sp] = res_sp
+
+    tot = {k: sum(spur_map[w][k] for w in ordered_wids) for k in ("n_windows", "n_gt_win", "n_pred_win", "n_matched_win", "frag_of_matched_gt", "frag_of_unmatched_gt", "grid_line", "unannotated_ink", "bg_noise")}
     n_sp = max(1, tot["frag_of_matched_gt"] + tot["frag_of_unmatched_gt"] + tot["grid_line"] + tot["unannotated_ink"] + tot["bg_noise"])
     tot_sp = tot["frag_of_matched_gt"] + tot["frag_of_unmatched_gt"] + tot["grid_line"] + tot["unannotated_ink"] + tot["bg_noise"]
     lines.append(f"\n=== 3. WINDOW-LEVEL (`1,600 px`) SPURIOUS BREAKDOWN AT {best_full} ===")

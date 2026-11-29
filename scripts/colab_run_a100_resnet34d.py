@@ -407,7 +407,7 @@ def stage_run_all() -> None:
                 "--data-root", str(DATA_ROOT),
                 "--out-dir", str(RUN_DIR),
                 "--weights", str(ema_weights),
-                "--eval-workers", "2",
+                "--eval-workers", "8",
             ],
             log_path,
         )

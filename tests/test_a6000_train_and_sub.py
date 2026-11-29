@@ -331,3 +331,32 @@ def test_colab_zip_member_filters():
     assert cmod.should_extract_test_member("test_images_01/003bf3a0.tif") is False
     assert cmod.should_extract_test_member("test_images_02/fff.tif") is False
 
+
+def test_eval_spur_single_worker_on_synthetic_image(tmp_path: Path):
+    import json
+    import zlib
+    from PIL import Image
+
+    mod = _load_module("train_a6000_resnet34d_full", A6000_PATH)
+    H, W = 128, 128
+    img = np.full((H, W, 3), 255, dtype=np.uint8)
+    img[10:90, 60] = 20
+    img_p = tmp_path / "w_synth.png"
+    Image.fromarray(img).save(img_p)
+
+    gt_curves = [[[60.0, 10.0], [60.0, 89.0]]]
+    pred_curves = [[[60.0, 10.0], [60.0, 89.0]], [[20.0, 10.0], [40.0, 50.0], [20.0, 89.0]]]
+    zone = [[0.0, 0.0, float(W), float(H)]]
+    curves_z = zlib.compress(pickle.dumps(pred_curves, protocol=pickle.HIGHEST_PROTOCOL), level=1)
+
+    wid, out = mod._eval_spur_single_worker(
+        ("w_synth", str(img_p), json.dumps(gt_curves), json.dumps(zone), curves_z)
+    )
+    assert wid == "w_synth"
+    assert out["n_windows"] == 1
+    assert out["n_gt_win"] == 1
+    assert out["n_pred_win"] == 2
+    assert out["n_matched_win"] == 1
+    assert out["bg_noise"] == 1
+
+
