@@ -16,6 +16,8 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 A6000_PATH = ROOT / "scripts" / "train_a6000_resnet34d_full.py"
+COLAB_PATH = ROOT / "scripts" / "colab_run_a100_resnet34d.py"
+NB_PATH = ROOT / "notebooks" / "rogii_a100_colab_full.ipynb"
 SUB_PATH = ROOT / "scripts" / "kaggle_sub_v1_phase1.py"
 P1_PATH = ROOT / "scripts" / "kaggle_phase1_b12_ablation.py"
 
@@ -29,8 +31,12 @@ def _load_module(name: str, path: Path):
 
 
 def test_scripts_parse_cleanly():
-    for path in (A6000_PATH, SUB_PATH):
+    import json
+
+    for path in (A6000_PATH, COLAB_PATH, SUB_PATH):
         ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    nb = json.loads(NB_PATH.read_text(encoding="utf-8"))
+    assert nb["nbformat"] == 4 and len(nb["cells"]) >= 4
 
 
 def test_split_b12_cohorts_exact_disjoint_partition():
@@ -262,3 +268,66 @@ def test_compute_ema_vs_raw_max_diff():
 
     w_c = {"conv.weight": np.array([[1.0, 2.25]], dtype=np.float32), "bn.num_batches_tracked": np.array(99, dtype=np.int64)}
     assert np.isclose(mod.compute_ema_vs_raw_max_diff(w_a, w_c), 0.25)
+
+
+def test_atomic_save_rotates_last_prev_and_fallback_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    mod = _load_module("train_a6000_resnet34d_full", A6000_PATH)
+    if "torch" not in sys.modules:
+        def _fake_save(obj, f):
+            with open(f, "wb") as fp:
+                pickle.dump(obj, fp)
+
+        def _fake_load(f, map_location="cpu", weights_only=False):
+            with open(f, "rb") as fp:
+                return pickle.load(fp)
+
+        monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(save=_fake_save, load=_fake_load))
+
+    last_p = tmp_path / "last.pt"
+    prev_p = tmp_path / "last_prev.pt"
+    ep2_p = tmp_path / "epoch_2.pt"
+
+    mod.atomic_torch_save({"model": {"w": 1}, "raw_model": {"w": 1}, "tag": "step10"}, last_p)
+    assert last_p.is_file() and not prev_p.exists()
+
+    mod.atomic_torch_save({"model": {"w": 2}, "raw_model": {"w": 2}, "tag": "step20"}, last_p)
+    assert last_p.is_file() and prev_p.is_file()
+
+    _, ck_latest = mod.resolve_resume_checkpoint(tmp_path, auto_resume=True)
+    assert ck_latest is not None and ck_latest["tag"] == "step20"
+
+    # Corrupt last.pt -> auto_resume must fall back cleanly to last_prev.pt
+    last_p.write_bytes(b"corrupted-partial-bytes")
+    used_p, ck_prev = mod.resolve_resume_checkpoint(tmp_path, auto_resume=True)
+    assert used_p == prev_p and ck_prev is not None and ck_prev["tag"] == "step10"
+
+    # Corrupt last_prev.pt as well -> must fall back to highest epoch_*.pt
+    prev_p.write_bytes(b"corrupted-too")
+    mod.atomic_torch_save({"model": {"w": 3}, "raw_model": {"w": 3}, "tag": "ep1"}, tmp_path / "epoch_1.pt")
+    mod.atomic_torch_save({"model": {"w": 4}, "raw_model": {"w": 4}, "tag": "ep2"}, ep2_p)
+    used_ep, ck_ep = mod.resolve_resume_checkpoint(tmp_path, explicit_resume=str(last_p))
+    assert used_ep == ep2_p and ck_ep is not None and ck_ep["tag"] == "ep2"
+
+
+def test_colab_zip_member_filters():
+    cmod = _load_module("colab_run_a100_resnet34d", COLAB_PATH)
+
+    assert cmod.should_extract_train_member("train_curves_b01.csv") is True
+    assert cmod.should_extract_train_member("train_curves_b10.csv") is True
+    assert cmod.should_extract_train_member("train_curves_b12.csv") is True
+    assert cmod.should_extract_train_member("train_images_b05/abc.tif") is True
+    assert cmod.should_extract_train_member("nested/train_images_b12/xyz.tif") is True
+
+    assert cmod.should_extract_train_member("train_images_b05/") is False
+    assert cmod.should_extract_train_member("train_masks_b01/abc.png") is False
+    assert cmod.should_extract_train_member("train_masks_b12/xyz.png") is False
+    assert cmod.should_extract_train_member("train_curves_b11.csv") is False
+    assert cmod.should_extract_train_member("train_images_b11/abc.tif") is False
+
+    assert cmod.should_extract_test_member("metric.py") is True
+    assert cmod.should_extract_test_member("metric_native.rs") is True
+    assert cmod.should_extract_test_member("sample_submission.csv") is True
+    assert cmod.should_extract_test_member("AGENTS.md") is True
+    assert cmod.should_extract_test_member("test_images_01/003bf3a0.tif") is False
+    assert cmod.should_extract_test_member("test_images_02/fff.tif") is False
+

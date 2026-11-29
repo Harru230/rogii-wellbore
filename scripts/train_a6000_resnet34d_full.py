@@ -16,11 +16,14 @@ import hashlib
 import json
 import multiprocessing as mp
 import os
+import pickle
 import platform
 import queue
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import zipfile
@@ -117,13 +120,120 @@ def build_epoch_orders(n_wells: int, epochs: int, seed: int = SEED) -> np.ndarra
     return np.stack([rng.permutation(n_wells) for _ in range(epochs)], axis=0).astype(np.int64)
 
 
+def _copy_and_fsync(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with open(src, "rb") as sfp, open(dst, "wb") as dfp:
+        shutil.copyfileobj(sfp, dfp, length=4 * 1024 * 1024)
+        dfp.flush()
+        os.fsync(dfp.fileno())
+
+
+def _atomic_write_bytes(data: bytes, path: Path) -> None:
+    stage_tmp = Path(tempfile.gettempdir()) / f".rogii_stage_{os.getpid()}_{threading.get_ident()}_{path.name}.tmp"
+    dst_tmp = Path(f"{path}.tmp")
+    try:
+        stage_tmp.write_bytes(data)
+        if stage_tmp.stat().st_size <= 0:
+            raise RuntimeError(f"Empty staging file for {path}")
+        _copy_and_fsync(stage_tmp, dst_tmp)
+        os.replace(dst_tmp, path)
+    finally:
+        if stage_tmp.exists():
+            stage_tmp.unlink(missing_ok=True)
+        if dst_tmp.exists():
+            dst_tmp.unlink(missing_ok=True)
+
+
 def atomic_torch_save(payload: dict, path: Path) -> None:
     import torch
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = Path(f"{path}.tmp")
-    torch.save(payload, tmp_path)
-    os.replace(tmp_path, path)
+    stage_tmp = Path(tempfile.gettempdir()) / f".rogii_stage_{os.getpid()}_{threading.get_ident()}_{path.name}.tmp"
+    dst_tmp = Path(f"{path}.tmp")
+    prev_tmp = path.with_name("last_prev.pt.tmp")
+    try:
+        torch.save(payload, stage_tmp)
+        if not stage_tmp.is_file() or stage_tmp.stat().st_size <= 0:
+            raise RuntimeError(f"Staging checkpoint empty or missing: {stage_tmp}")
+        if path.name == "last.pt" and path.is_file() and path.stat().st_size > 0:
+            try:
+                _copy_and_fsync(path, prev_tmp)
+                os.replace(prev_tmp, path.with_name("last_prev.pt"))
+            except Exception:
+                prev_tmp.unlink(missing_ok=True)
+                raise
+        _copy_and_fsync(stage_tmp, dst_tmp)
+        os.replace(dst_tmp, path)
+        try:
+            dir_fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+    finally:
+        stage_tmp.unlink(missing_ok=True)
+        dst_tmp.unlink(missing_ok=True)
+
+
+def _epoch_ckpt_sort_key(p: Path) -> int:
+    m = re.match(r"^epoch_(\d+)\.pt$", p.name)
+    return int(m.group(1)) if m else -1
+
+
+def resolve_resume_checkpoint(
+    out_dir: Path,
+    explicit_resume: str = "",
+    auto_resume: bool = False,
+) -> tuple[Path | None, dict | None]:
+    """Load the newest valid checkpoint, falling back `last.pt` -> `last_prev.pt` -> `epoch_*.pt`."""
+    import torch
+
+    cands: list[Path] = []
+    if explicit_resume:
+        exp_p = Path(explicit_resume)
+        cands.append(exp_p)
+        if exp_p.name == "last.pt":
+            cands.append(exp_p.with_name("last_prev.pt"))
+            cands.extend(sorted(exp_p.parent.glob("epoch_*.pt"), key=_epoch_ckpt_sort_key, reverse=True))
+    elif auto_resume:
+        cands.append(out_dir / "last.pt")
+        cands.append(out_dir / "last_prev.pt")
+        cands.extend(sorted(out_dir.glob("epoch_*.pt"), key=_epoch_ckpt_sort_key, reverse=True))
+    else:
+        return None, None
+
+    dedup: list[Path] = []
+    seen: set[Path] = set()
+    for c in cands:
+        if c not in seen:
+            seen.add(c)
+            if c.is_file() and c.stat().st_size > 0:
+                dedup.append(c)
+
+    if not dedup:
+        if explicit_resume:
+            raise FileNotFoundError(f"Resume checkpoint not found or empty: {explicit_resume}")
+        return None, None
+
+    failures: list[tuple[Path, Exception]] = []
+    for cand in dedup:
+        try:
+            ckpt = torch.load(cand, map_location="cpu", weights_only=False)
+            if not isinstance(ckpt, dict) or "model" not in ckpt or "raw_model" not in ckpt:
+                raise ValueError(f"Invalid checkpoint structure in {cand} (missing 'model'/'raw_model')")
+            if failures:
+                prev_err = "; ".join(f"{p.name}: {e}" for p, e in failures)
+                print(f"WARN: Failed loading primary checkpoint ({prev_err}); fell back cleanly to {cand}", flush=True)
+            return cand, ckpt
+        except Exception as exc:
+            failures.append((cand, exc))
+
+    if explicit_resume:
+        raise failures[0][1]
+    prev_err = "; ".join(f"{p.name}: {e}" for p, e in failures)
+    raise RuntimeError(f"All auto-resume checkpoint candidates in {out_dir} failed to load ({prev_err})")
 
 
 def sha256_file(path: Path) -> str:
@@ -1702,9 +1812,8 @@ def run_training(args, dev0: str, gpu_ids: list[int], micro_batch: int, grad_acc
     last_ckpt = out_dir / "last.pt"
     ema_final_path = out_dir / "resnet34d_b01_b10_ema.pt"
 
-    resume_p = Path(args.resume) if args.resume else (last_ckpt if (args.auto_resume and last_ckpt.is_file()) else None)
-    if resume_p is not None:
-        ckpt = torch.load(resume_p, map_location="cpu", weights_only=False)
+    resume_p, ckpt = resolve_resume_checkpoint(out_dir, explicit_resume=args.resume, auto_resume=args.auto_resume)
+    if resume_p is not None and ckpt is not None:
         assert int(ckpt["total_steps"]) == total_steps, f"total_steps mismatch: {ckpt['total_steps']} != {total_steps}"
         assert tuple(ckpt["order_epochs"].shape) == (args.epochs, len(train_jobs)), "order_epochs shape mismatch"
         order_epochs = ckpt["order_epochs"]
@@ -1984,18 +2093,43 @@ def run_eval_b12(args, weights_path: Path, dev0: str, gpu_ids: list[int], tile_b
 
     tmp_prob_dir = Path("/tmp/rogii_a6000_eval_prob")
     tmp_prob_dir.mkdir(parents=True, exist_ok=True)
+    use_eval_cache = (not args.eval_final_holdout) and (args.eval_limit == 0)
+    w_sha = sha256_file(weights_path) if use_eval_cache else ""
+    prog_path = Path(args.out_dir) / "eval_dev280_progress.pkl"
+    worker_results: list[dict] = []
+    orient_all, orient_vert, orient_horz, gt_probs = [], [], [], []
+    done_wids: set[str] = set()
+    if use_eval_cache and prog_path.is_file():
+        try:
+            prog_obj = pickle.loads(prog_path.read_bytes())
+            if isinstance(prog_obj, dict) and prog_obj.get("weights_sha256") == w_sha:
+                worker_results = list(prog_obj.get("worker_results", []))
+                orient_all = list(prog_obj.get("orient_all", []))
+                orient_vert = list(prog_obj.get("orient_vert", []))
+                orient_horz = list(prog_obj.get("orient_horz", []))
+                gt_probs = list(prog_obj.get("gt_probs", []))
+                done_wids = {str(r["wid"]) for r in worker_results}
+                print(f"Resumed dev280 eval progress from {prog_path}: {len(done_wids)}/{len(eval_df)} wells completed.", flush=True)
+        except Exception as exc:
+            print(f"WARN: Could not load eval progress cache {prog_path} ({exc}); starting eval fresh.", flush=True)
+
     work_q: queue.Queue = queue.Queue()
     for r in eval_df.itertuples(index=False):
-        work_q.put((str(r.id), r.curves, getattr(r, "zone", "")))
+        wid_s = str(r.id)
+        if wid_s not in done_wids:
+            work_q.put((wid_s, r.curves, getattr(r, "zone", "")))
 
     t_eval = time.time()
     cpu_pool = mp.get_context("spawn").Pool(processes=args.eval_workers, maxtasksperchild=8, initializer=_init_eval_worker, initargs=(metric_dir,))
     sem = threading.Semaphore(max(4, args.eval_workers * 2))
     lock = threading.Lock()
-    worker_results: list[dict] = []
-    orient_all, orient_vert, orient_horz, gt_probs = [], [], [], []
+    prog_save_lock = threading.Lock()
     errors: list[BaseException] = []
-    done_cnt = [0]
+    done_cnt = [len(done_wids)]
+
+    def _save_eval_progress_snapshot(snap: dict) -> None:
+        with prog_save_lock:
+            _atomic_write_bytes(pickle.dumps(snap, protocol=pickle.HIGHEST_PROTOCOL), prog_path)
 
     def _gpu_driver(gi: int):
         while not errors:
@@ -2022,11 +2156,23 @@ def run_eval_b12(args, weights_path: Path, dev0: str, gpu_ids: list[int], tile_b
                 gt_probs.append(ostats["gt_p"])
 
             def _on_done(res):
+                snap = None
                 with lock:
                     worker_results.append(res)
                     done_cnt[0] += 1
                     c_done = done_cnt[0]
+                    if use_eval_cache and (c_done % 40 == 0 or c_done == len(eval_df)):
+                        snap = {
+                            "weights_sha256": w_sha,
+                            "worker_results": list(worker_results),
+                            "orient_all": list(orient_all),
+                            "orient_vert": list(orient_vert),
+                            "orient_horz": list(orient_horz),
+                            "gt_probs": list(gt_probs),
+                        }
                 sem.release()
+                if snap is not None:
+                    _save_eval_progress_snapshot(snap)
                 if c_done == 1 or c_done % 25 == 0 or c_done == len(eval_df):
                     print(f"  Eval [{cohort_tag}] {c_done}/{len(eval_df)} wells ({time.time() - t_eval:.1f}s)", flush=True)
 
