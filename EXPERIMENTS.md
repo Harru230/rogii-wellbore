@@ -17,6 +17,9 @@ Tags follow `SOLAR_KNOWHOW.md`:
 | 2026-11-25 | Real Oracle — Combined baseline w=5 | `scripts/kaggle_b12_oracle.py` | `b12` (30 wells) `[b12-oracle]` | `train_curves_b12.csv` / `curve_pq` | `0.6055` | Thick 5px mask loses extra `-0.0860` vs w=1 (`0.6915`) |
 | 2026-11-25 | Real Oracle — Official PNG baseline (white) | `scripts/kaggle_b12_oracle.py` | `b12` (30 wells) `[b12-oracle]` | `train_curves_b12.csv` / `curve_pq` | `0.6769` | Actual `train_masks_b12/*.png` (median stroke width 2.74x w=1) |
 | 2026-11-25 | Real Oracle — Official PNG baseline (RGB) | `scripts/kaggle_b12_oracle.py` | `b12` (30 wells) `[b12-oracle]` | `train_curves_b12.csv` / `curve_pq` | `0.6765` | Real RGB image gives 0 gain when crossings are merged first |
+| 2026-11-30 | Phase 2c Slot Recycling (`y=1600*k` + `None` perm) | `scripts/kaggle_phase2c_png_oracle_audit.py` | `b12` (415 wells) `[b12-oracle-415]` | `train_curves_b12.csv` / `curve_pq` | `0.999993` | `max_slots = 26 << MAX_CURVES=300` (med `4.0`, p95 `22.0`) |
+| 2026-11-30 | Phase 2c DP Simplification (`dp=1.0px`) | `scripts/kaggle_phase2c_png_oracle_audit.py` | `b12` (415 wells) `[b12-oracle-415]` | `train_curves_b12.csv` / `curve_pq` | `0.999960` | `-41.5%` total points (`21.1M -> 12.4M`); `dp=0.5px = 0.999995` |
+| 2026-11-30 | Phase 2c PNG `OL1` Zone Crossing Oracle (`dev60` / `unseen150`) | `scripts/kaggle_phase2c_png_oracle_audit.py` | `b12` `[b12-oracle]` / `[b12-oracle-unseen150]` | `train_curves_b12.csv` / `curve_pq` | `0.8821` / `0.8862` | `+0.0332` / `+0.0232` (`P=1.0000`) vs Reeb v7 (`0.8489` / `0.8630`) |
 
 
 ## Real `[b12-oracle]` Day 1-2 Audit (`n=60` wells of `415`, `train_curves_b12.csv`)
@@ -314,11 +317,58 @@ Run: Google Colab `NVIDIA A100-SXM4-40GB` (`39.5 GB` VRAM), `6.28 h` training (`
   - **`EDGE_WARNING`:** `hi=0.65`, `lo=0.42` sit on the upper grid boundary (`min_conf=0.74` is strictly interior: `0.6898 -> 0.6970 -> 0.7030 -> 0.6925 -> 0.6039`). Sharper 6-epoch calibration warrants checking `hi >= 0.70, lo >= 0.48`.
 
 ### 4. Window-Level (`1,600 px`) Spurious Breakdown at `((0.65, 0.42), 0.74)` (`[b12-dev280-nested]`, `23,269` windows, `61,870` GT curves, `57,201` pred, `38,192` matched, `19,009` spurious)
+- *(Caveat: this helper stepped `wy0 = zy0` per zone rectangle rather than `ya = floor(zy0 / 1600) * 1600` globally across `zone`; official `curve_pq` scores above all used unmodified `metric.py`. Will be superseded by exact `y=0`-aligned neural `prob2x` forensics in Phase 3.)*
 - `frag_of_matched_gt`: `7,828 (41.2%)`
 - `frag_of_unmatched_gt`: `7,588 (39.9%)` (total fragmentation: **`81.1%`**)
 - `unannotated_ink`: `2,834 (14.9%)` (down from `20.5%` on 3ep v1)
 - `grid_line`: `521 (2.7%)`
 - `bg_noise`: `238 (1.3%)`
+
+
+## Phase 2c Metric Slot-Recycling Verification & PNG Oracle Forensics (`adamppal/rogii-phase2c-png-oracle-audit`)
+
+Run: `adamppal/rogii-phase2c-png-oracle-audit` (`32.5 min`, Kaggle CPU, `0 GPU quota`, unmodified official `metric.py` compiled with `libmetric_native.so`, `10,000x` well-level bootstrap, `seed=2026`). Source log: `work/kaggle_out/rogii-phase2c-png-oracle-audit/phase2c_png_oracle_report.txt`.
+
+### 1. Official `metric.py` Verification on All `415` Real `b12` GT Wells (`[b12-oracle-415]`, `train_curves_b12.csv` / `curve_pq`)
+- Recycled GT slots across `y = 1600*k` boundaries (`perm_seed=2026`, random per-window ID permutation packed via `None`): **`min=1, median=4.0, p95=22.0, max=26`** (vs `MAX_CURVES=300`).
+- `0_gt_identity` `[b12-oracle-415]`: `curve_pq=1.000000` | `total_pts=21,124,363` (`-0.0%`)
+- `1_gt_slot_recycled_perm` `[b12-oracle-415]`: **`curve_pq=0.999993`** | `total_pts=21,247,407` (`+0.6%`)
+- `2_gt_dp_0.3px` `[b12-oracle-415]`: **`curve_pq=0.999998`** | `total_pts=21,094,261` (`-0.1%`)
+- `3_gt_dp_0.5px` `[b12-oracle-415]`: **`curve_pq=0.999995`** | `total_pts=20,942,059` (`-0.9%`)
+- `4_gt_dp_1.0px` `[b12-oracle-415]`: **`curve_pq=0.999960`** | `total_pts=12,353,164` (**`-41.5%`**)
+
+### 2A. Exact `y=0`-Aligned `1,600 px` Window Forensics on `P0_reeb_v7` PNG (`n=210` wells, `[b12-oracle-210]`, `train_curves_b12.csv`)
+- Metric parity verified: `max |local_pq - official_metric_pq| = 0.000000` on both `dev60` and `unseen150`.
+- `windows=7,267` | `pooled_gt=35,291 (4.86/win, per_well=4.32/win)` | `pred=33,153 (4.56/win)` | `matched=25,625 (3.53/win, per_well=3.38/win)` | `missed=9,666` | `spurious=7,528`.
+- **Shared-stem prevalence:** `atomic_arcs=216,546` | **`shared_stems (>=2 GTs @ >=30% cov) = 82,314 (38.01%)`**.
+- **Fragment endpoint GT slope:** `vert (|dx/dy|<=1) = 4,279 (73.5%)` | `horiz_or_osc (|dx/dy|>1) = 1,544 (26.5%)`.
+- **Disjoint `missed` breakdown (`total=9,666`, `info_small_gt<150px=111`):**
+  - **`1_stolen_in_assign`**: `5,197 (53.8%)` | `per_well=0.501/win` | `denom_cost=2,598` *(one pred achieves `F>=0.5` on `>=2` GTs / shared stems without cloning)*
+  - `4a_merged_matched_gt`: `2,726 (28.2%)` | `per_well=0.271/win` | `denom_cost=1,363`
+  - `4b_merged_unmatched`: `1,221 (12.6%)` | `per_well=0.121/win` | `denom_cost=610` *(total merged: `40.8%`)*
+  - `5_lost_in_extractor`: `367 (3.8%)` | `per_well=0.032/win` | `denom_cost=184`
+  - `2_frag_linkable`: `121 (1.3%)` | `3_frag_short`: `34 (0.4%)` | `6_offset_or_other`: `0 (0.0%)`
+- **Disjoint `spurious` breakdown (`total=7,528`):**
+  - **`mixed_multi_gt`**: `3,836 (51.0%)` | `per_well=0.361/win` | `denom_cost=1,918` *(crossing swaps / merged chimeras)*
+  - `dup_of_matched_gt`: `2,058 (27.3%)` | `per_well=0.303/win` | `denom_cost=1,029`
+  - `frag_of_unmatched_gt`: `1,597 (21.2%)` | `per_well=0.187/win` | `denom_cost=798`
+  - `other_spurious`: `37 (0.5%)` | `per_well=0.014/win` | `denom_cost=18`
+
+### 2B. PNG Stages & Oracle Ceilings (`dev60` `[b12-oracle]` & `unseen150` `[b12-oracle-unseen150]`, `train_curves_b12.csv` / `curve_pq`)
+
+| Stage | `dev60` `[b12-oracle]` | `delta vs P0` (`dev60`) | `unseen150` `[b12-oracle-unseen150]` | `delta vs P0` (`unseen150`, `P`) | Notes |
+|---|---:|---:|---:|---:|---|
+| `P0_reeb_v7` | `0.8489` | ref | **`0.8630`** | ref | `pairs/w=3.39, missed/w=0.96, spur/w=0.83` (`unseen150`) |
+| `P1_gentle_absorb` | `0.8395` | `-0.0094` (`P=0.0049`) | `0.8621` | `-0.0009` (`P=0.3034`) | `absorb=4, stub=1, min65` adds spurious stubs |
+| `P2_stage2_v8_null` | `0.8442` | `-0.0047` (`P=0.0003`) | `0.8570` | `-0.0060` (`P=0.0000`) | Looser tangent/wrap gates without `prob` evidence hurt |
+| `P3a_win_dedup_drop` | `0.8459` | `-0.0030` (`P=0.0441`) | `0.8572` | `-0.0058` (`P=0.0008`) | Unguarded `<=2.8px` drop deleted close parallel GTs (`missed 0.96->1.04`) |
+| `P3b_win_dedup_merge` | `0.8460` | `-0.0029` (`P=0.0568`) | `0.8572` | `-0.0057` (`P=0.0016`) | Color-aware merge still suffered from missing `count_head < 1.5` guard |
+| `P4_win_dedup_cont` | `0.8472` | `-0.0017` (`P=0.1938`) | `0.8579` | `-0.0051` (`P=0.0040`) | Intra-window cont slightly helped P3b (`+0.0007..0.0012`) |
+| **`OL1_zone_oracle`** | **`0.8821`** | **`+0.0332`** (`P=1.0000`) | **`0.8862`** | **`+0.0232`** (`P=1.0000`) | Zone junction matching alone (`spur/w 0.83->0.52`, `missed 0.96->0.89`) |
+| `OL12_win_link_oracle` *(proto bug)* | `0.8202` | `-0.0287` (`P=0.0202`) | `0.8278` | `-0.0351` (`P=0.0002`) | Prototype omitted `_zone_bridge_pts` & used `cov>=0.30` without `purity>=0.60` |
+| **`R_win_oracle`** | **`0.8877`** | **`+0.0389`** (`P=1.0000`) | **`0.8954`** | **`+0.0325`** (`P=1.0000`) | Upper bound of `(curve, window)` selection (`spur/w -> 0.00`) |
+| `OL12_plus_R_win` *(proto bug)* | `0.8532` | `+0.0043` (`P=0.6372`) | `0.8532` | `-0.0098` (`P=0.1361`) | Depressed by same prototype `OL12` purity/zone-bridge bug |
+
 
 
 
