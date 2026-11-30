@@ -20,6 +20,7 @@ Tags follow `SOLAR_KNOWHOW.md`:
 | 2026-11-30 | Phase 2c Slot Recycling (`y=1600*k` + `None` perm) | `scripts/kaggle_phase2c_png_oracle_audit.py` | `b12` (415 wells) `[b12-oracle-415]` | `train_curves_b12.csv` / `curve_pq` | `0.999993` | `max_slots = 26 << MAX_CURVES=300` (med `4.0`, p95 `22.0`) |
 | 2026-11-30 | Phase 2c DP Simplification (`dp=1.0px`) | `scripts/kaggle_phase2c_png_oracle_audit.py` | `b12` (415 wells) `[b12-oracle-415]` | `train_curves_b12.csv` / `curve_pq` | `0.999960` | `-41.5%` total points (`21.1M -> 12.4M`); `dp=0.5px = 0.999995` |
 | 2026-11-30 | Phase 2c PNG `OL1` Zone Crossing Oracle (`dev60` / `unseen150`) | `scripts/kaggle_phase2c_png_oracle_audit.py` | `b12` `[b12-oracle]` / `[b12-oracle-unseen150]` | `train_curves_b12.csv` / `curve_pq` | `0.8821` / `0.8862` | `+0.0332` / `+0.0232` (`P=1.0000`) vs Reeb v7 (`0.8489` / `0.8630`) |
+| 2026-11-30 | Phase 2b Full 6ep `resnet34d` Ablation (`B0_v7_ref` winner) | `scripts/kaggle_phase2b_b12_ablation.py` | `dev280` `[b12-dev280-nested]` | `train_curves_b12.csv` / `curve_pq` | **`0.7030`** | `B0 (0.65,0.42)@0.74` beats `B1_upper` (`0.7016`), `B2_ridge2d` (`0.6605`), `B3_v8` (`0.6895`) |
 
 
 ## Real `[b12-oracle]` Day 1-2 Audit (`n=60` wells of `415`, `train_curves_b12.csv`)
@@ -368,6 +369,28 @@ Run: `adamppal/rogii-phase2c-png-oracle-audit` (`32.5 min`, Kaggle CPU, `0 GPU q
 | `OL12_win_link_oracle` *(proto bug)* | `0.8202` | `-0.0287` (`P=0.0202`) | `0.8278` | `-0.0351` (`P=0.0002`) | Prototype omitted `_zone_bridge_pts` & used `cov>=0.30` without `purity>=0.60` |
 | **`R_win_oracle`** | **`0.8877`** | **`+0.0389`** (`P=1.0000`) | **`0.8954`** | **`+0.0325`** (`P=1.0000`) | Upper bound of `(curve, window)` selection (`spur/w -> 0.00`) |
 | `OL12_plus_R_win` *(proto bug)* | `0.8532` | `+0.0043` (`P=0.6372`) | `0.8532` | `-0.0098` (`P=0.1361`) | Depressed by same prototype `OL12` purity/zone-bridge bug |
+
+
+## Phase 2b Kaggle `2x T4` Ablation on `b12 dev280` (`adamppal/rogii-phase2b-b12-ablation`)
+
+Run: `adamppal/rogii-phase2b-b12-ablation` (`336.6 min`, Kaggle `2x T4` GPU, 6-epoch EMA `resnet34d_b01_b10_ema.pt` `sha256=87af2f3f89ad...`, unmodified official `metric.py` compiled with `libmetric_native.so`, `10,000x` paired bootstrap, `seed=2026`, `holdout135` untouched). Source: `work/kaggle_out/rogii-phase2b-b12-ablation/phase2b_b12_ablation_report.txt`.
+
+### 1. Stage Results (`dev280`, Strict `[nested]` `140 -> 140`, `train_curves_b12.csv` / `curve_pq`)
+
+| Stage | Description | `[nested]` `curve_pq` | SE / 95% CI | `pairs/w` | `missed/w` | `spurious/w` | `for_A` / `for_B` / Grid Status | Verdict |
+|---|---|---:|---|---:|---:|---:|---|---|
+| **`B0_v7_ref`** | Reeb v7 at `(0.65,0.42)@0.74` (`[b12-oof-apriori]`) | **`0.7030`** | `0.0148` `[0.6732, 0.7318]` | `3.04` | `1.51` | `1.63` | `(0.65,0.42)@0.74` / same | **KEEP WINNER** |
+| `B1_v7_upper` | Expanded grid `(0.60..0.82, 0.38..0.58)` | `0.7016` | `0.0147` `[0.6726, 0.7302]` | `3.07` | `1.47` | `1.72` | `A=(0.78,0.55)@0.78`, `B=(0.65,0.42)@0.74` (`GRID_INTERIOR_OK`) | Reject (`-0.0014`, `P=0.2417`; `(0.78,0.55)@0.78 = 0.7041` in-sample) |
+| `B2_ridge2d_v7` | Hard 2D H/V ridge gate + Reeb v7 | `0.6605` | `0.0136` `[0.6337, 0.6872]` | `3.16` | `1.38` | `1.82` | `(0.78,0.48)@0.78` (`EDGE_WARNING`) | **Reject** (`-0.0411` vs `B1`, `P=0.0000`) |
+| `B3_v8_linker` | Heuristic Linker v8 (prob-bridge + interp + loose wrap) | `0.6895` | `0.0146` `[0.6609, 0.7183]` | `3.05` | `1.50` | `1.84` | `A=(0.75,0.52)@0.78`, `B=(0.65,0.42)@0.74` (`GRID_INTERIOR_OK`) | **Reject** (`-0.0135` vs `B0`, `P=0.0000`; `0.6937` at `(0.65,0.42)@0.74`) |
+| `B4_ridge2d_v8` | Hard 2D ridge + Linker v8 | `0.6519` | `0.0138` `[0.6251, 0.6797]` | `3.15` | `1.40` | `1.98` | `(0.78,0.48)@0.78` (`EDGE_WARNING`) | **Reject** (`-0.0497` vs `B1`, `P=0.0000`) |
+
+### 2. Window-Level Spurious Diagnostics (`23,269` windows, `61,870` GT) & Diagnostic Takeaways
+- `B0 ((0.65,0.42), 0.74)`: `matched=38,200`, `spurious=18,987` (`frag_matched=7,843 [41.3%]`, `frag_unmatched=7,556 [39.8%]`, `unannot=2,830 [14.9%]`, `grid=522 [2.7%]`, `bg=236 [1.2%]`).
+- `B1 ((0.78,0.55), 0.78)`: `matched=39,559` (`+1,359`), `spurious=20,735` (`frag_matched=8,897`, `frag_unmatched=8,355`, `unannot=2,894`) -> raising global thresholds thins parallel merges (`+pairs`) but fractures faint curves equally (`+spurious`), confirming binary thresholds hit a Pareto wall on `sigma_c=1.5`.
+- `B2 ((0.78,0.48), 0.78)`: `matched=41,160` (`+2,960` vs `B0`!), **but** `spurious=22,698` (`frag_unmatched` surged `7,556 -> 10,681 [47.1%]`) because hard morphological zeroing breaks diagonal turns -> motivates continuous subpixel multi-peak splitting + smooth `v2` `inter_curve_valley` instead of hard ridge gating.
+- `B3 ((0.65,0.42), 0.74)`: `matched=38,102`, `spurious=20,624` (`-0.0093` vs `B0`, `P=0.0000`) -> uncalibrated loose `mean_p>=0.14` bridge interpolation and greedy wrap links add chimeras/noise fragments (`+1,637` spurious). Keep `B0 (0.65, 0.42) @ 0.74` for 6-epoch Public LB verification.
+
 
 
 

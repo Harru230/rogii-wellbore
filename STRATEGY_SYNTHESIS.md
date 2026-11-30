@@ -1,12 +1,23 @@
 # Strategy Synthesis & Roadmap to `0.885+` (Top 8)
 
-Consolidated blueprint integrating **5 independent technical reviews** (`Claude #1`, `Claude Opus High`, `Fable 5.1 High`, `Carbon High`, `GLM-5.3 Max`) and our verified **Phase 2c empirical measurements** (`phase2c_png_oracle_report.txt`), stored permanently on disk before `/compact`.
+Consolidated blueprint integrating **5 independent technical reviews** (`Claude #1`, `Claude Opus High`, `Fable 5.1 High`, `Carbon High`, `GLM-5.3 Max`) and our verified **Phase 2b & 2c empirical measurements** (`phase2b_b12_ablation_report.txt`, `phase2c_png_oracle_report.txt`), stored permanently on disk before `/compact`.
 
-**Deadlines & Milestones:**
+> [!IMPORTANT]
+> **Epistemic Hygiene Rule (Treat All External LLM Proposals as Unverified Hypotheses):**
+> Never accept unverified claims from external reviews blindly — especially older/noisier proposals from `GLM-5.3` (e.g., `ASPP` bottleneck bloat, `3px` emission stride without checking `TAU=4`, isotonic logit calibration before verifying OOF curves, or unguarded duplicate dropping). Always verify against `src/curve_pq.py` / `src/tracker_reeb.py` and keep changes **only** when proven by isolated `[nested]` `140 -> 140` paired bootstrap (`delta >= +0.002, P > 0.95`):
+> - *Example caught:* GLM's `FM5` claim that zone interior pixels aren't emitted was factually false (`_zone_bridge_pts` in `tracker_reeb.py:642-676` already emits zone pixels!).
+> - *Example caught empirically:* Phase 2c proved unguarded `cov>=0.60` window dedup (`P3a`) *hurt* PNG (`-0.0058`, `P=0.0008`), and Phase 2b proved both hard 2D ridge gating (`B2: -0.0411`) and heuristic `v8` interp/linking (`B3: -0.0135`) *hurt* on real `prob2x`.
+
+**Deadlines & Completed Phase 2b Outcome:**
 - **Dec 3 Gate (`0.65–0.70+`):** Cleared 4 days early (`resnet34d` 6ep `[b12-dev280-nested] = 0.7030`).
 - **Dec 18, 20:00 CET:** Hard experiment freeze (reproducibility verification only, Rule B.7: MIT / BSD / Apache-2.0 only).
 - **Dec 21, 00:00 CET:** Final submission deadline (Top 8 live threshold `0.8812`, Top 1 `0.9029`).
-- **Active Background Check (Step 0 after `/compact`):** Download output of `adamppal/rogii-phase2b-b12-ablation` (`work/kaggle_out/rogii-phase2b-b12-ablation`), log `B0..B4` `[b12-dev280-nested]` results in `EXPERIMENTS.md`, and submit the 6-epoch `resnet34d` pipeline to Public LB for CV/LB calibration (`~0.71+`).
+- **Completed Phase 2b (`adamppal/rogii-phase2b-b12-ablation`, `336.6 min` on `2x T4`):**
+  - `B0_v7_ref (0.65,0.42)@0.74` remains `[nested]` winner at **`0.7030`** (`SE=0.0148`).
+  - `B1_upper = 0.7016` (`-0.0014`, `P=0.2417`; `(0.78,0.55)@0.78` hits `0.7041` in-sample with `+1,359` matches but `+1,748` extra fragments).
+  - `B2_ridge2d = 0.6605` (`-0.0411`, `P=0.0000`; thinning gained `+2,960` matches `[38,200->41,160]`, confirming un-merging potential, but hard binary zeroing broke turns `[frag_unmatched 7,556->10,681]`).
+  - `B3_v8 = 0.6895` (`-0.0135`, `P=0.0000`; `mean_p>=0.14` interp & loose linking added `+1,637` spurious).
+  - **Action immediately after `/compact`:** Push clean 6-epoch Public LB submission using frozen **`B0_v7_ref` `(0.65,0.42)@0.74`** (`resnet34d_b01_b10_ema.pt`), AND run the `prob2x` exact `missed` + oracle diagnostic (`O_mask`, `O_ranker_win`, `O_both_mult`, `O_linker`).
 
 ---
 
