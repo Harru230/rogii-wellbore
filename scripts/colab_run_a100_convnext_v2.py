@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 from pathlib import Path, PurePosixPath
 import platform
 import re
@@ -341,7 +343,7 @@ def stage_run_all() -> None:
             "--data-root", str(DATA_ROOT),
             "--out-dir", str(RUN_DIR),
             "--weights", str(ema_weights),
-            "--eval-workers", "8",
+            "--eval-workers", "4",
         ]
         if V1_EMA_WEIGHTS.is_file():
             eval_cmd.extend(["--v1-weights", str(V1_EMA_WEIGHTS)])

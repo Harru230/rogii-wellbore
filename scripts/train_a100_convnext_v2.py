@@ -26,6 +26,8 @@ import json
 import math
 import multiprocessing as mp
 import os
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 import pickle
 import platform
 import queue
@@ -365,7 +367,7 @@ def select_devices(gpus_arg: str = "auto") -> tuple[str, list[int], int, int, in
     dev0 = f"cuda:{sel[0]}"
     if len(sel) == 1:
         vram_gb = infos[sel[0]][2]
-        if vram_gb >= 22.0:
+        if vram_gb >= 32.0:
             micro_batch, grad_accum, tile_batch = 4, 1, 8
         else:
             micro_batch, grad_accum, tile_batch = 2, 2, 4
