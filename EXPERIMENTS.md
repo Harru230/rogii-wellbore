@@ -21,6 +21,8 @@ Tags follow `SOLAR_KNOWHOW.md`:
 | 2026-11-30 | Phase 2c DP Simplification (`dp=1.0px`) | `scripts/kaggle_phase2c_png_oracle_audit.py` | `b12` (415 wells) `[b12-oracle-415]` | `train_curves_b12.csv` / `curve_pq` | `0.999960` | `-41.5%` total points (`21.1M -> 12.4M`); `dp=0.5px = 0.999995` |
 | 2026-11-30 | Phase 2c PNG `OL1` Zone Crossing Oracle (`dev60` / `unseen150`) | `scripts/kaggle_phase2c_png_oracle_audit.py` | `b12` `[b12-oracle]` / `[b12-oracle-unseen150]` | `train_curves_b12.csv` / `curve_pq` | `0.8821` / `0.8862` | `+0.0332` / `+0.0232` (`P=1.0000`) vs Reeb v7 (`0.8489` / `0.8630`) |
 | 2026-11-30 | Phase 2b Full 6ep `resnet34d` Ablation (`B0_v7_ref` winner) | `scripts/kaggle_phase2b_b12_ablation.py` | `dev280` `[b12-dev280-nested]` | `train_curves_b12.csv` / `curve_pq` | **`0.7030`** | `B0 (0.65,0.42)@0.74` beats `B1_upper` (`0.7016`), `B2_ridge2d` (`0.6605`), `B3_v8` (`0.6895`) |
+| 2026-12-01 | Phase 2a 6ep `resnet34d` Public LB Calibration (`B0_v7_ref`) | `scripts/kaggle_sub_v1_6ep_b0.py` | `Public LB` (`1,000` test wells) | `submission.csv.zip` / `curve_pq` | **`0.7040`** | `310.7 min` (`2x T4`, LPT), `999/1000` non-empty, tight CV/LB parity vs `0.7030` (`+0.0010`) |
+| 2026-12-01 | Phase 3a `prob2x` Exact Diagnostic & Oracle Ceilings (`O_both_mult` / `O_mask`) | `scripts/kaggle_phase3a_prob2x_oracles.py` | `dev280` `[b12-dev280-oracle]` | `train_curves_b12.csv` / `curve_pq` | `0.8694` / `0.9657` | `I4` stem dup `+0.0513` (`O_linker_mult=0.7985 [nested]`, `O_ranker_win=0.7937`); `max_diff=0.000000` |
 
 
 ## Real `[b12-oracle]` Day 1-2 Audit (`n=60` wells of `415`, `train_curves_b12.csv`)
@@ -392,6 +394,61 @@ Run: `adamppal/rogii-phase2b-b12-ablation` (`336.6 min`, Kaggle `2x T4` GPU, 6-e
 - `B3 ((0.65,0.42), 0.74)`: `matched=38,102`, `spurious=20,624` (`-0.0093` vs `B0`, `P=0.0000`) -> uncalibrated loose `mean_p>=0.14` bridge interpolation and greedy wrap links add chimeras/noise fragments (`+1,637` spurious). Keep `B0 (0.65, 0.42) @ 0.74` for 6-epoch Public LB verification.
 
 
+## Phase 2a 6-Epoch `resnet34d` Public LB Calibration Submission (`adamppal/rogii-sub-v1-6ep-b0`)
+
+Run: `adamppal/rogii-sub-v1-6ep-b0` (`310.7 min` / `5.18 h` = `18.6 s/well` on `2x T4`, LPT `H*W` descending queue, 6-epoch EMA `resnet34d_b01_b10_ema.pt` `sha256=87af2f3f89ad...`, frozen `B0_v7_ref` `(0.65, 0.42) @ 0.74` `blend2x`, `linear_rank=True`). Source log: `work/kaggle_out/rogii-sub-v1-6ep-b0/rogii-sub-v1-6ep-b0.log`.
+
+- **Submission integrity:** `1,000/1,000` test rows (`999/1,000` non-empty, `min/med/max_curves = 0 / 20.0 / 300`, `301.8 MB`, `sha256 = 54b9c902530eed47dbf9d87df6b5e6c0d0987fb230751c2b9b8f671b271f2b49`, `testzip() == None`, `total_pts = 92,566,132`).
+- **Live Public LB score (`SubmissionStatus.COMPLETE`):** **`0.7040`** vs **`0.7030`** `[b12-dev280-nested]` (`train_curves_b12.csv` / `curve_pq`) — **`+0.0010` (`0.07 SE`) CV/LB parity** and **`+0.1238`** over Phase 0 3-epoch submission (`0.5802`).
 
 
+## Phase 3a Exact `prob2x` Neural Diagnostic & Clean Oracle Ceilings (`adamppal/rogii-phase3a-prob2x-oracles`)
+
+Run: `adamppal/rogii-phase3a-prob2x-oracles` (`221.7 min`, `2x T4`, `n=280` `dev280`, `holdout135` strictly locked/untouched, 6-epoch EMA `resnet34d_b01_b10_ema.pt` `sha256=87af2f3f89ad...`, unmodified official `metric.py` compiled with `libmetric_native.so`, `10,000x` paired bootstrap, `seed=2026`). Source: `work/kaggle_out/rogii-phase3a-prob2x-oracles/phase3a_prob2x_oracles_report.txt`.
+- **Metric Parity Assert:** `max |local_pq - official_metric_pq| = 0.000000` across all `280` wells (`y=0`-aligned `1600px` windows).
+
+### 1. Clean Oracle Ladder & Gap Decomposition (`b12-dev280`, `train_curves_b12.csv` / `curve_pq`)
+
+| Stage | Tag | `curve_pq` | Boot SE | 95% CI | `pairs/w` | `missed/w` | `spurious/w` | Notes |
+|---|---|---:|---:|---|---:|---:|---:|---|
+| `B0_1x` | `[b12-dev280-oof]` | `0.6954` | `0.0150` | `[0.6654, 0.7244]` | `3.03` | `1.52` | `1.69` | Single-pass `blend1x` |
+| `B0_2x` | `[b12-dev280-nested]` | `0.7029` | `0.0147` | `[0.6739, 0.7317]` | `3.04` | `1.51` | `1.64` | `+0.0076` V-flip TTA (`P=0.9999`) |
+| `O_r_win_B0` | `[b12-dev280-oracle]` | `0.7862` | `0.0131` | `[0.7601, 0.8113]` | `3.03` | `1.51` | `0.00` | Window selection on `B0_2x` (`+0.0833`) |
+| `O_ranker_global_all` | `[b12-dev280-oracle]` | `0.7416` | `0.0138` | `[0.7145, 0.7681]` | `3.10` | `1.45` | `0.98` | Curve-level selection (`min_conf=0`) |
+| `O_ranker_win_all` | `[b12-dev280-oracle]` | `0.7937` | `0.0128` | `[0.7683, 0.8192]` | `3.10` | `1.45` | `0.00` | `+0.0521` vs global ranker (`P=1.0000`) |
+| `O_linker_1to1_042` | `[b12-dev280-nested]` | `0.7436` | `0.0159` | `[0.7123, 0.7742]` | `3.04` | `1.50` | `1.78` | `+0.0407` vs `B0_2x` (`for_A=for_B=0.74`) |
+| **`O_linker_mult_042`** | `[b12-dev280-nested]` | **`0.7985`** | `0.0134` | `[0.7711, 0.8243]` | `3.76` | `0.79` | `1.58` | **`+0.0956` vs `B0_2x`**, **`+0.0549` from `I4`** (`for_A=for_B=0.74`) |
+| `O_both_1to1_042` | `[b12-dev280-oracle]` | `0.8181` | `0.0130` | `[0.7921, 0.8431]` | `3.08` | `1.46` | `0.00` | Clean 1-to-1 Reeb arcs + window ranker |
+| **`O_both_mult_042`** | `[b12-dev280-oracle]` | **`0.8694`** | `0.0106` | `[0.8478, 0.8893]` | `3.81` | `0.74` | `0.00` | **`+0.0513` from `I4` stem duplication (`P=1.0000`)** |
+| `O_both_mult_025` | `[b12-dev280-oracle]` | `0.8391` | `0.0124` | `[0.8143, 0.8625]` | `3.37` | `1.18` | `0.00` | `-0.0302` vs `042` (`P=0.0000`, wider blobs merge close curves) |
+| **`O_mask_hyst042`** | `[b12-dev280-oracle]` | **`0.9657`** | `0.0075` | `[0.9498, 0.9787]` | `4.46` | `0.09` | `0.03` | **`+0.0963` over `O_both_mult_042`** (mask recall headroom; binary blob merge loss) |
+| `O_mask_p30` | `[b12-dev280-oracle]` | `0.9710` | `0.0073` | `[0.9554, 0.9838]` | `4.48` | `0.07` | `0.02` | `+0.0053` vs `O_mask_hyst042` (`P=1.0000`) |
+| `O_mask_p20` | `[b12-dev280-oracle]` | `0.9742` | `0.0072` | `[0.9587, 0.9868]` | `4.49` | `0.06` | `0.02` | `+0.0031` vs `O_mask_p30` (`P=1.0000`) |
+
+### 2. Exact `y=0` Window Forensics & GT Hole Census (`B0_2x`, `n=280`, `10,201` windows)
+- **Window geometry:** `pooled_gt = 52,016 (5.10/w, per_well = 4.55/w)` | `pred = 48,653 (4.77/w)` | `matched = 33,357 (3.27/w)` | `missed = 18,659` | `spurious = 15,296`.
+  - `single_GT_windows (n_g=1)`: `1,801 (17.7%)` | `mean_PQ = 0.8073` | `mean_spurious = 0.46/win`.
+  - `multi_GT_windows (n_g>=2)`: `8,400 (82.3%)` | `mean_PQ = 0.6854` | `mean_spurious = 1.72/win`.
+- **Shared stems (`>=2` GTs @ `purity >= 0.70`):** `109,996 / 498,394 (22.07%)` atomic arcs at `lo=0.42` (`14.92%` at `lo=0.25`).
+- **Matched-pair quality (`n=33,357`):** `F1 mean = 0.9027` (`p10=0.6231, p25=0.8492, p50=0.9907, p75=1.0000`); `Prec mean = 0.9208`; `Rec mean = 0.8965`. Hypothetical `PQ_if_matched_F1=1.0`: `0.7029 -> 0.7570` (`+0.0541` numerator deficit).
+- **Disjoint 7-bucket `missed` waterfall (`total = 18,659`, `info_short_gt<120px = 208`):**
+  1. `1_neural_fn`: `363 (1.9%)` | `0.057/w` | `denom_cost=182`
+  2. `2_hyst_thresh_fn`: `272 (1.5%)` | `0.028/w` | `denom_cost=136`
+  3. `3_reeb_or_minlen_fn`: `302 (1.6%)` | `0.024/w` | `denom_cost=151`
+  4. `4_ranker_filtered`: `427 (2.3%)` | `0.061/w` | `denom_cost=214`
+  5. **`5_shared_stem_stolen`**: **`6,388 (34.2%)`** | `0.496/w` | `denom_cost=3,194`
+  6. **`6_chimera_or_merged`**: **`7,810 (41.9%)`** | `0.587/w` | `denom_cost=3,905` [`6a_multi_gt=7,640`, `6b_non_gt=170`]
+  7. `7_over_fragmented`: `3,097 (16.6%)` | `0.259/w` | `denom_cost=1,548` [`7a_linkable_B0=257`, `7b_other_frag=2,840`]
+- **Disjoint 6-bucket `spurious` breakdown (`total = 15,296`):**
+  1. `1_dup_of_matched_gt`: `4,009 (26.2%)` | `0.458/w` | `denom_cost=2,004`
+  2. `2_frag_of_unmatched_gt`: `2,564 (16.8%)` | `0.301/w` | `denom_cost=1,282`
+  3. **`3_mixed_multi_gt_chimera`**: **`5,584 (36.5%)`** | `0.457/w` | `denom_cost=2,792`
+  4. `4_grid_line`: `399 (2.6%)` | `0.044/w` | `denom_cost=200`
+  5. `5_unannotated_ink`: `2,509 (16.4%)` | `0.352/w` | `denom_cost=1,254`
+  6. `6_bg_noise`: `231 (1.5%)` | `0.023/w` | `denom_cost=116`
+- **GT Centerline Hole Census (`n = 150,901,172` pts, `lo = 0.42`):**
+  - Pixel `<0.42` raw = `5.14%`, `3x3_max < 0.42` = `3.70%`, `3x3_max < 0.25` = `2.78%`.
+  - Holes (`>=3 px` runs of `3x3_max < 0.42`): **`86,649` (`1.666/GT-win`)** — **`1.196/win`** on matched GTs vs **`2.506/win`** on missed GTs (`77.8%` of `(GT,win)` have `0` holes; `10.5%` have `>=3` holes). Length: `3..10 px = 44.0%`, `11..40 = 31.3%`, `41..150 = 14.9%`, `>150 = 9.8%`.
+  - Disjoint contexts: **`2_at_horiz_or_wrap = 39,170 (45.2%)`**, **`4_faint_or_grid_ink = 23,664 (27.3%)`**, `3_dashed_white_gap = 13,400 (15.5%)`, `1_at_gt_crossing_or_close = 10,415 (12.0%)`.
+- **Actionable Strategic Conclusion:** Neural recall is already **`0.9657`** (`neural_fn = 1.9%`), whereas single-midpoint extraction hits a hard **`0.8694`** ceiling (`0.7029 -> 0.8694` requires `I4` stem duplication `+0.0513`, crossing un-swapping, and window-level ranking; bridging `0.8694 -> 0.9657` requires separating close/merged curves via continuous **subpixel multi-peak valley splitting (`Reeb v9`)** + sharper **`v2 convnext_tiny`** `center_10` / `inter_curve_valley` / `count_head`).
 
