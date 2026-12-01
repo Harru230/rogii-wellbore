@@ -497,4 +497,28 @@ Run: `adamppal/rogii-phase3b2-graft-png` (`16.5 min`, Kaggle CPU, `0 GPU quota`,
   2. Unlike clean `1–3 px` PNG masks (`S3` gain `+0.0013`..`+0.0019`), `v1 prob2x` (`sigma_c = 1.5` at `lo = 0.42`) suffers far heavier merging of close parallel curves (`4–9 px` apart -> `+0.0963` gap `O_both_mult_042` vs `O_mask_hyst042`) and `45.2%` wrap/horizontal holes — motivating **`V9e` 1D bimodal horizontal valley sub-run splitting + `S1/S2/S3/S5` on `prob2x` (`Phase 3c`)** alongside **`v2 convnext_tiny`** (`center_10`, `valley_sep`, `mult2_prob`, `jump_prob`).
 
 
+## Phase 3c `b12-dev280` `prob2x` Valley / Wrap-Chord / Post-Stitch Graft Ablation (`adamppal/rogii-phase3c-reeb-v9-dev280`)
+
+Run: `adamppal/rogii-phase3c-reeb-v9-dev280` (`174.6 min`, Kaggle `2x T4` GPU, 6-epoch EMA `resnet34d_b01_b10_ema.pt` `sha256=87af2f3f89ad...`, unmodified `metric.py` compiled with `libmetric_native.so`, `10,000x` paired bootstrap, `seed=2026`, `holdout135` 100% locked). Source: [phase3c_reeb_v9_dev280_report.txt](file:///Users/adampipal/rogii/work/kaggle_out/rogii-phase3c-reeb-v9-dev280/phase3c_reeb_v9_dev280_report.txt).
+
+| Stage | `[nested]` `curve_pq` | SE / 95% CI | `pairs/w` | `missed/w` | `spur/w` | `@0.74` | `delta vs C0` (`[nested]`, `P`) | `med_ms` | `med_nc` |
+|---|---:|---|---:|---:|---:|---:|---|---:|---:|
+| `C0_b0_ref` | `0.7030` | `0.0148` `[0.6732, 0.7318]` | `3.04` | `1.51` | `1.63` | `0.7030` | ref (`0.74/0.74/0.74`) | `5,107.5` | `21.0` |
+| `C1a_wrap_strict` | `0.7032` | `0.0147` `[0.6741, 0.7320]` | `3.04` | `1.51` | `1.63` | `0.7032` | `+0.0002` (`P=0.8272`) | `5,104.6` | `20.0` |
+| `C1b_wrap_prob_chord` | `0.7044` | `0.0147` `[0.6756, 0.7327]` | `3.04` | `1.51` | `1.62` | `0.7044` | `+0.0014` (`P=1.0000`) | `5,140.6` | `20.0` |
+| `C2_poststitch_graft` | `0.7055` | `0.0145` `[0.6773, 0.7336]` | `3.05` | `1.50` | `1.61` | `0.7055` | `+0.0025` (`P=1.0000`) | `6,172.4` | `20.0` |
+| `C3a_valley_cons` | `0.7068` | `0.0148` `[0.6779, 0.7364]` | `3.12` | `1.43` | `1.63` | `0.7070` | `+0.0038` (`P=0.9601`) | `10,195.3` | `21.0` |
+| `C3b_valley_mod` | `0.7081` | `0.0148` `[0.6785, 0.7370]` | `3.13` | `1.42` | `1.63` | `0.7082` | `+0.0051` (`P=0.9880`) | `9,768.9` | `21.0` |
+| `C4a_noslot` | `0.7101` | `0.0147` `[0.6809, 0.7387]` | `3.14` | `1.41` | `1.60` | `0.7103` | `+0.0071` (`P=0.9986`) | `10,451.6` | `20.0` |
+| `C4a_full_cons` | `0.7102` | `0.0148` `[0.6809, 0.7387]` | `3.14` | `1.41` | `1.60` | `0.7103` | `+0.0072` (`P=0.9987`) | `11,421.1` | `8.0` |
+| `C4b_noslot` | `0.7110` | `0.0148` `[0.6817, 0.7396]` | `3.15` | `1.40` | `1.60` | `0.7111` | `+0.0080` (`P=0.9992`) | `10,124.6` | `20.0` |
+| **`C4b_full_mod`** | **`0.7110`** | `0.0148` `[0.6814, 0.7393]` | **`3.15`** | **`1.40`** | **`1.60`** | **`0.7111`** | **`+0.0080`** (`SE=0.0021, CI=[+0.0036, +0.0119], P=0.9995`) | `10,995.0` | **`8.0`** |
+
+- **Orthogonal step gains (`[b12-dev280-nested]`):**
+  - `C1b_wrap_prob vs C1a_wrap`: `+0.0013` (`P=1.0000`, `prob2x`-supported horizontal step/wrap chord)
+  - `C2_graft vs C1b_wrap_prob`: `+0.0011` (`P=1.0000`, `S2` + `S3` with intrinsic `orig_mean_conf` guard)
+  - `C3b_valley_mod vs C0`: **`+0.0051`** (`P=0.9880`, `pairs/w 3.04 -> 3.13`, proving bimodal run splitting + Valley-Crossing DAG Guard works cleanly on real `prob2x`)
+  - Combining `C3b` + `C1b` + `C2` + `S5` (**`C4b_full_mod`**) yields **`0.7110`** (`+0.0080` over `C0`, `P=0.9995`, clearing keep threshold `>= +0.0020 & P > 0.95` by `4x`; `med_nc` cut `21.0 -> 8.0`). *(Note: `med_ms` doubled `5.1s -> 10.1s` in Python run centroid loop -> vectorize/optimize before Phase 4 production.)*
+
+
 
