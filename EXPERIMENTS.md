@@ -479,3 +479,22 @@ Run: `adamppal/rogii-phase3b-reeb-v9-png` (`30.4 min`, Kaggle CPU, `0 GPU quota`
   3. **Action (`Phase 3b2`):** Drop `V9a` completely (`keep P0_v7_ref` `vel_win=8`, `dy_ext=min(dy, 6.0)` unmodified) and move `I4` shared-stem recovery **post-stitch** across multi-crossing full-chain hosts (`S2_host_bridge` + window-bounded zero-new-candidate `S3_win_graft` / `S4_rail_graft`).
 
 
+## Phase 3b2 PNG Post-Stitch Host-Stem Bridge & Window-Bounded Graft (`adamppal/rogii-phase3b2-graft-png`)
+
+Run: `adamppal/rogii-phase3b2-graft-png` (`16.5 min`, Kaggle CPU, `0 GPU quota`, unmodified `metric.py` compiled with `libmetric_native.so`, `10,000x` paired bootstrap, `seed=2026`). Built strictly on unmodified `P0_v7_ref` (zero `V9a`). Source log: [phase3b2_graft_png_report.txt](file:///Users/adampipal/rogii/work/kaggle_out/rogii-phase3b2-graft-png/phase3b2_graft_png_report.txt).
+
+| Stage | `dev60` `[b12-oracle]` | `delta vs S0` (`dev60`, `P`) | `unseen150` `[b12-oracle-unseen150]` | `delta vs S0` (`unseen150`, `P`) | Seq. `delta` (`u150`, `P`) | Notes |
+|---|---:|---|---:|---|---|---|
+| `S0_v7_ref` | `0.8489` | ref | `0.8630` | ref | ref | Unmodified `P0_v7_ref` parity |
+| `S1_v7_wrap_chord` | `0.8494` | `+0.0005` (`P=0.9547`) | `0.8631` | `+0.0001` (`P=0.7090`) | `+0.0001` (`P=0.7103`) | `#760111` wrap-around straight-chord linker |
+| `S2_host_bridge` | `0.8496` | `+0.0007` (`P=1.0000`) | `0.8631` | `+0.0001` (`P=0.9495`) | `+0.0001` (`P=0.9969`) | Two-ended post-stitch host bridge (+ S2a internal Stage-2 gap fill) |
+| **`S3_win_graft`** | **`0.8507`** | **`+0.0019`** (`P=1.0000`) | **`0.8643`** | **`+0.0013`** (`P=1.0000`) | **`+0.0011`** (`P=1.0000`) | Zero-new-candidate window-bounded Y-stem graft (`spur/w 0.83->0.81`, `missed 0.96->0.95`) |
+| `S4_rail_graft` | `0.8502` | `+0.0014` (`P=0.9999`) | `0.8640` | `+0.0011` (`P=1.0000`) | `+0.0009` vs S2 | +1 extra window rail underperformed strict single-window `S3` |
+| **`S5_slot_pack`** | **`0.8508`** | **`+0.0019`** (`P=1.0000`) | **`0.8643`** | **`+0.0013`** (`P=1.0000`) | `+0.0000` (`P=0.9467`) | Integer `eps_y=0.6` Slot Recycling (`med_nc: 5->4`) |
+
+- **Key takeaways for `Phase 3c` (`prob2x`) & `v2`:**
+  1. Every post-stitch stage (`S1 -> S2 -> S3 -> S5`) improved monotonically on both `dev60` (`+0.0019, P=1.0000`) and `unseen150` (`+0.0013, P=1.0000`), confirming zero regression and validating `#760111` wrap-chord + host-bridge + window-bounded `S3` + integer slot packing on PNGs.
+  2. Unlike clean `1–3 px` PNG masks (`S3` gain `+0.0013`..`+0.0019`), `v1 prob2x` (`sigma_c = 1.5` at `lo = 0.42`) suffers far heavier merging of close parallel curves (`4–9 px` apart -> `+0.0963` gap `O_both_mult_042` vs `O_mask_hyst042`) and `45.2%` wrap/horizontal holes — motivating **`V9e` 1D bimodal horizontal valley sub-run splitting + `S1/S2/S3/S5` on `prob2x` (`Phase 3c`)** alongside **`v2 convnext_tiny`** (`center_10`, `valley_sep`, `mult2_prob`, `jump_prob`).
+
+
+
