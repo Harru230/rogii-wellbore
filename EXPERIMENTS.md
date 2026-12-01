@@ -452,3 +452,30 @@ Run: `adamppal/rogii-phase3a-prob2x-oracles` (`221.7 min`, `2x T4`, `n=280` `dev
   - Disjoint contexts: **`2_at_horiz_or_wrap = 39,170 (45.2%)`**, **`4_faint_or_grid_ink = 23,664 (27.3%)`**, `3_dashed_white_gap = 13,400 (15.5%)`, `1_at_gt_crossing_or_close = 10,415 (12.0%)`.
 - **Actionable Strategic Conclusion:** Neural recall is already **`0.9657`** (`neural_fn = 1.9%`), whereas single-midpoint extraction hits a hard **`0.8694`** ceiling (`0.7029 -> 0.8694` requires `I4` stem duplication `+0.0513`, crossing un-swapping, and window-level ranking; bridging `0.8694 -> 0.9657` requires separating close/merged curves via continuous **subpixel multi-peak valley splitting (`Reeb v9`)** + sharper **`v2 convnext_tiny`** `center_10` / `inter_curve_valley` / `count_head`).
 
+
+## Phase 3b PNG Incremental `Reeb v9` Ablation & Integer Slot Audit (`adamppal/rogii-phase3b-reeb-v9-png`)
+
+Run: `adamppal/rogii-phase3b-reeb-v9-png` (`30.4 min`, Kaggle CPU, `0 GPU quota`, unmodified official `metric.py` compiled with `libmetric_native.so`, `10,000x` paired bootstrap, `seed=2026`). Source log: [phase3b_reeb_v9_png_report.txt](file:///Users/adampipal/rogii/work/kaggle_out/rogii-phase3b-reeb-v9-png/phase3b_reeb_v9_png_report.txt).
+
+### 1. Part 1 Integer Slot Recycling on All `415` `b12` GT Wells (`[b12-oracle-415]`, `train_curves_b12.csv` / `curve_pq`)
+- `gt_identity [b12-oracle-415]`: `1.000000`
+- `gt_int_slot_eps0.6 [b12-oracle-415]`: **`0.999938`** (`round_decimals=0`, whole-number `int` coords per `AGENTS.md`, `slots med/p95/max = 4.0 / 22.0 / 26`).
+
+### 2. Part 2 Incremental `Reeb v9` PNG Ablation (`dev60` `[b12-oracle]` & `unseen150` `[b12-oracle-unseen150]`, `train_curves_b12.csv` / `curve_pq`)
+
+| Stage | `dev60` `[b12-oracle]` | `delta vs P0` (`dev60`, `P`) | `unseen150` `[b12-oracle-unseen150]` | `delta vs P0` (`unseen150`, `P`) | `med_ms` (`u150`) | Verdict & Notes |
+|---|---:|---|---:|---|---:|---|
+| **`P0_v7_ref`** | **`0.8489`** | ref (`pairs=3.36, mis=0.89, sp=0.97`) | **`0.8630`** | ref (`pairs=3.39, mis=0.96, sp=0.83`) | `895.7 ms` | Exact parity with Phase 2c (`0.8489` / `0.8630`) |
+| `V9a_midpoint_ols` | `0.8351` | `-0.0138` (`SE=0.0035, P=0.0000`) | `0.8567` | `-0.0063` (`SE=0.0015, P=0.0000`) | `868.3 ms` | **REJECT:** 36-row OLS + `ang_w=1.6` broke oscillating arcs at crossings (`spur/w: 0.97->1.25` dev60) |
+| `V9b1_stem_bal` | `0.8376` | `-0.0113` (`P=0.0067`) | `0.8573` | `-0.0056` (`P=0.0382`) | `903.8 ms` | Non-destructive `2->1->2` cloning helped vs `V9a` (`+0.0025` dev60, `+0.0006` u150) |
+| `V9b2_stem_full_I4` | `0.8376` | `-0.0112` (`P=0.0057`) | `0.8574` | `-0.0056` (`P=0.0379`) | `914.6 ms` | Pre-stitch single-arc `>=60`-row Y-merge guard rarely fired (`+0.0000`) |
+| `V9c1_wrap_null` | `0.8380` | `-0.0109` (`P=0.0076`) | `0.8575` | `-0.0055` (`P=0.0466`) | `932.2 ms` | Sequential vs `V9b2`: `+0.0004` dev60 (`P=0.9944`), `+0.0002` u150 (`P=0.8953`) |
+| **`V9c2_wrap_chord`** | `0.8380` | `-0.0109` (`P=0.0076`) | `0.8575` | `-0.0055` (`P=0.0421`) | `936.5 ms` | Sequential vs `V9b2`: **`+0.0004` dev60 (`P=0.9958`)**, `+0.0002` u150 (`P=0.8897`) |
+| `V9d_slot_pack` | `0.8381` | `-0.0108` (`P=0.0079`) | `0.8575` | `-0.0054` (`P=0.0433`) | **`447.4 ms`** | Lossless vs `V9c2` (`+0.0000`, `P=1.0000`/`0.9849`), **`2.1x` faster** (`p95 10.9s -> 1.59s`), `med_nc: 6->5` |
+
+- **Root-cause diagnosis:**
+  1. **`V9a` caused 100% of the drop:** Unclamped `vel_win=36` / `ang_w=1.6` costs pushed curved well-log entries past `max_zone_cost=12.0` (`missed` up, `spurious` `0.97 -> 1.25`). Every downstream addition (`V9b1`, `V9c2`, `V9d`) was monotonically non-negative!
+  2. **Why pre-stitch single-arc `V9b2` fired on `+0.0000`:** In dense logs (`216,546` atomic arcs across `210` wells), shared stems are crossed by other curves every `15–45` rows — so `len(chains_runs) >= 60` and `len(z_out) == 1` almost never holds on a single raw arc!
+  3. **Action (`Phase 3b2`):** Drop `V9a` completely (`keep P0_v7_ref` `vel_win=8`, `dy_ext=min(dy, 6.0)` unmodified) and move `I4` shared-stem recovery **post-stitch** across multi-crossing full-chain hosts (`S2_host_bridge` + window-bounded zero-new-candidate `S3_win_graft` / `S4_rail_graft`).
+
+
