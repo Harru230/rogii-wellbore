@@ -810,7 +810,7 @@ def build_convnext_v2_unet(pretrained: bool = True):
             s2 = self.stem_s2(s1)
             mean = rgb.new_tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
             std = rgb.new_tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
-            feats = self.encoder((rgb - mean) / std)
+            feats = [f.clamp(-1e4, 1e4) if f.dtype == torch.float16 else f for f in self.encoder((rgb - mean) / std)]
             h = feats[-1]
             for idx, blk in enumerate(self.dec):
                 sk = feats[len(feats) - 2 - idx]
@@ -868,7 +868,7 @@ def build_resnet34d_unet(pretrained: bool = False):
             s2 = self.stem_s2(s1)
             mean = rgb.new_tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
             std = rgb.new_tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
-            feats = self.encoder((rgb - mean) / std)
+            feats = [f.clamp(-1e4, 1e4) if f.dtype == torch.float16 else f for f in self.encoder((rgb - mean) / std)]
             h = feats[-1]
             for idx, blk in enumerate(self.dec):
                 sk = feats[len(feats) - 2 - idx]
@@ -1835,6 +1835,7 @@ def run_training(args, dev0: str, gpu_ids: list[int], micro_batch: int, grad_acc
         )
 
     chunks_run_this_call = 0
+    consec_nonfinite = 0
     for ep in range(start_epoch, args.epochs):
         model.train()
         ep_t0 = time.time()
@@ -1879,7 +1880,12 @@ def run_training(args, dev0: str, gpu_ids: list[int], micro_batch: int, grad_acc
                 with torch.autocast("cuda", dtype=torch.float16, enabled=(dev0 != "cpu")):
                     loss = zone_loss_v2(model(x), tg, zm)
                 if not torch.isfinite(loss):
-                    raise FloatingPointError(f"Non-finite v2 loss detected: {loss.item()}")
+                    consec_nonfinite += 1
+                    print(f"  WARN: Non-finite v2 loss spike #{consec_nonfinite} ({loss.item()}) at ep={ep+1} chunk={ch_idx+1}; skipping micro-batch.", flush=True)
+                    if consec_nonfinite >= 8:
+                        raise FloatingPointError(f"Repeated non-finite v2 loss detected ({consec_nonfinite} consecutive): {loss.item()}")
+                    continue
+                consec_nonfinite = 0
                 ep_loss += float(loss.item())
                 ep_steps += 1
                 scaler.scale(loss / grad_accum).backward()
