@@ -8,6 +8,7 @@ Strictly evaluates on `b12-dev280` (`holdout135` 100% locked/untouched; `b11` un
 """
 from __future__ import annotations
 
+import argparse
 from collections import defaultdict, deque
 import copy
 import gc
@@ -1821,23 +1822,27 @@ def extract_c4b_scored(
 
 # --- Metric & Neural Diagnostics ---
 
-def _prepare_metric_dir() -> str:
-    src_metric = Path(find("metric.py"))
+def _prepare_metric_dir(data_root: str = "/kaggle/input") -> str:
+    src_metric = Path(find("metric.py", data_root))
     dst_dir = Path("/tmp/rogii_metric_p3d")
     dst_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src_metric, dst_dir / "metric.py")
+    src_so = src_metric.parent / "libmetric_native.so"
+    dst_so = dst_dir / "libmetric_native.so"
+    if src_so.is_file():
+        shutil.copy2(src_so, dst_so)
+        return str(dst_dir)
     src_rs = src_metric.parent / "metric_native.rs"
     if not src_rs.is_file():
         try:
-            src_rs = Path(find("metric_native.rs"))
+            src_rs = Path(find("metric_native.rs", data_root))
         except FileNotFoundError:
             src_rs = None
-    rustc = shutil.which("rustc")
-    if src_rs is not None and src_rs.is_file() and rustc:
-        so_path = dst_dir / "libmetric_native.so"
-        res = subprocess.run([rustc, "--crate-type", "cdylib", "-C", "opt-level=3", str(src_rs), "-o", str(so_path)], check=False)
-        if res.returncode == 0 and so_path.is_file():
-            print(f"Compiled native Rust metric -> {so_path}", flush=True)
+    rustc = shutil.which("rustc") or str(Path.home() / ".cargo" / "bin" / "rustc")
+    if src_rs is not None and src_rs.is_file() and Path(rustc).is_file():
+        res = subprocess.run([rustc, "--crate-type", "cdylib", "-C", "opt-level=3", str(src_rs), "-o", str(dst_so)], check=False)
+        if res.returncode == 0 and dst_so.is_file():
+            print(f"Compiled native Rust metric -> {dst_so}", flush=True)
     return str(dst_dir)
 
 
@@ -2222,19 +2227,33 @@ def _eval_phase3d_worker(item: tuple) -> dict:
 def run_phase3d_eval(
     out_report_path: str | Path = "/kaggle/working/phase3d_v2_ensemble_dev280_report.txt",
     out_summary_path: str | Path = "/kaggle/working/phase3d_v2_ensemble_dev280_summary.json",
-) -> None:
+    data_root: str | Path = "/kaggle/input",
+    v1_weights: str | Path | None = None,
+    v2_weights: str | Path | None = None,
+    tmp_prob_dir: str | Path = TMP_PROB_DIR,
+    cpu_workers: int = 2,
+    max_inflight: int = 3,
+    tile_batch: int = TILE_BATCH,
+    limit: int = 0,
+) -> dict:
     import torch
 
     t0 = time.time()
-    metric_dir = _prepare_metric_dir()
-    b12_csv = find("train_curves_b12.csv")
-    b12_img = find("train_images_b12")
+    data_root_str = str(data_root)
+    tmp_prob_str = str(tmp_prob_dir)
+    n_cpu = max(1, int(cpu_workers))
+    inflight_lim = max(int(max_inflight), n_cpu)
+    batch_sz = max(1, int(tile_batch))
 
-    v1_path = Path(find("resnet34d_b01_b10_ema.pt"))
+    metric_dir = _prepare_metric_dir(data_root_str)
+    b12_csv = find("train_curves_b12.csv", data_root_str)
+    b12_img = find("train_images_b12", data_root_str)
+
+    v1_path = Path(v1_weights) if v1_weights else Path(find("resnet34d_b01_b10_ema.pt", data_root_str))
     v1_sha = sha256_file(v1_path)
     assert v1_sha.startswith(EXPECTED_V1_SHA_PREFIX), f"v1 SHA mismatch: {v1_sha}"
 
-    v2_path = Path(find("convnext_tiny_v2_b01_b10_ema.pt"))
+    v2_path = Path(v2_weights) if v2_weights else Path(find("convnext_tiny_v2_b01_b10_ema.pt", data_root_str))
     v2_sha = sha256_file(v2_path)
     assert v2_sha.startswith(EXPECTED_V2_SHA_PREFIX), f"v2 SHA mismatch: {v2_sha}"
 
@@ -2243,6 +2262,7 @@ def run_phase3d_eval(
     if len(sol_full) == 415:
         assert len(dev280) == 280 and len(holdout135) == 135
     assert set(dev280["id"].astype(str)).isdisjoint(set(holdout135["id"].astype(str))), "dev280/holdout135 overlap!"
+    dev280_run = dev280.head(int(limit)).reset_index(drop=True) if limit and int(limit) > 0 else dev280
 
     n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
     eval_devs = [f"cuda:{i}" for i in range(n_gpus)] if n_gpus > 0 else ["cpu"]
@@ -2267,23 +2287,23 @@ def run_phase3d_eval(
     gc.collect()
     print(
         f"Loaded v1 ({v1_path.name}, sha={v1_sha[:12]}) & v2 ({v2_path.name}, sha={v2_sha[:12]}) "
-        f"across {eval_devs} | dev280={len(dev280)} (holdout135 locked={len(holdout135)})",
+        f"across {eval_devs} | dev280_run={len(dev280_run)} (holdout135 locked={len(holdout135)}) | "
+        f"cpu_workers={n_cpu}, inflight={inflight_lim}, tile_batch={batch_sz}",
         flush=True,
     )
 
-    Path(TMP_PROB_DIR).mkdir(parents=True, exist_ok=True)
+    Path(tmp_prob_str).mkdir(parents=True, exist_ok=True)
     raw_rows = [
         (str(r.id), os.path.join(b12_img, f"{r.id}.tif"), r.curves, getattr(r, "zone", ""))
-        for r in dev280.itertuples(index=False)
+        for r in dev280_run.itertuples(index=False)
     ]
     lpt_rows = sort_rows_lpt(raw_rows)
     work_q: queue.Queue = queue.Queue()
     for row in lpt_rows:
         work_q.put(row)
 
-    n_cpu = 2
     cpu_pool = mp.get_context("spawn").Pool(processes=n_cpu, maxtasksperchild=4, initializer=_init_eval_worker, initargs=(metric_dir,))
-    sem = threading.Semaphore(3)
+    sem = threading.Semaphore(inflight_lim)
     lock = threading.Lock()
     worker_results: list[dict] = []
     diags_all: dict[str, list[np.ndarray]] = defaultdict(list)
@@ -2298,11 +2318,11 @@ def run_phase3d_eval(
                 break
             sem.acquire()
             try:
-                out_maps, diag = _predict_well_phase3d(img_p, v1_nets[gi], v2_nets[gi], eval_devs[gi], TILE_BATCH, gt_c, gt_z)
+                out_maps, diag = _predict_well_phase3d(img_p, v1_nets[gi], v2_nets[gi], eval_devs[gi], batch_sz, gt_c, gt_z)
                 p_paths = {}
                 for mk in list(out_maps.keys()):
                     arr_m = out_maps.pop(mk)
-                    p_m = f"{TMP_PROB_DIR}/{wid}_{mk}.npy"
+                    p_m = f"{tmp_prob_str}/{wid}_{mk}.npy"
                     np.save(p_m, arr_m)
                     p_paths[mk] = p_m
                     del arr_m
@@ -2345,10 +2365,10 @@ def run_phase3d_eval(
         if errors:
             raise errors[0]
     finally:
-        shutil.rmtree(TMP_PROB_DIR, ignore_errors=True)
+        shutil.rmtree(tmp_prob_str, ignore_errors=True)
 
     by_wid = {r["wid"]: r for r in worker_results}
-    ordered_wids = [str(w) for w in dev280["id"] if str(w) in by_wid]
+    ordered_wids = [str(w) for w in dev280_run["id"] if str(w) in by_wid]
     half_a, half_b = compute_nested_split_ids(ordered_wids, seen80["id"].astype(str).tolist(), fresh200["id"].astype(str).tolist())
     rng = np.random.default_rng(SEED)
 
@@ -2373,8 +2393,10 @@ def run_phase3d_eval(
 
     for sk in STAGE_ORDER:
         grid = {cf: {w: (by_wid[w]["scores"][sk][cf][0] if by_wid[w]["scores"][sk][cf] is not None else None) for w in ordered_wids} for cf in CAND_CONFS}
-        best_b = max(CAND_CONFS, key=lambda c: np.mean([grid[c][w] for w in half_a if grid[c][w] is not None]))
-        best_a = max(CAND_CONFS, key=lambda c: np.mean([grid[c][w] for w in half_b if grid[c][w] is not None]))
+        pool_a = [w for w in half_a if grid[REF_CONF].get(w) is not None] or ordered_wids
+        pool_b = [w for w in half_b if grid[REF_CONF].get(w) is not None] or ordered_wids
+        best_b = max(CAND_CONFS, key=lambda c: np.mean([grid[c][w] for w in pool_a if grid[c][w] is not None]))
+        best_a = max(CAND_CONFS, key=lambda c: np.mean([grid[c][w] for w in pool_b if grid[c][w] is not None]))
         best_f = max(CAND_CONFS, key=lambda c: np.mean([grid[c][w] for w in ordered_wids if grid[c][w] is not None]))
         nmap = {w: (grid[best_a][w] if w in half_a else grid[best_b][w]) for w in ordered_wids}
         ndet = np.array([by_wid[w]["scores"][sk][best_a if w in half_a else best_b] for w in ordered_wids if nmap[w] is not None], dtype=np.float64)
@@ -2462,13 +2484,51 @@ def run_phase3d_eval(
     out_txt = Path(out_report_path)
     out_json = Path(out_summary_path)
     out_txt.parent.mkdir(parents=True, exist_ok=True)
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    summary_payload = {"diagnostics": diag_summary, "stages": summary_rows}
     out_txt.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    out_json.write_text(json.dumps({"diagnostics": diag_summary, "stages": summary_rows}, indent=2) + "\n", encoding="utf-8")
+    out_json.write_text(json.dumps(summary_payload, indent=2) + "\n", encoding="utf-8")
     for ln in lines:
         print(ln, flush=True)
     print(f"\nSaved -> {out_txt} and {out_json}", flush=True)
+    return summary_payload
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Phase 3d v2 + v1+v2 ensemble eval on b12-dev280")
+    ap.add_argument("--data-root", default="/kaggle/input")
+    ap.add_argument("--v1-weights", default=None)
+    ap.add_argument("--v2-weights", default=None)
+    ap.add_argument("--out-dir", default="/kaggle/working")
+    ap.add_argument("--out-report", default=None)
+    ap.add_argument("--out-summary", default=None)
+    ap.add_argument("--tmp-dir", default=TMP_PROB_DIR)
+    ap.add_argument("--cpu-workers", type=int, default=2)
+    ap.add_argument("--max-inflight", type=int, default=3)
+    ap.add_argument("--tile-batch", type=int, default=TILE_BATCH)
+    ap.add_argument("--limit", type=int, default=0)
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = parse_args(argv)
+    out_dir = Path(args.out_dir)
+    out_report = args.out_report or str(out_dir / "phase3d_v2_ensemble_dev280_report.txt")
+    out_summary = args.out_summary or str(out_dir / "phase3d_v2_ensemble_dev280_summary.json")
+    run_phase3d_eval(
+        out_report_path=out_report,
+        out_summary_path=out_summary,
+        data_root=args.data_root,
+        v1_weights=args.v1_weights,
+        v2_weights=args.v2_weights,
+        tmp_prob_dir=args.tmp_dir,
+        cpu_workers=args.cpu_workers,
+        max_inflight=args.max_inflight,
+        tile_batch=args.tile_batch,
+        limit=args.limit,
+    )
 
 
 if __name__ == "__main__":
-    run_phase3d_eval()
+    main()
 

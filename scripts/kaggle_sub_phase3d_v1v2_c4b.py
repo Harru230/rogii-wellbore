@@ -8,6 +8,7 @@ Runs bounded-RAM V-flip TTA strip blending -> Reeb v9 / `C4b` + `v2` (`valley_se
 """
 from __future__ import annotations
 
+import argparse
 from collections import deque
 import copy
 import gc
@@ -1451,8 +1452,86 @@ def extract_c4b_curves_sub(
     return curves
 
 
-def _trace_sub_worker(item: tuple[str, str, dict[str, str]]) -> tuple[str, str, int]:
-    wid, img_p, prob_paths = item
+def default_sub_config() -> dict:
+    return {
+        "blend_mode": BLEND_MODE,
+        "sel_hi": float(SEL_HI),
+        "sel_lo": float(SEL_LO),
+        "sel_conf": float(SEL_CONF),
+        "use_valley_sep": bool(USE_VALLEY_SEP),
+        "valley_alpha": float(VALLEY_ALPHA),
+        "use_in_zone": bool(USE_IN_ZONE),
+        "min_in_zone": float(MIN_IN_ZONE),
+        "enable_slot_pack": bool(ENABLE_SLOT_PACK),
+        "linear_rank": bool(LINEAR_RANK),
+    }
+
+
+def compute_sub_config_signature(sub_cfg: dict, v1_sha: str, v2_sha: str) -> str:
+    payload = {
+        "blend_mode": str(sub_cfg["blend_mode"]),
+        "sel_hi": float(sub_cfg["sel_hi"]),
+        "sel_lo": float(sub_cfg["sel_lo"]),
+        "sel_conf": float(sub_cfg["sel_conf"]),
+        "use_valley_sep": bool(sub_cfg["use_valley_sep"]),
+        "valley_alpha": float(sub_cfg["valley_alpha"]),
+        "use_in_zone": bool(sub_cfg["use_in_zone"]),
+        "min_in_zone": float(sub_cfg["min_in_zone"]),
+        "enable_slot_pack": bool(sub_cfg["enable_slot_pack"]),
+        "linear_rank": bool(sub_cfg["linear_rank"]),
+        "v1_sha": str(v1_sha)[:16],
+        "v2_sha": str(v2_sha)[:16],
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def load_sub_checkpoint(ckpt_path: Path, cfg_sig: str) -> tuple[dict[str, str], dict[str, int]]:
+    pred_map: dict[str, str] = {}
+    curve_counts: dict[str, int] = {}
+    if not ckpt_path.is_file():
+        return pred_map, curve_counts
+    with open(ckpt_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if rec.get("cfg_sig") != cfg_sig:
+                continue
+            wid = str(rec.get("id", ""))
+            curves_json = rec.get("curves")
+            if wid and isinstance(curves_json, str):
+                pred_map[wid] = curves_json
+                curve_counts[wid] = int(rec.get("n_curves", 0))
+    return pred_map, curve_counts
+
+
+def append_sub_checkpoint_rows(
+    ckpt_path: Path, rows: list[tuple[str, str, int]], cfg_sig: str
+) -> None:
+    if not rows:
+        return
+    ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(ckpt_path, "a", encoding="utf-8") as f:
+        for wid, curves_json, n_c in rows:
+            rec = {"cfg_sig": cfg_sig, "id": wid, "curves": curves_json, "n_curves": int(n_c)}
+            f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _trace_sub_worker(item: tuple) -> tuple[str, str, int]:
+    if len(item) == 3:
+        wid, img_p, prob_paths = item
+        cfg = default_sub_config()
+    else:
+        wid, img_p, prob_paths, cfg = item
+    use_vsep = bool(cfg.get("use_valley_sep", USE_VALLEY_SEP))
+    use_iz = bool(cfg.get("use_in_zone", USE_IN_ZONE))
     img = None
     try:
         with Image.open(img_p) as im:
@@ -1471,20 +1550,20 @@ def _trace_sub_worker(item: tuple[str, str, dict[str, str]]) -> tuple[str, str, 
             return arr
 
         prob_u8 = _load_and_unlink("prob_main")
-        valley_u8 = _load_and_unlink("valley_u8") if USE_VALLEY_SEP else None
-        in_zone_u8 = _load_and_unlink("in_zone_u8") if USE_IN_ZONE else None
+        valley_u8 = _load_and_unlink("valley_u8") if use_vsep else None
+        in_zone_u8 = _load_and_unlink("in_zone_u8") if use_iz else None
         curves = extract_c4b_curves_sub(
             prob_u8,
             image=img,
             valley_u8=valley_u8,
             in_zone_u8=in_zone_u8,
-            hi_thr=SEL_HI,
-            lo_thr=SEL_LO,
-            min_conf=SEL_CONF,
-            valley_alpha=(VALLEY_ALPHA if USE_VALLEY_SEP else 0.0),
-            min_in_zone=(MIN_IN_ZONE if USE_IN_ZONE else 0.0),
-            enable_slot_pack=ENABLE_SLOT_PACK,
-            linear_rank=LINEAR_RANK,
+            hi_thr=float(cfg.get("sel_hi", SEL_HI)),
+            lo_thr=float(cfg.get("sel_lo", SEL_LO)),
+            min_conf=float(cfg.get("sel_conf", SEL_CONF)),
+            valley_alpha=(float(cfg.get("valley_alpha", VALLEY_ALPHA)) if use_vsep else 0.0),
+            min_in_zone=(float(cfg.get("min_in_zone", MIN_IN_ZONE)) if use_iz else 0.0),
+            enable_slot_pack=bool(cfg.get("enable_slot_pack", ENABLE_SLOT_PACK)),
+            linear_rank=bool(cfg.get("linear_rank", LINEAR_RANK)),
         )
         del prob_u8, valley_u8, in_zone_u8
         return wid, json.dumps(curves, separators=(",", ":")), len(curves)
@@ -1522,14 +1601,59 @@ def build_validated_submission_zip(
     return str(out_zip_p), out_zip_p.stat().st_size / (1024.0 * 1024.0), sha256_file(out_zip_p)
 
 
-def main():
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="Phase 3d Public LB test inference & validated submission zip")
+    ap.add_argument("--data-root", default="/kaggle/input")
+    ap.add_argument("--v1-weights", default=None)
+    ap.add_argument("--v2-weights", default=None)
+    ap.add_argument("--out-zip", default="/kaggle/working/submission.csv.zip")
+    ap.add_argument("--checkpoint-jsonl", default="")
+    ap.add_argument("--tmp-dir", default=TMP_PROB_DIR)
+    ap.add_argument("--cpu-workers", type=int, default=2)
+    ap.add_argument("--max-inflight", type=int, default=3)
+    ap.add_argument("--tile-batch", type=int, default=TILE_BATCH)
+    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--blend-mode", default=BLEND_MODE, choices=["ens_mix", "ens_c15", "v2_c15", "v2_c10", "v1_ref"])
+    ap.add_argument("--sel-hi", type=float, default=SEL_HI)
+    ap.add_argument("--sel-lo", type=float, default=SEL_LO)
+    ap.add_argument("--sel-conf", type=float, default=SEL_CONF)
+    ap.add_argument("--use-valley-sep", type=int, default=int(USE_VALLEY_SEP), choices=[0, 1])
+    ap.add_argument("--valley-alpha", type=float, default=VALLEY_ALPHA)
+    ap.add_argument("--use-in-zone", type=int, default=int(USE_IN_ZONE), choices=[0, 1])
+    ap.add_argument("--min-in-zone", type=float, default=MIN_IN_ZONE)
+    ap.add_argument("--enable-slot-pack", type=int, default=int(ENABLE_SLOT_PACK), choices=[0, 1])
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None):
     import torch
 
+    args = parse_args(argv)
+    data_root = str(args.data_root)
+    tmp_dir = str(args.tmp_dir)
+    n_cpu = max(1, int(args.cpu_workers))
+    inflight_lim = max(int(args.max_inflight), n_cpu)
+    batch_sz = max(1, int(args.tile_batch))
+    sub_cfg = {
+        "blend_mode": str(args.blend_mode),
+        "sel_hi": float(args.sel_hi),
+        "sel_lo": float(args.sel_lo),
+        "sel_conf": float(args.sel_conf),
+        "use_valley_sep": bool(args.use_valley_sep),
+        "valley_alpha": float(args.valley_alpha),
+        "use_in_zone": bool(args.use_in_zone),
+        "min_in_zone": float(args.min_in_zone),
+        "enable_slot_pack": bool(args.enable_slot_pack),
+        "linear_rank": bool(LINEAR_RANK),
+    }
+
     t_global = time.time()
-    sys.path.insert(0, os.path.dirname(find("metric.py")))
+    metric_dir = os.path.dirname(find("metric.py", data_root))
+    if metric_dir not in sys.path:
+        sys.path.insert(0, metric_dir)
     import metric  # unmodified official competition metric
 
-    need_v1 = blend_uses_v1(BLEND_MODE)
+    need_v1 = blend_uses_v1(sub_cfg["blend_mode"])
     dev0 = "cuda:0" if torch.cuda.is_available() else "cpu"
     if dev0 != "cpu":
         torch.backends.cudnn.benchmark = True
@@ -1538,7 +1662,7 @@ def main():
 
     v1_nets = [None] * len(devices)
     if need_v1:
-        v1_path = find("resnet34d_b01_b10_ema.pt")
+        v1_path = str(args.v1_weights) if args.v1_weights else find("resnet34d_b01_b10_ema.pt", data_root)
         v1_sha = sha256_file(v1_path)
         assert v1_sha.startswith(EXPECTED_V1_SHA_PREFIX), f"v1 SHA mismatch: {v1_sha}"
         ck1 = torch.load(v1_path, map_location="cpu", weights_only=False)
@@ -1551,7 +1675,7 @@ def main():
     else:
         v1_sha = "unused"
 
-    v2_path = find("convnext_tiny_v2_b01_b10_ema.pt")
+    v2_path = str(args.v2_weights) if args.v2_weights else find("convnext_tiny_v2_b01_b10_ema.pt", data_root)
     v2_sha = sha256_file(v2_path)
     assert v2_sha.startswith(EXPECTED_V2_SHA_PREFIX), f"v2 SHA mismatch: {v2_sha}"
     ck2 = torch.load(v2_path, map_location="cpu", weights_only=False)
@@ -1563,19 +1687,30 @@ def main():
     del base_v2, ck2
     gc.collect()
 
-    sample = pd.read_csv(find("sample_submission.csv"), dtype={"id": str})
-    t_dirs = [find("test_images_01"), find("test_images_02")]
-    raw_paths = [os.path.join(d, f) for d in t_dirs for f in os.listdir(d) if f.endswith(".tif")]
+    sample_full = pd.read_csv(find("sample_submission.csv", data_root), dtype={"id": str})
+    sample = sample_full.head(int(args.limit)).reset_index(drop=True) if args.limit and int(args.limit) > 0 else sample_full
+    target_ids = set(sample["id"].astype(str))
+    t_dirs = [find("test_images_01", data_root), find("test_images_02", data_root)]
+    raw_paths = [os.path.join(d, f) for d in t_dirs for f in os.listdir(d) if f.endswith(".tif") and Path(f).stem in target_ids]
     t_paths = sort_paths_lpt(raw_paths)
-    map_names = get_active_map_names(USE_VALLEY_SEP, USE_IN_ZONE)
+    map_names = get_active_map_names(sub_cfg["use_valley_sep"], sub_cfg["use_in_zone"])
+
+    cfg_sig = compute_sub_config_signature(sub_cfg, v1_sha, v2_sha)
+    ckpt_path = Path(args.checkpoint_jsonl) if args.checkpoint_jsonl else None
+    pred_map, curve_counts = (load_sub_checkpoint(ckpt_path, cfg_sig) if ckpt_path is not None else ({}, {}))
+    pending_paths = [p for p in t_paths if Path(p).stem not in pred_map]
+
     print(
-        f"Loaded v1={v1_sha[:12]} & v2={v2_sha[:12]} on {devices} | Test wells: {len(t_paths)} | "
-        f"Config: mode={BLEND_MODE}, maps={map_names}, thr=({SEL_HI:.2f},{SEL_LO:.2f}), "
-        f"conf>={SEL_CONF:.2f}, vsep={USE_VALLEY_SEP}({VALLEY_ALPHA:.2f}), iz={USE_IN_ZONE}({MIN_IN_ZONE:.2f}), slot={ENABLE_SLOT_PACK}",
+        f"Loaded v1={v1_sha[:12]} & v2={v2_sha[:12]} on {devices} | Target wells: {len(t_paths)} "
+        f"(resumed={len(t_paths) - len(pending_paths)}, pending={len(pending_paths)}) | "
+        f"cpu_workers={n_cpu}, inflight={inflight_lim}, tile_batch={batch_sz} | "
+        f"Config: mode={sub_cfg['blend_mode']}, maps={map_names}, thr=({sub_cfg['sel_hi']:.2f},{sub_cfg['sel_lo']:.2f}), "
+        f"conf>={sub_cfg['sel_conf']:.2f}, vsep={sub_cfg['use_valley_sep']}({sub_cfg['valley_alpha']:.2f}), "
+        f"iz={sub_cfg['use_in_zone']}({sub_cfg['min_in_zone']:.2f}), slot={sub_cfg['enable_slot_pack']}",
         flush=True,
     )
 
-    os.makedirs(TMP_PROB_DIR, exist_ok=True)
+    os.makedirs(tmp_dir, exist_ok=True)
 
     @torch.inference_mode()
     def predict_well_sub(img_p: str, gpu_i: int) -> tuple[str, str, dict[str, str]]:
@@ -1591,8 +1726,8 @@ def main():
         acc = MultiMapStripAccumulator(H, W, n_maps=len(map_names), ov=OVERLAP, th=CORE_H, ramp_px=RAMP_PX)
         for yi, y in enumerate(ys):
             row_tiles = [(xi, x) for xi, x in enumerate(xs)]
-            for b0 in range(0, len(row_tiles), TILE_BATCH):
-                sel = row_tiles[b0:b0 + TILE_BATCH]
+            for b0 in range(0, len(row_tiles), batch_sz):
+                sel = row_tiles[b0:b0 + batch_sz]
                 batch = np.full((len(sel), CROP_H, CROP_W, 4), 255, dtype=np.uint8)
                 meta = []
                 for j, (xi, x) in enumerate(sel):
@@ -1624,9 +1759,9 @@ def main():
                         None if o1_vf_np is None else o1_vf_np[j, :hh, :ww],
                         o2_1_np[j, :, :hh, :ww],
                         o2_vf_np[j, :, :hh, :ww],
-                        blend_mode=BLEND_MODE,
-                        use_valley_sep=USE_VALLEY_SEP,
-                        use_in_zone=USE_IN_ZONE,
+                        blend_mode=sub_cfg["blend_mode"],
+                        use_valley_sep=sub_cfg["use_valley_sep"],
+                        use_in_zone=sub_cfg["use_in_zone"],
                     )
                     acc.add_tile(
                         y0, x0, stacked,
@@ -1639,7 +1774,7 @@ def main():
         del img, acc
         p_paths = {}
         for idx, nm in enumerate(map_names):
-            p_m = f"{TMP_PROB_DIR}/{wid}_{nm}.npy"
+            p_m = f"{tmp_dir}/{wid}_{nm}.npy"
             np.save(p_m, probs[idx])
             p_paths[nm] = p_m
         del probs
@@ -1647,16 +1782,15 @@ def main():
         return wid, img_p, p_paths
 
     work_q: queue.Queue = queue.Queue()
-    for p in t_paths:
+    for p in pending_paths:
         work_q.put(p)
 
-    cpu_pool = mp.get_context("spawn").Pool(processes=2, maxtasksperchild=6)
-    sem = threading.Semaphore(3)
+    cpu_pool = mp.get_context("spawn").Pool(processes=n_cpu, maxtasksperchild=6)
+    sem = threading.Semaphore(inflight_lim)
     lock = threading.Lock()
-    pred_map: dict[str, str] = {}
-    curve_counts: dict[str, int] = {}
+    pending_ckpt_rows: list[tuple[str, str, int]] = []
     errors: list[BaseException] = []
-    done_cnt = [0]
+    done_cnt = [len(t_paths) - len(pending_paths)]
 
     def _gpu_driver(gpu_i: int):
         while not errors:
@@ -1669,7 +1803,7 @@ def main():
                 break
             sem.acquire()
             try:
-                item = predict_well_sub(img_p, gpu_i)
+                wid_p, img_path_p, p_paths_p = predict_well_sub(img_p, gpu_i)
             except BaseException as exc:
                 sem.release()
                 with lock:
@@ -1678,11 +1812,19 @@ def main():
 
             def _on_done(res):
                 wid_r, out_json, n_c = res
+                flush_rows: list[tuple[str, str, int]] = []
                 with lock:
                     pred_map[wid_r] = out_json
                     curve_counts[wid_r] = n_c
                     done_cnt[0] += 1
                     c_done = done_cnt[0]
+                    if ckpt_path is not None:
+                        pending_ckpt_rows.append((wid_r, out_json, n_c))
+                        if len(pending_ckpt_rows) >= 20:
+                            flush_rows = list(pending_ckpt_rows)
+                            pending_ckpt_rows.clear()
+                if flush_rows and ckpt_path is not None:
+                    append_sub_checkpoint_rows(ckpt_path, flush_rows, cfg_sig)
                 sem.release()
                 if c_done <= 5 or c_done % 50 == 0 or c_done == len(t_paths):
                     print(f"  test inferred {c_done}/{len(t_paths)} ({(time.time() - t_global)/60:.1f} min)", flush=True)
@@ -1692,20 +1834,27 @@ def main():
                     errors.append(exc)
                 sem.release()
 
-            cpu_pool.apply_async(_trace_sub_worker, (item,), callback=_on_done, error_callback=_on_err)
+            cpu_pool.apply_async(
+                _trace_sub_worker, ((wid_p, img_path_p, p_paths_p, sub_cfg),),
+                callback=_on_done, error_callback=_on_err,
+            )
 
     try:
-        threads = [threading.Thread(target=_gpu_driver, args=(gi,), daemon=True) for gi in range(len(devices))]
-        for th in threads: th.start()
-        for th in threads: th.join()
+        if pending_paths:
+            threads = [threading.Thread(target=_gpu_driver, args=(gi,), daemon=True) for gi in range(len(devices))]
+            for th in threads: th.start()
+            for th in threads: th.join()
         cpu_pool.close()
         cpu_pool.join()
+        if pending_ckpt_rows and ckpt_path is not None:
+            append_sub_checkpoint_rows(ckpt_path, pending_ckpt_rows, cfg_sig)
+            pending_ckpt_rows.clear()
         if errors:
             raise errors[0]
     finally:
-        shutil.rmtree(TMP_PROB_DIR, ignore_errors=True)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    sub_zip, size_mb, sub_sha = build_validated_submission_zip(sample, pred_map, metric, "/kaggle/working/submission.csv.zip")
+    sub_zip, size_mb, sub_sha = build_validated_submission_zip(sample, pred_map, metric, args.out_zip)
     cnts = np.array([curve_counts.get(str(i), 0) for i in sample["id"]], dtype=np.int64)
     print(
         f"VALIDATED {sub_zip} ({size_mb:.1f} MB, sha256={sub_sha}) | "

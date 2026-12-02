@@ -88,3 +88,26 @@ def test_split_b12_cohorts_disjoint_415():
     )
     assert len(ha) == 140 and len(hb) == 140
     assert ha.isdisjoint(hb)
+
+
+def test_parse_args_colab_overrides():
+    args = p3d.parse_args([
+        "--data-root", "/content/rogii_p3d_data",
+        "--v1-weights", "/drive/v1.pt",
+        "--v2-weights", "/drive/v2.pt",
+        "--out-dir", "/drive/runs/p3d",
+        "--tmp-dir", "/content/_tmp",
+        "--cpu-workers", "6",
+        "--max-inflight", "8",
+        "--tile-batch", "6",
+        "--limit", "10",
+    ])
+    assert args.data_root == "/content/rogii_p3d_data"
+    assert args.v1_weights == "/drive/v1.pt"
+    assert args.v2_weights == "/drive/v2.pt"
+    assert args.out_dir == "/drive/runs/p3d"
+    assert args.tmp_dir == "/content/_tmp"
+    assert args.cpu_workers == 6
+    assert args.max_inflight == 8
+    assert args.tile_batch == 6
+    assert args.limit == 10

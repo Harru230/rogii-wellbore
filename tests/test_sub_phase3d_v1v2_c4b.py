@@ -76,3 +76,66 @@ def test_extract_c4b_curves_sub_and_zip(tmp_path):
         df_read = pd.read_csv(zf.open("submission.csv"))
     assert list(df_read["id"]) == ["w1", "w2"]
     assert len(json.loads(df_read.loc[0, "curves"])) == 1
+
+
+def test_trace_sub_worker_4tuple_overrides_and_checkpoint(tmp_path):
+    H, W = 260, 120
+    img = np.full((H, W, 3), 255, dtype=np.uint8)
+    prob = np.zeros((H, W), dtype=np.uint8)
+    in_zone = np.zeros((H, W), dtype=np.uint8)
+
+    img[20:220, 44:47] = [20, 40, 180]
+    prob[20:220, 44:47] = 240
+    in_zone[20:220, 35:60] = 245
+
+    img[20:220, 94:97] = [30, 30, 30]
+    prob[20:220, 94:97] = 235
+    in_zone[20:220, 85:110] = 20
+
+    img_p = tmp_path / "w1.png"
+    from PIL import Image
+    Image.fromarray(img).save(img_p)
+
+    p_main = tmp_path / "w1_prob_main.npy"
+    p_iz = tmp_path / "w1_in_zone_u8.npy"
+    np.save(p_main, prob)
+    np.save(p_iz, in_zone)
+
+    cfg_no_iz = {
+        **sub3d.default_sub_config(),
+        "use_valley_sep": False,
+        "use_in_zone": False,
+        "enable_slot_pack": True,
+    }
+    wid, cjson, n_c = sub3d._trace_sub_worker(("w1", str(img_p), {"prob_main": str(p_main), "in_zone_u8": str(p_iz)}, cfg_no_iz))
+    assert wid == "w1" and n_c == 2
+    assert not p_main.exists() and not p_iz.exists()
+
+    ckpt = tmp_path / "preds.jsonl"
+    sig1 = sub3d.compute_sub_config_signature(cfg_no_iz, "87af2f3f0000", "c4987bd40000")
+    sub3d.append_sub_checkpoint_rows(ckpt, [(wid, cjson, n_c)], sig1)
+    pmap, ccnt = sub3d.load_sub_checkpoint(ckpt, sig1)
+    assert pmap == {"w1": cjson} and ccnt == {"w1": 2}
+
+    sig2 = sub3d.compute_sub_config_signature({**cfg_no_iz, "sel_conf": 0.78}, "87af2f3f0000", "c4987bd40000")
+    pmap2, ccnt2 = sub3d.load_sub_checkpoint(ckpt, sig2)
+    assert pmap2 == {} and ccnt2 == {}
+
+
+def test_sub_parse_args():
+    args = sub3d.parse_args([
+        "--data-root", "/content/data",
+        "--out-zip", "/drive/sub.csv.zip",
+        "--checkpoint-jsonl", "/drive/ckpt.jsonl",
+        "--blend-mode", "ens_c15",
+        "--use-valley-sep", "1",
+        "--use-in-zone", "0",
+        "--enable-slot-pack", "1",
+        "--cpu-workers", "6",
+    ])
+    assert args.data_root == "/content/data"
+    assert args.out_zip == "/drive/sub.csv.zip"
+    assert args.checkpoint_jsonl == "/drive/ckpt.jsonl"
+    assert args.blend_mode == "ens_c15"
+    assert args.use_valley_sep == 1 and args.use_in_zone == 0 and args.enable_slot_pack == 1
+    assert args.cpu_workers == 6
