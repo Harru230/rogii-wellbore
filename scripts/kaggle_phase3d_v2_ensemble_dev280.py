@@ -51,7 +51,7 @@ TILE_BATCH = 4
 SEEN80_LIMIT = 80
 FRESH200_LIMIT = 200
 SEED = 2026
-TMP_PROB_DIR = "/tmp/rogii_phase3d_prob"
+TMP_PROB_DIR = "/kaggle/working/_p3d_prob"
 
 WINDOW = 1600
 MAX_CURVES = 300
@@ -266,15 +266,15 @@ def make_tile_blend_weights(
 
 
 class MultiMapStripAccumulator:
-    """Simultaneous bounded-RAM strip accumulator across `M` uint8 logit-blended maps."""
+    """Simultaneous bounded-RAM float32 strip accumulator across `M` uint8 logit-blended maps."""
 
     def __init__(self, H: int, W: int, n_maps: int, ov: int = OVERLAP, th: int = CORE_H, ramp_px: int = RAMP_PX):
         self.H, self.W, self.n_maps = int(H), int(W), int(n_maps)
         self.band_h = min(self.H, int(th) + 4 * int(ov))
         self.ramp_px = int(ramp_px)
         self.strip_y0 = 0
-        self.acc = np.zeros((self.n_maps, self.band_h, self.W), dtype=np.float64)
-        self.w_acc = np.zeros((self.band_h, self.W), dtype=np.float64)
+        self.acc = np.zeros((self.n_maps, self.band_h, self.W), dtype=np.float32)
+        self.w_acc = np.zeros((self.band_h, self.W), dtype=np.float32)
         self.probs = np.zeros((self.n_maps, self.H, self.W), dtype=np.uint8)
 
     def add_tile(self, y0: int, x0: int, logits_mhw: np.ndarray, top_ramp: bool, bot_ramp: bool, left_ramp: bool, right_ramp: bool) -> None:
@@ -283,19 +283,21 @@ class MultiMapStripAccumulator:
         ry1 = ry0 + hh
         if ry0 < 0 or ry1 > self.band_h:
             raise ValueError(f"Tile [{y0}:{y0 + hh}] exceeds strip [{self.strip_y0}:{self.strip_y0 + self.band_h}]")
-        w = make_tile_blend_weights(hh, ww, top_ramp, bot_ramp, left_ramp, right_ramp, ramp_px=self.ramp_px)
-        self.acc[:, ry0:ry1, x0:x0 + ww] += w[None, :, :] * logits_mhw
+        w = make_tile_blend_weights(hh, ww, top_ramp, bot_ramp, left_ramp, right_ramp, ramp_px=self.ramp_px).astype(np.float32)
+        self.acc[:, ry0:ry1, x0:x0 + ww] += w[None, :, :] * logits_mhw.astype(np.float32, copy=False)
         self.w_acc[ry0:ry1, x0:x0 + ww] += w
 
-    def flush_up_to(self, y_ready: int) -> None:
+    def flush_up_to(self, y_ready: int, row_chunk: int = 128) -> None:
         y_ready = min(self.H, max(self.strip_y0, int(y_ready)))
         n_rows = y_ready - self.strip_y0
         if n_rows <= 0:
             return
-        w_sub = np.maximum(self.w_acc[:n_rows], 1e-6)
-        l_sub = np.clip(self.acc[:, :n_rows] / w_sub[None, :, :], -20.0, 20.0)
-        p_sub = 1.0 / (1.0 + np.exp(-l_sub))
-        self.probs[:, self.strip_y0:y_ready] = np.clip(np.rint(p_sub * 255.0), 0.0, 255.0).astype(np.uint8)
+        for r0 in range(0, n_rows, row_chunk):
+            r1 = min(n_rows, r0 + row_chunk)
+            w_sub = np.maximum(self.w_acc[r0:r1], 1e-6)
+            l_sub = np.clip(self.acc[:, r0:r1] / w_sub[None, :, :], -20.0, 20.0)
+            p_sub = 1.0 / (1.0 + np.exp(-l_sub))
+            self.probs[:, self.strip_y0 + r0:self.strip_y0 + r1] = np.clip(np.rint(p_sub * 255.0), 0.0, 255.0).astype(np.uint8)
         tail = self.band_h - n_rows
         if tail > 0:
             self.acc[:, :tail] = self.acc[:, n_rows:]
@@ -306,6 +308,8 @@ class MultiMapStripAccumulator:
 
     def finish(self) -> np.ndarray:
         self.flush_up_to(self.H)
+        self.acc = np.zeros(0, dtype=np.float32)
+        self.w_acc = np.zeros(0, dtype=np.float32)
         return self.probs
 
 
@@ -352,12 +356,19 @@ def carve_valley_prob_u8(
     prob_u8: np.ndarray,
     valley_u8: np.ndarray | None,
     alpha: float = 0.65,
+    chunk_rows: int = 4096,
 ) -> np.ndarray:
-    """Attenuate center probability along `v2` `valley_sep` saddles before hysteresis & valley splitting."""
+    """Attenuate center probability along `v2` `valley_sep` saddles in bounded row chunks."""
     if valley_u8 is None or alpha <= 0.0:
         return prob_u8
-    eff = prob_u8.astype(np.float32) * (1.0 - float(alpha) * (valley_u8.astype(np.float32) / 255.0))
-    return np.clip(np.rint(eff), 0.0, 255.0).astype(np.uint8)
+    H = prob_u8.shape[0]
+    out = np.empty_like(prob_u8)
+    k = float(alpha) / 255.0
+    for y0 in range(0, H, chunk_rows):
+        y1 = min(H, y0 + chunk_rows)
+        eff = prob_u8[y0:y1].astype(np.float32) * (1.0 - k * valley_u8[y0:y1].astype(np.float32))
+        out[y0:y1] = np.clip(np.rint(eff), 0.0, 255.0).astype(np.uint8)
+    return out
 
 
 def hysteresis_mask(prob_u8: np.ndarray, hi_thr: float, lo_thr: float | None = None) -> np.ndarray:
@@ -742,7 +753,7 @@ def _compute_all_run_centroids(
     run_x1: np.ndarray,
     prob_u8: np.ndarray | None,
     use_prob_centroid: bool = True,
-    chunk_rows: int = 4096,
+    chunk_rows: int = 2048,
 ) -> tuple[np.ndarray, np.ndarray]:
     n_runs = len(run_y)
     if n_runs == 0:
@@ -2119,13 +2130,23 @@ def _eval_phase3d_worker(item: tuple) -> dict:
                         timings_ms[sk] = timings_ms.get(sk, 0.0) + (time.perf_counter() - t_p) * 1000.0
                 scores_by_stage[sk][cf] = _score_one(sol_1, wid, curves_cf)
 
-        # D0..D2: single-map baseline stages (free each map immediately after scoring)
+        def _load_and_unlink(key: str) -> np.ndarray:
+            p_m = prob_paths.pop(key, "")
+            arr = np.load(p_m)
+            if p_m and os.path.exists(p_m):
+                try:
+                    os.remove(p_m)
+                except OSError:
+                    pass
+            return arr
+
+        # D0..D2: single-map baseline stages (unlink & free each map immediately)
         for sk, mk, hi, lo in (
             ("D0_v1_c4b_ref", "v1_ref", 0.65, 0.42),
             ("D1_v2_c15_c4b", "v2_c15", 0.65, 0.42),
             ("D2_v2_c10_c4b", "v2_c10", 0.60, 0.36),
         ):
-            p_arr = np.load(prob_paths[mk])
+            p_arr = _load_and_unlink(mk)
             sc, meta = extract_c4b_scored(p_arr, image=img, hi_thr=hi, lo_thr=lo)
             timings_ms[sk] = float(meta["elapsed_ms"])
             del p_arr, meta
@@ -2133,15 +2154,15 @@ def _eval_phase3d_worker(item: tuple) -> dict:
             del sc
 
         # D3 + D5 + D6 sharing `ens_c15` (plus `valley_u8` and `in_zone_u8`)
-        ens_c15 = np.load(prob_paths["ens_c15"])
+        ens_c15 = _load_and_unlink("ens_c15")
         sc_d3, meta_d3 = extract_c4b_scored(ens_c15, image=img, hi_thr=0.65, lo_thr=0.42)
         timings_ms["D3_ens_c15_c4b"] = float(meta_d3["elapsed_ms"])
         del meta_d3
         _score_list("D3_ens_c15_c4b", sc_d3, slot_pack=False)
         del sc_d3
 
-        valley_u8 = np.load(prob_paths["valley_u8"])
-        in_zone_u8 = np.load(prob_paths["in_zone_u8"])
+        valley_u8 = _load_and_unlink("valley_u8")
+        in_zone_u8 = _load_and_unlink("in_zone_u8")
 
         sc_d5, meta_d5 = extract_c4b_scored(
             ens_c15, image=img, valley_u8=valley_u8, in_zone_u8=in_zone_u8,
@@ -2158,9 +2179,10 @@ def _eval_phase3d_worker(item: tuple) -> dict:
         del meta_d5
         _score_list("D6_ens_c15_vsep_iz", sc_d6, slot_pack=False)
         del sc_d6
+        gc.collect()
 
         # D4 + D7 + D8 sharing `ens_mix`
-        ens_mix = np.load(prob_paths["ens_mix"])
+        ens_mix = _load_and_unlink("ens_mix")
         sc_d4, meta_d4 = extract_c4b_scored(ens_mix, image=img, hi_thr=0.63, lo_thr=0.40)
         timings_ms["D4_ens_mix_c4b"] = float(meta_d4["elapsed_ms"])
         del meta_d4
@@ -2259,9 +2281,9 @@ def run_phase3d_eval(
     for row in lpt_rows:
         work_q.put(row)
 
-    n_cpu = min(3, max(2, (os.cpu_count() or 3) - 1))
-    cpu_pool = mp.get_context("spawn").Pool(processes=n_cpu, maxtasksperchild=6, initializer=_init_eval_worker, initargs=(metric_dir,))
-    sem = threading.Semaphore(5)
+    n_cpu = 2
+    cpu_pool = mp.get_context("spawn").Pool(processes=n_cpu, maxtasksperchild=4, initializer=_init_eval_worker, initargs=(metric_dir,))
+    sem = threading.Semaphore(3)
     lock = threading.Lock()
     worker_results: list[dict] = []
     diags_all: dict[str, list[np.ndarray]] = defaultdict(list)
@@ -2278,11 +2300,14 @@ def run_phase3d_eval(
             try:
                 out_maps, diag = _predict_well_phase3d(img_p, v1_nets[gi], v2_nets[gi], eval_devs[gi], TILE_BATCH, gt_c, gt_z)
                 p_paths = {}
-                for mk, arr_m in out_maps.items():
+                for mk in list(out_maps.keys()):
+                    arr_m = out_maps.pop(mk)
                     p_m = f"{TMP_PROB_DIR}/{wid}_{mk}.npy"
                     np.save(p_m, arr_m)
                     p_paths[mk] = p_m
+                    del arr_m
                 del out_maps
+                gc.collect()
             except BaseException as exc:
                 sem.release()
                 with lock:
@@ -2299,7 +2324,7 @@ def run_phase3d_eval(
                     done_cnt[0] += 1
                     c_done = done_cnt[0]
                 sem.release()
-                if c_done == 1 or c_done % 25 == 0 or c_done == len(lpt_rows):
+                if c_done <= 5 or c_done % 25 == 0 or c_done == len(lpt_rows):
                     print(f"  Phase 3d {c_done}/{len(lpt_rows)} wells ({(time.time() - t0) / 60:.1f} min)", flush=True)
 
             def _on_err(exc):
@@ -2309,15 +2334,18 @@ def run_phase3d_eval(
 
             cpu_pool.apply_async(_eval_phase3d_worker, ((wid, img_p, gt_c, gt_z, p_paths),), callback=_on_done, error_callback=_on_err)
 
-    threads = [threading.Thread(target=_gpu_driver, args=(gi,), daemon=True) for gi in range(len(eval_devs))]
-    for th in threads:
-        th.start()
-    for th in threads:
-        th.join()
-    cpu_pool.close()
-    cpu_pool.join()
-    if errors:
-        raise errors[0]
+    try:
+        threads = [threading.Thread(target=_gpu_driver, args=(gi,), daemon=True) for gi in range(len(eval_devs))]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        cpu_pool.close()
+        cpu_pool.join()
+        if errors:
+            raise errors[0]
+    finally:
+        shutil.rmtree(TMP_PROB_DIR, ignore_errors=True)
 
     by_wid = {r["wid"]: r for r in worker_results}
     ordered_wids = [str(w) for w in dev280["id"] if str(w) in by_wid]
