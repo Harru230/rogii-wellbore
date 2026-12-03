@@ -9,6 +9,7 @@ import json
 import math
 import multiprocessing as mp
 import os
+import pickle
 import shutil
 import subprocess
 import sys
@@ -4029,19 +4030,24 @@ def _s5_ref_curves_and_tracks_png(fg: np.ndarray, image: np.ndarray) -> tuple[li
     return curves, s5_tracks, (time.perf_counter() - t0) * 1000.0
 
 
-def _eval_b12_worker(item: tuple) -> dict:
+_B12_WORKER_CTX: dict[str, Any] = {}
+
+
+def _init_b12_worker(ctx_pkl_path: str) -> None:
     warnings.filterwarnings("ignore", message="X does not have valid feature names.*")
-    (
-        wid,
-        img_p,
-        mask_p,
-        linker,
-        ranker_s5,
-        s5_cfg,
-        ranker_union,
-        union_cfg,
-        tau_edge,
-    ) = item
+    _B12_WORKER_CTX.clear()
+    with open(ctx_pkl_path, "rb") as f:
+        _B12_WORKER_CTX.update(pickle.load(f))
+
+
+def _eval_b12_worker(item: tuple) -> dict:
+    wid, img_p, mask_p = item
+    linker = _B12_WORKER_CTX["linker"]
+    ranker_s5 = _B12_WORKER_CTX["ranker_s5"]
+    s5_cfg = _B12_WORKER_CTX["s5_cfg"]
+    ranker_union = _B12_WORKER_CTX["ranker_union"]
+    union_cfg = _B12_WORKER_CTX["union_cfg"]
+    tau_edge = _B12_WORKER_CTX["tau_edge"]
     m_png = np.asarray(Image.open(mask_p), dtype=np.uint8)
     img_rgb = np.asarray(Image.open(img_p).convert("RGB"), dtype=np.uint8)
     fg = m_png > 0
@@ -4201,7 +4207,7 @@ def main():
             win_recs_s5.extend(res["win_recs_s5"])
             win_recs_union.extend(res["win_recs_union"])
 
-    del b11_items, X_all, y_all, g_all
+    del b11_items, X_all, y_all, g_all, ep_by_wid, mcf_tasks, sweep_map, sweep_df
     gc.collect()
 
     b11_wids = [str(w) for w in b11_used_df["id"]]
@@ -4220,24 +4226,37 @@ def main():
     cohorts = [("dev60", "[b12-oracle]", dev60), ("unseen150", "[b12-oracle-unseen150]", unseen150)]
     eval_df = pd.concat([dev60, unseen150], ignore_index=True)
 
-    print(f"Step 4/4: Evaluating 5 stages strictly [nested] on b12 dev60+unseen150 ({len(eval_df)} wells)...", flush=True)
-    b12_tasks = [
-        (
-            str(r.id),
-            os.path.join(b12_imgs, f"{r.id}.tif"),
-            os.path.join(b12_masks, f"{r.id}.png"),
-            linker,
-            ranker_s5,
-            (tf_s5, tw_s5, apq_s5),
-            ranker_union,
-            (tf_u, tw_u, apq_u),
-            best_tau_edge,
+    ctx_pkl_path = "/tmp/p4a2_b12_ctx.pkl"
+    with open(ctx_pkl_path, "wb") as f:
+        pickle.dump(
+            {
+                "linker": linker,
+                "ranker_s5": ranker_s5,
+                "s5_cfg": (tf_s5, tw_s5, apq_s5),
+                "ranker_union": ranker_union,
+                "union_cfg": (tf_u, tw_u, apq_u),
+                "tau_edge": best_tau_edge,
+            },
+            f,
+            protocol=pickle.HIGHEST_PROTOCOL,
         )
+    del linker, ranker_s5, ranker_union
+    gc.collect()
+
+    n_b12_workers = min(3, n_workers)
+    print(f"Step 4/4: Evaluating 5 stages strictly [nested] on b12 dev60+unseen150 ({len(eval_df)} wells, {n_b12_workers} workers)...", flush=True)
+    b12_tasks = [
+        (str(r.id), os.path.join(b12_imgs, f"{r.id}.tif"), os.path.join(b12_masks, f"{r.id}.png"))
         for r in eval_df.itertuples(index=False)
     ]
     results = []
-    with mp.get_context("spawn").Pool(processes=n_workers, maxtasksperchild=6) as pool:
-        for idx, res in enumerate(pool.imap(_eval_b12_worker, b12_tasks), 1):
+    with mp.get_context("spawn").Pool(
+        processes=n_b12_workers,
+        initializer=_init_b12_worker,
+        initargs=(ctx_pkl_path,),
+        maxtasksperchild=10,
+    ) as pool:
+        for idx, res in enumerate(pool.imap(_eval_b12_worker, b12_tasks, chunksize=1), 1):
             results.append(res)
             if idx == 1 or idx % 30 == 0 or idx == len(b12_tasks):
                 print(f"  Evaluated b12 {idx}/{len(b12_tasks)} ({(time.time()-t0)/60:.1f} min)", flush=True)
