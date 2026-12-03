@@ -1,4 +1,4 @@
-"""Self-contained Kaggle CPU (`0 GPU quota`) Phase 4a: `b11` OOF `LightGBM` + `SimpleMinCostFlow` (`k=2`) + 2-Round Ranker on PNGs."""
+"""Self-contained Kaggle CPU (`0 GPU quota`) Phase 4a: `b11` OOF `LightGBM` + `SimpleMinCostFlow/HiGHS` (`k=2`) + 2-Round Ranker on PNGs."""
 from __future__ import annotations
 
 from collections import deque
@@ -21,8 +21,8 @@ cv2.setNumThreads(1)
 import numpy as np
 import pandas as pd
 from PIL import Image
-from scipy.optimize import linear_sum_assignment
-from scipy.sparse import coo_matrix
+from scipy.optimize import linear_sum_assignment, linprog
+from scipy.sparse import coo_matrix, csc_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
@@ -2171,7 +2171,9 @@ R2_FEATURE_NAMES: tuple[str, ...] = R1_FEATURE_NAMES + (
 
 def _try_make_lgbm_classifier(seed: int, n_samples: int = 1000):
     min_child = min(20, max(2, int(n_samples) // 12))
+    n_jobs = min(4, max(1, os.cpu_count() or 1))
     try:
+        from lightgbm import LGBMClassifier
 
         return LGBMClassifier(
             n_estimators=260,
@@ -2182,7 +2184,7 @@ def _try_make_lgbm_classifier(seed: int, n_samples: int = 1000):
             subsample_freq=1,
             colsample_bytree=0.85,
             random_state=seed,
-            n_jobs=1,
+            n_jobs=n_jobs,
             verbose=-1,
         )
     except Exception:
@@ -2197,7 +2199,9 @@ def _try_make_lgbm_classifier(seed: int, n_samples: int = 1000):
 
 def _try_make_lgbm_regressor(seed: int, n_samples: int = 1000):
     min_child = min(20, max(2, int(n_samples) // 12))
+    n_jobs = min(4, max(1, os.cpu_count() or 1))
     try:
+        from lightgbm import LGBMRegressor
 
         return LGBMRegressor(
             n_estimators=260,
@@ -2208,7 +2212,7 @@ def _try_make_lgbm_regressor(seed: int, n_samples: int = 1000):
             subsample_freq=1,
             colsample_bytree=0.85,
             random_state=seed,
-            n_jobs=1,
+            n_jobs=n_jobs,
             verbose=-1,
         )
     except Exception:
@@ -2847,6 +2851,11 @@ class EdgeLinkerGBDT:
             oof[va_idx] = self._predict_pos_proba(m, X[va_idx])
         return oof
 
+    def set_single_thread_inference(self) -> None:
+        for m in self.models:
+            if hasattr(m, "n_jobs"):
+                m.n_jobs = 1
+
     def predict_proba(self, X: np.ndarray) -> np.ndarray:
         if len(X) == 0:
             return np.zeros(0, dtype=np.float32)
@@ -2857,6 +2866,7 @@ class EdgeLinkerGBDT:
 
 
 def _solve_mcf_ortools(n_nodes: int, edges: list[tuple[int, int, int, int]], supplies: list[int]) -> list[int]:
+    from ortools.graph.python import min_cost_flow
 
     smcf = min_cost_flow.SimpleMinCostFlow()
     starts = np.array([e[0] for e in edges], dtype=np.int32)
@@ -2871,59 +2881,25 @@ def _solve_mcf_ortools(n_nodes: int, edges: list[tuple[int, int, int, int]], sup
     return [int(smcf.flow(int(a))) for a in arcs]
 
 
-def _solve_mcf_ssp(n_nodes: int, edges: list[tuple[int, int, int, int]], src: int, snk: int, total_flow: int) -> list[int]:
-    """Exact Successive Shortest Path min-cost flow using SPFA (handles negative DAG costs directly)."""
-    adj: list[list[list[int]]] = [[] for _ in range(n_nodes)]
-    fwd_refs: list[tuple[int, int]] = []
-    for u, v, cap, cost in edges:
-        fwd_idx = len(adj[u])
-        rev_idx = len(adj[v])
-        adj[u].append([v, int(cap), int(cost), rev_idx, 0])
-        adj[v].append([u, 0, -int(cost), fwd_idx, 0])
-        fwd_refs.append((u, fwd_idx))
-
-    pushed = 0
-    while pushed < total_flow:
-        dist = [10 ** 18] * n_nodes
-        par_u = [-1] * n_nodes
-        par_e = [-1] * n_nodes
-        in_q = [False] * n_nodes
-        dist[src] = 0
-        q: deque[int] = deque([src])
-        in_q[src] = True
-        while q:
-            u = q.popleft()
-            in_q[u] = False
-            du = dist[u]
-            for ei, (v, cap, cost, _, _) in enumerate(adj[u]):
-                if cap > 0 and du + cost < dist[v]:
-                    dist[v] = du + cost
-                    par_u[v] = u
-                    par_e[v] = ei
-                    if not in_q[v]:
-                        q.append(v)
-                        in_q[v] = True
-        if par_u[snk] < 0 or dist[snk] > 0:
-            break
-        add = total_flow - pushed
-        v = snk
-        while v != src:
-            u = par_u[v]
-            ei = par_e[v]
-            add = min(add, adj[u][ei][1])
-            v = u
-        v = snk
-        while v != src:
-            u = par_u[v]
-            ei = par_e[v]
-            rev = adj[u][ei][3]
-            adj[u][ei][1] -= add
-            adj[u][ei][4] += add
-            adj[v][rev][1] += add
-            adj[v][rev][4] -= add
-            v = u
-        pushed += add
-    return [adj[u][ei][4] for u, ei in fwd_refs]
+def _solve_mcf_highs(n_nodes: int, edges: list[tuple[int, int, int, int]], supplies: list[int]) -> list[int]:
+    """Exact C++ HiGHS dual-simplex min-cost flow solver on TU node-arc incidence matrix."""
+    m = len(edges)
+    if m == 0:
+        return []
+    us = np.array([e[0] for e in edges], dtype=np.int32)
+    vs = np.array([e[1] for e in edges], dtype=np.int32)
+    caps = np.array([e[2] for e in edges], dtype=np.float64)
+    costs = np.array([e[3] for e in edges], dtype=np.float64)
+    rows = np.concatenate([us, vs])
+    cols = np.concatenate([np.arange(m, dtype=np.int32), np.arange(m, dtype=np.int32)])
+    vals = np.concatenate([np.ones(m, dtype=np.float64), -np.ones(m, dtype=np.float64)])
+    A_eq = csc_matrix((vals, (rows, cols)), shape=(n_nodes, m))[:-1, :]
+    b_eq = np.asarray(supplies[:-1], dtype=np.float64)
+    bounds = np.column_stack([np.zeros(m, dtype=np.float64), caps])
+    res = linprog(costs, A_eq=A_eq, b_eq=b_eq, bounds=bounds, method="highs-ds")
+    if not res.success:
+        raise RuntimeError(f"HiGHS MCF failed: {res.message}")
+    return [int(round(float(x))) for x in res.x]
 
 
 def _zone_bridge_from_graph(graph: dict[str, Any], zid: int, p_start: np.ndarray, p_end: np.ndarray) -> np.ndarray | None:
@@ -3031,15 +3007,19 @@ def solve_dag_mcf_tracks(
         use_ortools = True
     elif backend == "auto":
         try:
+            from ortools.graph.python import min_cost_flow as _  # noqa: F401
 
             use_ortools = True
         except Exception:
             use_ortools = False
 
+    if backend not in ("auto", "ortools", "highs", "ssp"):
+        raise ValueError(f"Unsupported MCF backend={backend!r}")
+
     if use_ortools:
         flows = _solve_mcf_ortools(n_nodes, mcf_edges, supplies)
     else:
-        flows = _solve_mcf_ssp(n_nodes, mcf_edges, src, snk, total_supply)
+        flows = _solve_mcf_highs(n_nodes, mcf_edges, supplies)
 
     # Extract active transitions
     in_links: list[list[tuple[int, int, float]]] = [[] for _ in range(n_arcs)]
@@ -3521,6 +3501,11 @@ class WindowRanker2Round:
                 oof_r2[va_idx] = self._predict_reg(m2, X2[va_idx])
         return oof_r2
 
+    def set_single_thread_inference(self) -> None:
+        for m in self.r1_models + self.r2_models:
+            if hasattr(m, "n_jobs"):
+                m.n_jobs = 1
+
     def predict_and_pack_curves(
         self,
         tracks: list[dict[str, Any]],
@@ -3719,7 +3704,7 @@ def main():
         from ortools.graph.python import min_cost_flow as _  # noqa: F401
         mcf_backend = "ortools.SimpleMinCostFlow"
     except Exception:
-        mcf_backend = "ssp_fallback"
+        mcf_backend = "scipy.HiGHS"
     print(f"Backends: GBDT={lgb_backend} | MCF={mcf_backend}", flush=True)
 
     metric_dir = _prepare_metric_dir()
@@ -3770,6 +3755,7 @@ def main():
     print(f"Step 2/4: Training 5-fold GroupKFold EdgeLinkerGBDT on b11 (edges={len(y_all)}, pos={int(y_all.sum())})...", flush=True)
     linker = EdgeLinkerGBDT(seed=SEED)
     oof_edge_p = linker.fit_oof(X_all, y_all, g_all, n_splits=5)
+    linker.set_single_thread_inference()
     oof_auc = float(roc_auc_score(y_all, oof_edge_p)) if len(np.unique(y_all)) > 1 else 0.5
     print(f"  EdgeLinker b11 OOF ROC-AUC = {oof_auc:.4f}", flush=True)
 
@@ -3814,6 +3800,7 @@ def main():
 
     ranker = WindowRanker2Round(seed=SEED, accept_train_delta=0.38)
     oof_r2 = ranker.fit_oof(win_recs, n_splits=5)
+    ranker.set_single_thread_inference()
     off_r2 = 0
     for wr in win_recs:
         for c in wr.get("_ord_cands", []):
