@@ -112,6 +112,15 @@ def choose_worker_profile(ram_gb: float, cpu_count: int) -> tuple[int, int, int]
     return 2, 3, 4
 
 
+def choose_gpu_tile_batch(vram_gb: float, base_batch: int = 6) -> int:
+    """Scale GPU inference tile batch size using available CUDA VRAM."""
+    if float(vram_gb) >= 20.0:
+        return 12
+    if float(vram_gb) >= 14.0:
+        return 8
+    return int(base_batch)
+
+
 def _free_gb(path: Path) -> float:
     probe = path if path.exists() else path.parent
     return shutil.disk_usage(probe).free / (1024.0 ** 3)
@@ -314,7 +323,7 @@ def _run_subprocess_teed(cmd: list[str], log_path: Path) -> None:
         raise RuntimeError(f"Command failed with exit code {rc}: {' '.join(cmd)}")
 
 
-def stage_setup() -> tuple[Path, Path, tuple[int, int, int]]:
+def stage_setup(need_train_b12: bool = True, need_v1: bool = True) -> tuple[Path | None, Path, tuple[int, int, int]]:
     import torch
 
     assert torch.cuda.is_available(), "CUDA GPU is required on Colab runtime! Select L4 or A100 High-RAM."
@@ -322,10 +331,13 @@ def stage_setup() -> tuple[Path, Path, tuple[int, int, int]]:
     mem_vram_gb = p.total_memory / (1024.0 ** 3)
     ram_gb = _read_ram_gb()
     cpu_cnt = os.cpu_count() or 2
-    profile = choose_worker_profile(ram_gb, cpu_cnt)
+    cw, inf, base_tb = choose_worker_profile(ram_gb, cpu_cnt)
+    tb = choose_gpu_tile_batch(mem_vram_gb, base_tb)
+    profile = (cw, inf, tb)
     print(
         f"=== COLAB PHASE 3D SETUP === GPU={p.name} ({mem_vram_gb:.1f} GB VRAM) | "
-        f"RAM={ram_gb:.1f} GiB | CPUs={cpu_cnt} | profile(cpu,inflight,batch)={profile} | Drive_free={_free_gb(DRIVE_ROOT):.1f} GiB",
+        f"RAM={ram_gb:.1f} GiB | CPUs={cpu_cnt} | profile(cpu,inflight,batch)={profile} | "
+        f"need_train_b12={need_train_b12} | need_v1={need_v1} | Drive_free={_free_gb(DRIVE_ROOT):.1f} GiB",
         flush=True,
     )
     if ram_gb < 22.0:
@@ -338,33 +350,41 @@ def stage_setup() -> tuple[Path, Path, tuple[int, int, int]]:
     _install_kaggle_credentials()
     _ensure_packages_and_rustc()
 
-    v1_path = _resolve_weights(DEFAULT_V1, "resnet34d_b01_b10_ema.pt", EXPECTED_V1_SHA_PREFIX, "adamppal/rogii-v1-weights", RUN_DIR)
+    v1_path = (
+        _resolve_weights(DEFAULT_V1, "resnet34d_b01_b10_ema.pt", EXPECTED_V1_SHA_PREFIX, "adamppal/rogii-v1-weights", RUN_DIR)
+        if need_v1
+        else None
+    )
     v2_path = _resolve_weights(DEFAULT_V2, "convnext_tiny_v2_b01_b10_ema.pt", EXPECTED_V2_SHA_PREFIX, "adamppal/rogii-v2-weights", RUN_DIR)
 
     test_zip = _download_kaggle_zip("asimandia/rogii-wellbore-test", ZIPS_DIR, "rogii-wellbore-test.zip")
-    train_zip = _download_kaggle_zip("asimandia/rogii-wellbore-train", ZIPS_DIR, "rogii-wellbore-train.zip")
-    _stream_extract_zip(train_zip, DATA_ROOT, should_extract_train_b12_member, "train-b12")
+    if need_train_b12:
+        train_zip = _download_kaggle_zip("asimandia/rogii-wellbore-train", ZIPS_DIR, "rogii-wellbore-train.zip")
+        _stream_extract_zip(train_zip, DATA_ROOT, should_extract_train_b12_member, "train-b12")
     _stream_extract_zip(test_zip, DATA_ROOT, should_extract_test_full_member, "test-full")
 
-    b12_csv = _find_one("train_curves_b12.csv", DATA_ROOT)
-    _find_one("train_images_b12", DATA_ROOT)
+    if need_train_b12:
+        b12_csv = _find_one("train_curves_b12.csv", DATA_ROOT)
+        _find_one("train_images_b12", DATA_ROOT)
     _find_one("sample_submission.csv", DATA_ROOT)
     _find_one("test_images_01", DATA_ROOT)
     _find_one("test_images_02", DATA_ROOT)
     metric_py = _find_one("metric.py", DATA_ROOT)
 
     _compile_native_libs(REPO_DIR, DATA_ROOT)
-    chk = subprocess.run(
-        [sys.executable, str(REPO_DIR / "crosscheck.py"), "--csv", str(b12_csv), "--metric-path", str(metric_py), "--limit", "25"],
-        cwd=str(REPO_DIR), capture_output=True, text=True, check=True,
-    )
-    assert "SHODA" in chk.stdout, f"crosscheck failed:\n{chk.stdout}\n{chk.stderr}"
-    print("COLAB PHASE 3D SETUP + STAGING + METRIC CROSSCHECK PASSED.", flush=True)
+    if need_train_b12:
+        chk = subprocess.run(
+            [sys.executable, str(REPO_DIR / "crosscheck.py"), "--csv", str(b12_csv), "--metric-path", str(metric_py), "--limit", "25"],
+            cwd=str(REPO_DIR), capture_output=True, text=True, check=True,
+        )
+        assert "SHODA" in chk.stdout, f"crosscheck failed:\n{chk.stdout}\n{chk.stderr}"
+    print("COLAB PHASE 3D SETUP + STAGING PASSED.", flush=True)
     return v1_path, v2_path, profile
 
 
 def stage_smoke() -> None:
     v1_path, v2_path, (cw, inf, tb) = stage_setup()
+    assert v1_path is not None
     shutil.rmtree(SMOKE_DIR, ignore_errors=True)
     SMOKE_DIR.mkdir(parents=True, exist_ok=True)
     eval_script = REPO_DIR / "scripts" / "kaggle_phase3d_v2_ensemble_dev280.py"
@@ -461,7 +481,6 @@ def _submit_and_poll_lb(sub_zip: Path, message: str, out_path: Path) -> None:
 
 
 def stage_run_all(force_eval: bool = False, force_sub: bool = False, auto_submit: bool = True) -> None:
-    v1_path, v2_path, (cw, inf, tb) = stage_setup()
     RUN_DIR.mkdir(parents=True, exist_ok=True)
     log_path = RUN_DIR / "phase3d_live.log"
     eval_script = REPO_DIR / "scripts" / "kaggle_phase3d_v2_ensemble_dev280.py"
@@ -474,7 +493,16 @@ def stage_run_all(force_eval: bool = False, force_sub: bool = False, auto_submit
     manifest_p = RUN_DIR / "SUBMISSION_MANIFEST.json"
     lb_p = RUN_DIR / "PUBLIC_LB_RESULT.txt"
 
-    if force_eval or not summary_p.is_file():
+    has_existing_eval = (not force_eval) and summary_p.is_file()
+    if has_existing_eval:
+        summary = json.loads(summary_p.read_text(encoding="utf-8"))
+        win = select_winning_submission_config(summary, enforce_gates=True)
+        need_v1 = win["blend_mode"] in ("ens_mix", "ens_c15", "v1_ref")
+        v1_path, v2_path, (cw, inf, tb) = stage_setup(need_train_b12=False, need_v1=need_v1)
+        print(f"Found existing dev280 summary -> skipping eval & train-b12 staging: {summary_p}", flush=True)
+    else:
+        v1_path, v2_path, (cw, inf, tb) = stage_setup(need_train_b12=True, need_v1=True)
+        assert v1_path is not None
         print("=== PHASE 3D STEP 1/2: FULL B12 DEV280 [NESTED] EVAL ===", flush=True)
         _run_subprocess_teed(
             [
@@ -491,11 +519,9 @@ def stage_run_all(force_eval: bool = False, force_sub: bool = False, auto_submit
             ],
             log_path,
         )
-    else:
-        print(f"Found existing dev280 summary -> skipping eval: {summary_p}", flush=True)
+        summary = json.loads(summary_p.read_text(encoding="utf-8"))
+        win = select_winning_submission_config(summary, enforce_gates=True)
 
-    summary = json.loads(summary_p.read_text(encoding="utf-8"))
-    win = select_winning_submission_config(summary, enforce_gates=True)
     win_p.write_text(json.dumps(win, indent=2) + "\n", encoding="utf-8")
     os.sync()
     print(f"Selected winning config -> {json.dumps(win)}", flush=True)
@@ -503,31 +529,30 @@ def stage_run_all(force_eval: bool = False, force_sub: bool = False, auto_submit
         raise RuntimeError(f"Winning stage {win['best_stage']} failed submission gate: {win['nested_pq']:.4f}")
 
     if force_sub or not sub_zip.is_file():
-        print("=== PHASE 3D STEP 2/2: TEST SET (500 WELLS) INFERENCE + SUBMISSION ZIP ===", flush=True)
-        _run_subprocess_teed(
-            [
-                sys.executable, "-u", str(sub_script),
-                "--data-root", str(DATA_ROOT),
-                "--v1-weights", str(v1_path),
-                "--v2-weights", str(v2_path),
-                "--out-zip", str(sub_zip),
-                "--checkpoint-jsonl", str(ckpt_p),
-                "--tmp-dir", "/content/_p3d_sub_prob",
-                "--cpu-workers", str(cw),
-                "--max-inflight", str(inf),
-                "--tile-batch", str(tb),
-                "--blend-mode", str(win["blend_mode"]),
-                "--sel-hi", str(win["sel_hi"]),
-                "--sel-lo", str(win["sel_lo"]),
-                "--sel-conf", str(win["sel_conf"]),
-                "--use-valley-sep", str(int(win["use_valley_sep"])),
-                "--valley-alpha", str(win["valley_alpha"]),
-                "--use-in-zone", str(int(win["use_in_zone"])),
-                "--min-in-zone", str(win["min_in_zone"]),
-                "--enable-slot-pack", str(int(win["enable_slot_pack"])),
-            ],
-            log_path,
-        )
+        print("=== PHASE 3D STEP 2/2: TEST SET (1000 WELLS) INFERENCE + SUBMISSION ZIP ===", flush=True)
+        sub_cmd = [
+            sys.executable, "-u", str(sub_script),
+            "--data-root", str(DATA_ROOT),
+            "--v2-weights", str(v2_path),
+            "--out-zip", str(sub_zip),
+            "--checkpoint-jsonl", str(ckpt_p),
+            "--tmp-dir", "/content/_p3d_sub_prob",
+            "--cpu-workers", str(cw),
+            "--max-inflight", str(inf),
+            "--tile-batch", str(tb),
+            "--blend-mode", str(win["blend_mode"]),
+            "--sel-hi", str(win["sel_hi"]),
+            "--sel-lo", str(win["sel_lo"]),
+            "--sel-conf", str(win["sel_conf"]),
+            "--use-valley-sep", str(int(win["use_valley_sep"])),
+            "--valley-alpha", str(win["valley_alpha"]),
+            "--use-in-zone", str(int(win["use_in_zone"])),
+            "--min-in-zone", str(win["min_in_zone"]),
+            "--enable-slot-pack", str(int(win["enable_slot_pack"])),
+        ]
+        if v1_path is not None:
+            sub_cmd.extend(["--v1-weights", str(v1_path)])
+        _run_subprocess_teed(sub_cmd, log_path)
     else:
         print(f"Found existing submission zip -> {sub_zip}", flush=True)
 
@@ -536,8 +561,8 @@ def stage_run_all(force_eval: bool = False, force_sub: bool = False, auto_submit
     manifest = {
         "utc_completed": datetime.now(timezone.utc).isoformat(),
         "platform": platform.platform(),
-        "v1_weights": str(v1_path),
-        "v1_sha256": _sha256_file(v1_path),
+        "v1_weights": (str(v1_path) if v1_path is not None else "unused"),
+        "v1_sha256": (_sha256_file(v1_path) if v1_path is not None else "unused"),
         "v2_weights": str(v2_path),
         "v2_sha256": _sha256_file(v2_path),
         "submission_zip": str(sub_zip),

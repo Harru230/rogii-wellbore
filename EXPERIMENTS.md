@@ -23,6 +23,8 @@ Tags follow `SOLAR_KNOWHOW.md`:
 | 2026-11-30 | Phase 2b Full 6ep `resnet34d` Ablation (`B0_v7_ref` winner) | `scripts/kaggle_phase2b_b12_ablation.py` | `dev280` `[b12-dev280-nested]` | `train_curves_b12.csv` / `curve_pq` | **`0.7030`** | `B0 (0.65,0.42)@0.74` beats `B1_upper` (`0.7016`), `B2_ridge2d` (`0.6605`), `B3_v8` (`0.6895`) |
 | 2026-12-01 | Phase 2a 6ep `resnet34d` Public LB Calibration (`B0_v7_ref`) | `scripts/kaggle_sub_v1_6ep_b0.py` | `Public LB` (`1,000` test wells) | `submission.csv.zip` / `curve_pq` | **`0.7040`** | `310.7 min` (`2x T4`, LPT), `999/1000` non-empty, tight CV/LB parity vs `0.7030` (`+0.0010`) |
 | 2026-12-01 | Phase 3a `prob2x` Exact Diagnostic & Oracle Ceilings (`O_both_mult` / `O_mask`) | `scripts/kaggle_phase3a_prob2x_oracles.py` | `dev280` `[b12-dev280-oracle]` | `train_curves_b12.csv` / `curve_pq` | `0.8694` / `0.9657` | `I4` stem dup `+0.0513` (`O_linker_mult=0.7985 [nested]`, `O_ranker_win=0.7937`); `max_diff=0.000000` |
+| 2026-12-01 | Phase 3c `prob2x` Valley + Graft + Slot Pack (`C4b_full_mod`) | `scripts/kaggle_phase3c_reeb_v9_dev280.py` | `dev280` `[b12-dev280-nested]` | `train_curves_b12.csv` / `curve_pq` | **`0.7110`** | `+0.0080` vs `C0` (`P=0.9995`), `med_nc: 21->8` |
+| 2026-12-03 | Phase 3d `v2 convnext_tiny` `center_10` (`D2_v2_c10_c4b`) | `scripts/kaggle_phase3d_v2_ensemble_dev280.py` | `dev280` `[b12-dev280-nested]` | `train_curves_b12.csv` / `curve_pq` | **`0.7313`** | **`+0.0202` vs `D0` (`P=1.0000`)**, `pairs/w 3.15->3.27`, `missed/w 1.40->1.27` (Public LB resume `300/1,000` in progress) |
 
 
 ## Real `[b12-oracle]` Day 1-2 Audit (`n=60` wells of `415`, `train_curves_b12.csv`)
@@ -519,6 +521,41 @@ Run: `adamppal/rogii-phase3c-reeb-v9-dev280` (`174.6 min`, Kaggle `2x T4` GPU, 6
   - `C2_graft vs C1b_wrap_prob`: `+0.0011` (`P=1.0000`, `S2` + `S3` with intrinsic `orig_mean_conf` guard)
   - `C3b_valley_mod vs C0`: **`+0.0051`** (`P=0.9880`, `pairs/w 3.04 -> 3.13`, proving bimodal run splitting + Valley-Crossing DAG Guard works cleanly on real `prob2x`)
   - Combining `C3b` + `C1b` + `C2` + `S5` (**`C4b_full_mod`**) yields **`0.7110`** (`+0.0080` over `C0`, `P=0.9995`, clearing keep threshold `>= +0.0020 & P > 0.95` by `4x`; `med_nc` cut `21.0 -> 8.0`). *(Note: `med_ms` doubled `5.1s -> 10.1s` in Python run centroid loop -> vectorize/optimize before Phase 4 production.)*
+
+
+## Phase 3d `b12-dev280` `v2 convnext_tiny` & `1x v1 + 1x v2` EMA Ablation (Colab `T4 High-RAM`)
+
+Run: `scripts/kaggle_phase3d_v2_ensemble_dev280.py` via `notebooks/rogii_l4_colab_phase3d.ipynb` (`539.3 min` for `dev280`, `v1 resnet34d_b01_b10_ema.pt` `sha256=87af2f3f89ad` + `v2 convnext_tiny_v2_b01_b10_ema.pt` `sha256=c4987bd4a472`, unmodified `metric.py` compiled with `libmetric_native.so`, `10,000x` paired bootstrap `seed=2026`, `holdout135` 100% locked). Source: [phase3d_v2_ensemble_dev280_report.txt](file:///Users/adampipal/rogii/work/colab_phase3d_v2_ensemble/phase3d_v2_ensemble_dev280_report.txt).
+
+### 1. `v2` Multi-Task Neural Head Diagnostics (`b12-dev280`)
+- `center_10` on isolated GT (`n=668,482`): `mean=0.6930` (`p10=0.3943`, `p50=0.7561`, `p90=0.8933`)
+- `center_15` on isolated GT (`n=668,482`): `mean=0.7923` (`p10=0.5782`, `p50=0.8532`, `p90=0.9335`)
+- `valley_sep`: `mean=0.0127` (`p90=0.0069`) on isolated GT vs **`mean=0.4125`** (`p50=0.4132`, `p90=0.6422`, `n=346,788`) near `[1.5..6 px]`
+- `mult2_prob`: `mean=0.0521` (`p50=0.0061`) on isolated GT vs **`mean=0.9282`** (`p10=0.8349`, **`p50=0.9801`**, `p90=0.9976`, `n=289,927`) on `<=2 px` overlap (ready for Phase 4 `(I4)` `SimpleMinCostFlow` `k=2` cloning!)
+- `in_zone_prob`: **`mean=0.8839`** (`p50=0.9602`) inside zone vs **`mean=0.2477`** (`p50=0.0174`) outside zone
+- `macro tangent err (deg)`: `mean=15.41°`, `p10=0.69°`, **`p50=6.46°`**, `p90=45.59°`
+
+### 2. Nested `[140->140]` Ablation & Frozen `@0.74` Deltas (`CAND_CONFS = [0.68, 0.74, 0.78, 0.82]`)
+
+| Stage | `[nested]` `curve_pq` | SE / 95% CI | `pairs/w` | `missed/w` | `spur/w` | `fixed_074` | `nested_delta vs D0` (`P`) | `med_ms` | `med_nc` | `confs(A/B/F)` |
+|---|---:|---|---:|---:|---:|---:|---|---:|---:|---|
+| `D0_v1_c4b_ref` | `0.7111` | `0.0148` `[0.6814, 0.7400]` | `3.15` | `1.40` | `1.60` | `0.7113` | ref | `4,349.4` | `20.0` | `0.74/0.78/0.78` |
+| `D1_v2_c15_c4b` | `0.7185` | `0.0144` `[0.6899, 0.7467]` | `3.14` | `1.41` | `1.51` | `0.7193` | `+0.0074` (`P=0.9944`/`0.9960`) | `4,358.5` | `19.0` | `0.78/0.74/0.78` |
+| **`D2_v2_c10_c4b`** | **`0.7313`** | `0.0144` `[0.7030, 0.7590]` | **`3.27`** | **`1.27`** | `1.62` | `0.7079` | **`+0.0202`** (`SE=0.0029, CI=[+0.0146,+0.0260], P=1.0000`) | `4,156.0` | `13.0` | `0.68/0.68/0.68` |
+| `D3_ens_c15_c4b` | `0.7257` | `0.0145` `[0.6973, 0.7540]` | `3.18` | `1.36` | `1.55` | `0.7257` | `+0.0146` (`P=1.0000`) | `4,269.8` | `17.0` | `0.74/0.74/0.74` |
+| **`D4_ens_mix_c4b`** | **`0.7300`** | `0.0145` `[0.7017, 0.7588]` | `3.18` | `1.36` | **`1.47`** | **`0.7300`** | **`+0.0189`** (`P=1.0000`) | `4,137.4` | `17.0` | `0.74/0.74/0.74` |
+| `D5_ens_c15_vsep` | `0.7258` | `0.0146` `[0.6969, 0.7543]` | `3.26` | `1.29` | `1.63` | `0.7266` | `+0.0147` (`P=1.0000`) | `4,478.0` | `19.0` | `0.74/0.78/0.74` |
+| `D6_ens_c15_vsep_iz` | `0.7204` | `0.0143` `[0.6920, 0.7484]` | `3.28` | `1.27` | `1.82` | `0.7227` | `+0.0093` (`P=0.9981`) | `4,747.5` | `15.0` | `0.68/0.74/0.74` |
+| `D7_ens_mix_vsep_iz` | `0.7258` | `0.0145` `[0.6970, 0.7536]` | `3.25` | `1.29` | `1.65` | `0.7258` | `+0.0147` (`P=1.0000`) | `4,598.4` | `14.0` | `0.74/0.74/0.74` |
+| `D8_ens_mix_full_slot` | `0.7263` | `0.0143` `[0.6979, 0.7538]` | `3.25` | `1.29` | `1.65` | `0.7263` | `+0.0152` (`SE=0.0035, P=1.0000`) | `5,204.4` | **`7.0`** | `0.74/0.74/0.74` |
+
+- **Key orthogonal step deltas (`[b12-dev280-nested]`):**
+  - `D2_v2_c10 vs D0_v1`: **`+0.0202`** (`SE=0.0029, CI=[+0.0146, +0.0260], P=1.0000`, `pairs/w 3.15->3.27`, `missed/w 1.40->1.27`).
+  - `D3_ens_c15 vs D1_v2_c15`: `+0.0071` (`P=0.9985`); `D4_ens_mix vs D3_ens_c15`: `+0.0043` (`P=0.9775`).
+  - `D5_vsep vs D3`: `+0.0001` (`P=0.5383`); `D6_iz vs D5`: `-0.0053` (`P=0.0307`, hard pre-trace `in_zone` cut `spur/w` slightly worse at fixed thresholds — better left to Phase 4 GBDT Ranker!).
+  - `D8_slot vs D7`: `+0.0004` (`P=1.0000`, `med_nc 14.0 -> 7.0`), triggering `upgraded_slot_pack=true` onto `D2_v2_c10_c4b`.
+- **Winning submission selection ([WINNING_STAGE_SELECTION.json](file:///Users/adampipal/rogii/work/colab_phase3d_v2_ensemble/WINNING_STAGE_SELECTION.json)):** `best_stage=D2_v2_c10_c4b`, `blend_mode=v2_c10`, `sel_hi=0.60`, `sel_lo=0.36`, `sel_conf=0.68`, `use_valley_sep=0`, `use_in_zone=0`, `enable_slot_pack=1`.
+- **Test set resume note:** Checkpointed **`300 / 1,000`** LPT-largest test wells (`test_preds_ckpt.jsonl = 480.2 MB`, `641.8 min`) before Colab VM lifetime disconnect at `18:08 CET`; cross-row batching & GPU channel fusion implemented for fast completion of the remaining `700` smaller wells.
 
 
 

@@ -232,14 +232,27 @@ def make_tile_blend_weights(
 class MultiMapStripAccumulator:
     """Simultaneous bounded-RAM float32 strip accumulator for ONLY the active submission maps (1..3 maps)."""
 
-    def __init__(self, H: int, W: int, n_maps: int, ov: int = OVERLAP, th: int = CORE_H, ramp_px: int = RAMP_PX):
+    def __init__(
+        self,
+        H: int,
+        W: int,
+        n_maps: int,
+        ov: int = OVERLAP,
+        th: int = CORE_H,
+        ramp_px: int = RAMP_PX,
+        max_batch_tiles: int = 1,
+    ):
         self.H, self.W, self.n_maps = int(H), int(W), int(n_maps)
-        self.band_h = min(self.H, int(th) + 4 * int(ov))
+        if int(max_batch_tiles) > 1:
+            self.band_h = min(self.H, (int(max_batch_tiles) + 1) * int(th) + 4 * int(ov))
+        else:
+            self.band_h = min(self.H, int(th) + 4 * int(ov))
         self.ramp_px = int(ramp_px)
         self.strip_y0 = 0
         self.acc = np.zeros((self.n_maps, self.band_h, self.W), dtype=np.float32)
         self.w_acc = np.zeros((self.band_h, self.W), dtype=np.float32)
         self.probs = np.zeros((self.n_maps, self.H, self.W), dtype=np.uint8)
+        self._weight_cache: dict[tuple[int, int, bool, bool, bool, bool], np.ndarray] = {}
 
     def add_tile(self, y0: int, x0: int, logits_mhw: np.ndarray, top_ramp: bool, bot_ramp: bool, left_ramp: bool, right_ramp: bool) -> None:
         _, hh, ww = logits_mhw.shape
@@ -247,7 +260,11 @@ class MultiMapStripAccumulator:
         ry1 = ry0 + hh
         if ry0 < 0 or ry1 > self.band_h:
             raise ValueError(f"Tile [{y0}:{y0 + hh}] exceeds strip [{self.strip_y0}:{self.strip_y0 + self.band_h}]")
-        w = make_tile_blend_weights(hh, ww, top_ramp, bot_ramp, left_ramp, right_ramp, ramp_px=self.ramp_px).astype(np.float32)
+        key = (int(hh), int(ww), bool(top_ramp), bool(bot_ramp), bool(left_ramp), bool(right_ramp))
+        w = self._weight_cache.get(key)
+        if w is None:
+            w = make_tile_blend_weights(hh, ww, top_ramp, bot_ramp, left_ramp, right_ramp, ramp_px=self.ramp_px).astype(np.float32)
+            self._weight_cache[key] = w
         self.acc[:, ry0:ry1, x0:x0 + ww] += w[None, :, :] * logits_mhw.astype(np.float32, copy=False)
         self.w_acc[ry0:ry1, x0:x0 + ww] += w
 
@@ -327,6 +344,64 @@ def compute_sub_tile_maps(
     if use_in_zone:
         maps.append(0.5 * (o2_chw[4] + o2_vf_chw[4, ::-1, :]))
     return np.stack(maps, axis=0)
+
+
+def fuse_sub_tile_maps_torch(
+    o1_1,
+    o1_vf,
+    o2_1,
+    o2_vf,
+    meta: list[tuple[int, int, int, int, int, int]],
+    blend_mode: str = BLEND_MODE,
+    use_valley_sep: bool = USE_VALLEY_SEP,
+    use_in_zone: bool = USE_IN_ZONE,
+) -> list[np.ndarray]:
+    """Fuse V-flip TTA logits on GPU/torch for ONLY active 1..3 maps before a minimal CPU transfer."""
+    import torch
+
+    def _fuse_slice(o1_s, o1_vfs, o2_s, o2_vfs):
+        ch_list = []
+        if blend_mode == "v2_c10":
+            ch_list.append(0.5 * (o2_s[..., 0, :, :].float() + o2_vfs[..., 0, :, :].float().flip(-2)))
+        elif blend_mode == "v2_c15":
+            ch_list.append(0.5 * (o2_s[..., 1, :, :].float() + o2_vfs[..., 1, :, :].float().flip(-2)))
+        elif blend_mode == "ens_c15":
+            assert o1_s is not None and o1_vfs is not None
+            l1 = 0.5 * (o1_s.float() + o1_vfs.float().flip(-2))
+            l2_c15 = 0.5 * (o2_s[..., 1, :, :].float() + o2_vfs[..., 1, :, :].float().flip(-2))
+            ch_list.append(0.50 * l1 + 0.50 * l2_c15)
+        elif blend_mode == "ens_mix":
+            assert o1_s is not None and o1_vfs is not None
+            l1 = 0.5 * (o1_s.float() + o1_vfs.float().flip(-2))
+            l2_c10 = 0.5 * (o2_s[..., 0, :, :].float() + o2_vfs[..., 0, :, :].float().flip(-2))
+            l2_c15 = 0.5 * (o2_s[..., 1, :, :].float() + o2_vfs[..., 1, :, :].float().flip(-2))
+            ch_list.append(0.45 * l1 + 0.30 * l2_c15 + 0.25 * l2_c10)
+        elif blend_mode == "v1_ref":
+            assert o1_s is not None and o1_vfs is not None
+            ch_list.append(0.5 * (o1_s.float() + o1_vfs.float().flip(-2)))
+        else:
+            raise ValueError(f"Unsupported BLEND_MODE={blend_mode!r}")
+
+        if use_valley_sep:
+            ch_list.append(0.5 * (o2_s[..., 2, :, :].float() + o2_vfs[..., 2, :, :].float().flip(-2)))
+        if use_in_zone:
+            ch_list.append(0.5 * (o2_s[..., 4, :, :].float() + o2_vfs[..., 4, :, :].float().flip(-2)))
+        return torch.stack(ch_list, dim=-3)
+
+    if meta and all(hh == CROP_H and ww == CROP_W for (_, _, _, _, hh, ww) in meta):
+        fused_np = _fuse_slice(o1_1, o1_vf, o2_1, o2_vf).cpu().numpy()
+        return [fused_np[j] for j in range(len(meta))]
+
+    out: list[np.ndarray] = []
+    for j, (_, _, _, _, hh, ww) in enumerate(meta):
+        fused_j = _fuse_slice(
+            None if o1_1 is None else o1_1[j, :hh, :ww],
+            None if o1_vf is None else o1_vf[j, :hh, :ww],
+            o2_1[j, :, :hh, :ww],
+            o2_vf[j, :, :hh, :ww],
+        )
+        out.append(fused_j.cpu().numpy())
+    return out
 
 
 # --- Vectorized Reeb v9 / C4b Extractor ---
@@ -1723,52 +1798,65 @@ def main(argv: list[str] | None = None):
         gx_lut = np.rint(np.linspace(0.0, 255.0, max(2, W))).astype(np.uint8)
 
         ys, xs = list(range(0, H, CORE_H)), list(range(0, W, CORE_W))
-        acc = MultiMapStripAccumulator(H, W, n_maps=len(map_names), ov=OVERLAP, th=CORE_H, ramp_px=RAMP_PX)
-        for yi, y in enumerate(ys):
-            row_tiles = [(xi, x) for xi, x in enumerate(xs)]
-            for b0 in range(0, len(row_tiles), batch_sz):
-                sel = row_tiles[b0:b0 + batch_sz]
-                batch = np.full((len(sel), CROP_H, CROP_W, 4), 255, dtype=np.uint8)
-                meta = []
-                for j, (xi, x) in enumerate(sel):
-                    y0, x0 = max(0, y - OVERLAP), max(0, x - OVERLAP)
-                    y1, x1 = min(H, y + CORE_H + OVERLAP), min(W, x + CORE_W + OVERLAP)
-                    crop = img[y0:y1, x0:x1]
-                    hh, ww = crop.shape[:2]
-                    batch[j, :hh, :ww, :3] = crop
-                    batch[j, :, :ww, 3] = gx_lut[x0:x0 + ww][None, :]
-                    meta.append((xi, x, y0, x0, hh, ww))
+        all_tiles = [(yi, y, xi, x) for yi, y in enumerate(ys) for xi, x in enumerate(xs)]
+        acc = MultiMapStripAccumulator(
+            H, W, n_maps=len(map_names), ov=OVERLAP, th=CORE_H, ramp_px=RAMP_PX, max_batch_tiles=batch_sz
+        )
+        host_u8 = torch.empty((batch_sz, CROP_H, CROP_W, 4), dtype=torch.uint8, pin_memory=(d != "cpu"))
+        for b0 in range(0, len(all_tiles), batch_sz):
+            sel = all_tiles[b0:b0 + batch_sz]
+            n_sel = len(sel)
+            batch_np = host_u8[:n_sel].numpy()
+            batch_np.fill(255)
+            meta = []
+            for j, (yi, y, xi, x) in enumerate(sel):
+                y0, x0 = max(0, y - OVERLAP), max(0, x - OVERLAP)
+                y1, x1 = min(H, y + CORE_H + OVERLAP), min(W, x + CORE_W + OVERLAP)
+                crop = img[y0:y1, x0:x1]
+                hh, ww = crop.shape[:2]
+                batch_np[j, :hh, :ww, :3] = crop
+                batch_np[j, :, :ww, 3] = gx_lut[x0:x0 + ww][None, :]
+                meta.append((yi, xi, y0, x0, hh, ww))
 
-                t = torch.from_numpy(batch).to(d).permute(0, 3, 1, 2).float() / 255.0
+            t = host_u8[:n_sel].to(d, non_blocking=(d != "cpu")).permute(0, 3, 1, 2).float() / 255.0
+            if all(hh == CROP_H and ww == CROP_W for (_, _, _, _, hh, ww) in meta):
+                t_vf = t.flip(2)
+            else:
                 t_vf = t.clone()
                 for j, (_, _, _, _, hh, ww) in enumerate(meta):
                     t_vf[j, :, :hh, :ww] = t[j, :, :hh, :ww].flip(1)
 
-                with torch.autocast("cuda", dtype=torch.float16, enabled=(d != "cpu")):
-                    if need_v1 and m1 is not None:
-                        o1_1_np = m1(t)[:, 0].float().cpu().numpy()
-                        o1_vf_np = m1(t_vf)[:, 0].float().cpu().numpy()
-                    else:
-                        o1_1_np = o1_vf_np = None
-                    o2_1_np = m2(t).float().cpu().numpy()
-                    o2_vf_np = m2(t_vf).float().cpu().numpy()
+            with torch.autocast("cuda", dtype=torch.float16, enabled=(d != "cpu")):
+                if need_v1 and m1 is not None:
+                    o1_1_t = m1(t)[:, 0]
+                    o1_vf_t = m1(t_vf)[:, 0]
+                else:
+                    o1_1_t = o1_vf_t = None
+                o2_1_t = m2(t)
+                o2_vf_t = m2(t_vf)
 
-                for j, (xi, _, y0, x0, hh, ww) in enumerate(meta):
-                    stacked = compute_sub_tile_maps(
-                        None if o1_1_np is None else o1_1_np[j, :hh, :ww],
-                        None if o1_vf_np is None else o1_vf_np[j, :hh, :ww],
-                        o2_1_np[j, :, :hh, :ww],
-                        o2_vf_np[j, :, :hh, :ww],
-                        blend_mode=sub_cfg["blend_mode"],
-                        use_valley_sep=sub_cfg["use_valley_sep"],
-                        use_in_zone=sub_cfg["use_in_zone"],
-                    )
-                    acc.add_tile(
-                        y0, x0, stacked,
-                        top_ramp=(yi > 0), bot_ramp=(yi + 1 < len(ys)),
-                        left_ramp=(xi > 0), right_ramp=(xi + 1 < len(xs)),
-                    )
-            acc.flush_up_to(y + CORE_H - OVERLAP if yi + 1 < len(ys) else H)
+            fused_tiles = fuse_sub_tile_maps_torch(
+                o1_1_t,
+                o1_vf_t,
+                o2_1_t,
+                o2_vf_t,
+                meta,
+                blend_mode=sub_cfg["blend_mode"],
+                use_valley_sep=sub_cfg["use_valley_sep"],
+                use_in_zone=sub_cfg["use_in_zone"],
+            )
+            for j, (yi, xi, y0, x0, _, _) in enumerate(meta):
+                acc.add_tile(
+                    y0, x0, fused_tiles[j],
+                    top_ramp=(yi > 0), bot_ramp=(yi + 1 < len(ys)),
+                    left_ramp=(xi > 0), right_ramp=(xi + 1 < len(xs)),
+                )
+            next_idx = b0 + n_sel
+            if next_idx < len(all_tiles):
+                next_y = all_tiles[next_idx][1]
+                acc.flush_up_to(max(0, next_y - OVERLAP))
+            else:
+                acc.flush_up_to(H)
 
         probs = acc.finish()
         del img, acc
