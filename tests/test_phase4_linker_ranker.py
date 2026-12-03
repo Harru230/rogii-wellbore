@@ -4,13 +4,21 @@ import numpy as np
 
 from src.curve_pq import _parse_curves, _parse_zone, score_well
 from src.phase4_linker_ranker import (
+    EDGE_FEATURE_NAMES,
     EdgeLinkerGBDT,
     WindowRanker2Round,
     build_window_training_data_for_well,
     enumerate_candidate_edges,
     extract_atomic_reeb_graph,
     label_candidate_edges_gt,
+    s5_chains_to_candidate_tracks,
     solve_dag_mcf_tracks,
+)
+from src.reeb_v9_fast import (
+    _apply_s2_host_bridge,
+    _apply_s3_win_graft,
+    _apply_wrap_or_prob_chord,
+    extract_fast_chain_state,
 )
 
 
@@ -77,7 +85,8 @@ def test_strict_dag_and_ortools_ssp_equivalence():
 
     cand_edges, X = enumerate_candidate_edges(graph, image=img)
     assert len(cand_edges) > 0
-    assert X.shape == (len(cand_edges), 35)
+    assert X.shape == (len(cand_edges), len(EDGE_FEATURE_NAMES))
+    assert X.shape[1] == 36
     topo_rank = graph["topo_rank"]
     for i, j, _ in cand_edges:
         assert topo_rank[i] < topo_rank[j]
@@ -169,3 +178,79 @@ def test_end_to_end_linker_and_2round_window_ranker():
     assert len(parsed) == 2
     pq_final = float(score_well(_parse_curves(gt0, ValueError, "gt"), parsed, _parse_zone(zone0)))
     assert pq_final > 0.90
+
+
+def test_mcf_break_even_threshold_blocks_low_prob_edges():
+    fg = np.zeros((320, 200), dtype=bool)
+    tmp = np.zeros((320, 200), dtype=np.uint8)
+    top_pts = np.column_stack([np.full(110, 100.0), np.linspace(20.0, 129.0, 110)])
+    bot_pts = np.column_stack([np.full(110, 100.0), np.linspace(160.0, 269.0, 110)])
+    _draw_poly(tmp, top_pts, val=255, thick=2)
+    _draw_poly(tmp, bot_pts, val=255, thick=2)
+    fg = tmp > 0
+
+    graph = extract_atomic_reeb_graph(fg, min_arc_len=15.0)
+    cand_edges, _ = enumerate_candidate_edges(graph)
+    assert len(cand_edges) == 1
+
+    tracks_low = solve_dag_mcf_tracks(
+        graph, cand_edges, np.array([0.08], dtype=np.float32), tau_edge=0.40, enable_k2=True, backend="ortools"
+    )
+    assert len(tracks_low) == 2
+
+    tracks_high = solve_dag_mcf_tracks(
+        graph, cand_edges, np.array([0.90], dtype=np.float32), tau_edge=0.40, enable_k2=True, backend="ortools"
+    )
+    assert len(tracks_high) == 1
+
+
+def test_short_inter_junction_bridge_preserved():
+    # Two crossings connected by a short (~11px) vertical stem (< min_arc_len=12.0)
+    tmp = np.zeros((300, 240), dtype=np.uint8)
+    _draw_poly(tmp, np.column_stack([np.linspace(80, 120, 60), np.linspace(60, 120, 60)]), thick=1)
+    _draw_poly(tmp, np.column_stack([np.linspace(160, 120, 60), np.linspace(60, 120, 60)]), thick=1)
+    _draw_poly(tmp, np.column_stack([np.full(9, 120.0), np.linspace(120, 128, 9)]), thick=1)
+    _draw_poly(tmp, np.column_stack([np.linspace(120, 80, 60), np.linspace(128, 190, 60)]), thick=1)
+    _draw_poly(tmp, np.column_stack([np.linspace(120, 160, 60), np.linspace(128, 190, 60)]), thick=1)
+    fg = tmp > 0
+
+    graph = extract_atomic_reeb_graph(fg, min_arc_len=12.0)
+    assert not graph["empty"]
+    assert any(a["arc"] < 12.0 and a["in_z"] >= 0 and a["out_z"] >= 0 for a in graph["arcs"])
+
+
+def test_union_s5_and_mcf_deduplicated_by_window_ranker():
+    win_recs = []
+    first_union = None
+    first_meta = None
+    for wid_idx in range(6):
+        fg, img, gt, zone = _make_x_crossing_well()
+        graph = extract_atomic_reeb_graph(fg, image=img, min_arc_len=12.0)
+        cand_edges, _ = enumerate_candidate_edges(graph, image=img)
+        labels = label_candidate_edges_gt(graph, cand_edges, [np.asarray(gt[0]), np.asarray(gt[1])])
+        ep = np.where(labels > 0, 0.92, 0.05).astype(np.float32)
+        mcf_tracks = solve_dag_mcf_tracks(graph, cand_edges, ep, tau_edge=0.45, enable_k2=True, backend="ortools")
+
+        st = extract_fast_chain_state(fg, image=img, prob_u8=None, split_valleys=False, use_prob_centroid=False, min_chain_arc=80.0)
+        c1 = _apply_wrap_or_prob_chord(st["chains"], image=img, prob_max3_u8=None, has_inzone=False)
+        c2 = _apply_s2_host_bridge(st, c1, image=img)
+        c3 = _apply_s3_win_graft(st, c2, image=img)
+        s5_tracks = s5_chains_to_candidate_tracks(c3, image=img, has_inzone=False, min_track_len=80.0)
+        assert s5_tracks and all(t["source_is_s5"] == 1.0 for t in s5_tracks)
+
+        union_tracks = mcf_tracks + s5_tracks
+        wid = f"wu{wid_idx}"
+        _, _, recs_w = build_window_training_data_for_well(union_tracks, img.shape[1], gt, zone, wid)
+        win_recs.extend(recs_w)
+        if first_union is None:
+            first_union = union_tracks
+            first_meta = (img, gt, zone)
+
+    ranker = WindowRanker2Round(seed=2026)
+    oof_r2 = ranker.fit_oof(win_recs, n_splits=5)
+    assert len(oof_r2) >= 12
+    img0, gt0, zone0 = first_meta
+    curves = ranker.predict_and_pack_curves(first_union, img_w=img0.shape[1], tau_win=0.32, tau_first=0.22, alpha_pq=0.35, round_decimals=0)
+    parsed = _parse_curves(curves, ValueError, "pred")
+    assert len(parsed) == 2
+    assert float(score_well(_parse_curves(gt0, ValueError, "gt"), parsed, _parse_zone(zone0))) > 0.90

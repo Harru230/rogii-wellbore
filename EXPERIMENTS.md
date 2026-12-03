@@ -25,6 +25,7 @@ Tags follow `SOLAR_KNOWHOW.md`:
 | 2026-12-01 | Phase 3a `prob2x` Exact Diagnostic & Oracle Ceilings (`O_both_mult` / `O_mask`) | `scripts/kaggle_phase3a_prob2x_oracles.py` | `dev280` `[b12-dev280-oracle]` | `train_curves_b12.csv` / `curve_pq` | `0.8694` / `0.9657` | `I4` stem dup `+0.0513` (`O_linker_mult=0.7985 [nested]`, `O_ranker_win=0.7937`); `max_diff=0.000000` |
 | 2026-12-01 | Phase 3c `prob2x` Valley + Graft + Slot Pack (`C4b_full_mod`) | `scripts/kaggle_phase3c_reeb_v9_dev280.py` | `dev280` `[b12-dev280-nested]` | `train_curves_b12.csv` / `curve_pq` | **`0.7110`** | `+0.0080` vs `C0` (`P=0.9995`), `med_nc: 21->8` |
 | 2026-12-03 | Phase 3d `v2 convnext_tiny` `center_10` (`D2_v2_c10_c4b`) | `scripts/kaggle_phase3d_v2_ensemble_dev280.py` | `dev280` `[b12-dev280-nested]` | `train_curves_b12.csv` / `curve_pq` | **`0.7313`** | **`+0.0202` vs `D0` (`P=1.0000`)**, `pairs/w 3.15->3.27`, `missed/w 1.40->1.27` (Public LB resume `300/1,000` in progress) |
+| 2026-12-03 | Phase 4a v2 PNG (`P4_3_mcf_k2_rank2r` / `P4_0_s5_ref`) | `scripts/kaggle_phase4a_b11_lgbm_mcf_png.py` | `dev60` `[b12-oracle]` / `unseen150` `[b12-oracle-unseen150]` | `train_curves_b12.csv` / `curve_pq` | `0.8470` / `0.8466` | `b11` (`n=160`) 5-fold OOF `LightGBM` (`AUC=0.9517`); `k=2` dup `+0.0146`/`+0.0060` (`P=1.0`); 2R Ranker `+0.0522`/`+0.0473` (`P=1.0`, `spur/w->0.18`); found MCF break-even offset bug |
 
 
 ## Real `[b12-oracle]` Day 1-2 Audit (`n=60` wells of `415`, `train_curves_b12.csv`)
@@ -556,6 +557,26 @@ Run: `scripts/kaggle_phase3d_v2_ensemble_dev280.py` via `notebooks/rogii_l4_cola
   - `D8_slot vs D7`: `+0.0004` (`P=1.0000`, `med_nc 14.0 -> 7.0`), triggering `upgraded_slot_pack=true` onto `D2_v2_c10_c4b`.
 - **Winning submission selection ([WINNING_STAGE_SELECTION.json](file:///Users/adampipal/rogii/work/colab_phase3d_v2_ensemble/WINNING_STAGE_SELECTION.json)):** `best_stage=D2_v2_c10_c4b`, `blend_mode=v2_c10`, `sel_hi=0.60`, `sel_lo=0.36`, `sel_conf=0.68`, `use_valley_sep=0`, `use_in_zone=0`, `enable_slot_pack=1`.
 - **Test set resume note:** Checkpointed **`300 / 1,000`** LPT-largest test wells (`test_preds_ckpt.jsonl = 480.2 MB`, `641.8 min`) before Colab VM lifetime disconnect at `18:08 CET`; cross-row batching & GPU channel fusion implemented for fast completion of the remaining `700` smaller wells.
+
+
+## Phase 4a v2 — `b11` 5-Fold OOF `LightGBM` Linker + `HiGHS` MCF (`k=2`) + 2-Round Window Ranker on PNGs (`adamppal/rogii-phase4a-b11-lgbm-mcf-png`)
+
+Run: `adamppal/rogii-phase4a-b11-lgbm-mcf-png` v2 (`36.3 min`, Kaggle 4-vCPU CPU, `0 GPU quota`, `n_b11_train=160` 5-fold well-grouped `GroupKFold`, `gbdt_backend=lightgbm`, `mcf_backend=scipy.HiGHS`, `tau_edge_oof=0.35`, `tau_win_oof=0.28` selected strictly on `b11` OOF, unmodified official `metric.py` compiled with `libmetric_native.so`, `10,000x` paired bootstrap, `seed=2026`). Sources: [phase4a_b11_lgbm_mcf_png_report.txt](file:///Users/adampipal/rogii/work/kaggle_out/rogii-phase4a-b11-lgbm-mcf-png/phase4a_b11_lgbm_mcf_png_report.txt), [phase4a_b11_lgbm_mcf_png_summary.json](file:///Users/adampipal/rogii/work/kaggle_out/rogii-phase4a-b11-lgbm-mcf-png/phase4a_b11_lgbm_mcf_png_summary.json).
+
+- **`b11` (`n=160`) 5-Fold OOF EdgeLinker ROC-AUC:** **`0.9517`** (`tau_edge_oof=0.35`, `tau_win_oof=0.28`).
+
+| Stage | `dev60` `[b12-oracle]` (`95% CI`) | `pairs/m/s` (`dev60`) | `unseen150` `[b12-oracle-unseen150]` (`95% CI`) | `pairs/m/s` (`unseen150`) | Sequential Step Delta (`dev60` / `unseen150`) |
+|---|---|---:|---|---:|---|
+| `P4_0_s5_ref` | `0.8507` `[0.7985, 0.8991]` | `3.38 / 0.88 / 0.95` | `0.8642` `[0.8325, 0.8938]` | `3.40 / 0.95 / 0.81` | ref (`med_nc=4.0 / 4.0`, `med_ms=3258 / 2107`) |
+| `P4_1_mcf_k1` | `0.7802` `[0.7078, 0.8498]` | `2.87 / 1.38 / 2.21` | `0.7933` `[0.7523, 0.8329]` | `2.98 / 1.37 / 1.84` | `-0.0705` (`P=0.0000`) / `-0.0709` (`P=0.0000`) |
+| `P4_2_mcf_k2` | `0.7949` `[0.7248, 0.8594]` | `3.00 / 1.26 / 2.06` | `0.7993` `[0.7579, 0.8380]` | `3.05 / 1.30 / 1.92` | **`+0.0146`** (`P=1.0000`) / **`+0.0060`** (`P=1.0000`) vs `k=1` |
+| `P4_3_mcf_k2_rank2r` | `0.8470` `[0.7926, 0.8979]` | `2.86 / 1.39 / 0.19` | `0.8466` `[0.8122, 0.8784]` | `2.93 / 1.42 / 0.18` | **`+0.0522`** (`P=1.0000`) / **`+0.0473`** (`P=1.0000`) vs `P4_2`; `delta vs S5 = -0.0037 (P=0.3192) / -0.0176 (P=0.0004)` |
+
+- **Diagnostic Root-Cause Findings (motivating `Phase 4a.2`):**
+  1. **Both core Phase 4 modules validated at `P = 1.0000`:** `k=2` shared-stem duplication adds `+0.0146` / `+0.0060` (`pairs/w: 2.87->3.00` & `2.98->3.05`), and the 2-Round Window Ranker adds `+0.0522` / `+0.0473` while cutting `spurious/w` `~10.7x` (`1.92 -> 0.18`, `4.5x` lower than `P4_0_s5_ref`'s `0.81`).
+  2. **MCF transition break-even offset bug (`solve_dag_mcf_tracks`):** Setting `birth = +0.5*beta` and `death = +0.5*beta` (`die(i) + birth(j) = +beta`) alongside `c_f = beta * (1 - p / tau_edge)` made transitioning strictly cheaper than ending/starting all the way down to `p = 0.10 * tau_edge = 0.035`, causing MCF to stitch unrelated arcs with `p ~ 0.04` and steal junctions (`pairs/w` dropped `3.40 -> 2.98`).
+  3. **Short inter-crossing bridge deletion & `same_side_caps` / `prev_tree` cleanup:** `extract_atomic_reeb_graph` filtered out `2..11 px` junction-connected bridge arcs (`min_arc_len=12`), sampled junction-widened RGB without insetting, omitted U-turn `same_side_caps`, and `_build_r2_features_for_window` added rejected fragments into `prev_tree`. Fixed in `Phase 4a.2`.
+
 
 
 

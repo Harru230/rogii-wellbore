@@ -88,6 +88,7 @@ EDGE_FEATURE_NAMES: tuple[str, ...] = (
     "margin_out_i",
     "rank_in_j",
     "margin_in_j",
+    "v7_cost",
 )
 
 R1_FEATURE_NAMES: tuple[str, ...] = (
@@ -109,6 +110,7 @@ R1_FEATURE_NAMES: tuple[str, ...] = (
     "edge_prob_mean",
     "edge_prob_min",
     "body_dark_frac",
+    "source_is_s5",
 )
 
 R2_FEATURE_NAMES: tuple[str, ...] = R1_FEATURE_NAMES + (
@@ -288,7 +290,7 @@ def extract_atomic_reeb_graph(
             cur = nxt
         top_junc = (in_deg[chain[0]] == 1) and is_junc[in_edges[chain[0]][0]]
         bot_junc = (out_deg[chain[-1]] == 1) and is_junc[out_edges[chain[-1]][0]]
-        if top_junc and bot_junc and len(chain) <= 6:
+        if top_junc and bot_junc and len(chain) <= 8:
             is_junc[chain] = True
         elif (top_junc or bot_junc) and (in_deg[chain[0]] == 0 or out_deg[chain[-1]] == 0) and len(chain) <= 3:
             is_junc[chain] = True
@@ -348,6 +350,8 @@ def extract_atomic_reeb_graph(
     vert_w_max = 8.0 if prob_u8 is not None else 6.0
     arcs: list[dict[str, Any]] = []
     cid_to_aid: dict[int, int] = {}
+    zone_in: dict[int, list[int]] = {}
+    zone_out: dict[int, list[int]] = {}
 
     for cid, runs in enumerate(chains_runs):
         L = len(runs)
@@ -372,15 +376,42 @@ def extract_atomic_reeb_graph(
                     pts_list.extend([[rx1[k], ry[k]], [rx0[k], ry[k]]])
             pts = np.asarray(pts_list, dtype=np.float64)
 
+        if len(pts) < 2:
+            continue
+        in_z, out_z = c_in_z[cid], c_out_z[cid]
         arc_len = _arc_length(pts)
-        if arc_len < min_arc_len:
+        # Preserve ALL junction-attached bridge chains (`in_z >= 0` or `out_z >= 0`) regardless of length
+        if arc_len < min_arc_len and in_z < 0 and out_z < 0:
             continue
 
-        in_z, out_z = c_in_z[cid], c_out_z[cid]
+        has_top_zone = in_z >= 0
+        has_bot_zone = out_z >= 0
         if has_img:
-            col_top = _parts_median_rgb(pts, image, from_top=True)
-            col_bot = _parts_median_rgb(pts, image, from_top=False)
-            col_all = _parts_median_rgb(pts, image, from_top=None)
+            med_w_r = float(np.median(rw))
+            skip_t = 2 if (has_top_zone and L > 6) else 0
+            if has_top_zone and L > 12:
+                lim_t = min(50, L - 6)
+                while skip_t < lim_t and rw[skip_t] > med_w_r + 1.5:
+                    skip_t += 1
+            skip_b = 2 if (has_bot_zone and L > 6) else 0
+            if has_bot_zone and L > 12:
+                lim_b = min(50, L - skip_t - 6)
+                while skip_b < lim_b and rw[L - 1 - skip_b] > med_w_r + 1.5:
+                    skip_b += 1
+            clean_runs = runs[skip_t:L - skip_b if skip_b > 0 else L] or runs
+
+            def _median_rgb_runs(sel_runs: list[int]) -> np.ndarray:
+                pix = [
+                    image[int(run_y[r]), int(run_x0[r]) + 1:int(run_x1[r])]
+                    if int(run_x1[r]) - int(run_x0[r]) >= 2
+                    else image[int(run_y[r]), int(run_x0[r]):int(run_x1[r]) + 1]
+                    for r in sel_runs
+                ]
+                return np.median(np.concatenate(pix, axis=0).astype(np.float64), axis=0)
+
+            col_top = _median_rgb_runs(clean_runs[:20])
+            col_bot = _median_rgb_runs(clean_runs[-20:])
+            col_all = _median_rgb_runs(clean_runs[::max(1, len(clean_runs) // 32)])
             lab_top = _rgb_to_lab(col_top)
             lab_bot = _rgb_to_lab(col_bot)
             H_i, W_i = image.shape[:2]
@@ -395,6 +426,20 @@ def extract_atomic_reeb_graph(
             lab_top = col_top.copy()
             lab_bot = col_top.copy()
             dark_frac = 1.0
+
+        y_top_r, y_bot_r = ry[0], ry[-1]
+        ins_t = 1.0 if (has_top_zone and L > 3) else 0.0
+        ins_b = 1.0 if (has_bot_zone and L > 3) else 0.0
+        pt_t = pts[(pts[:, 1] >= y_top_r + ins_t) & (pts[:, 1] <= y_top_r + ins_t + 8.0)]
+        if len(pt_t) >= 2 and (pt_t[-1, 1] - pt_t[0, 1]) >= 1.0:
+            vx_top_8 = float(np.clip((pt_t[-1, 0] - pt_t[0, 0]) / (pt_t[-1, 1] - pt_t[0, 1]), -40.0, 40.0))
+        else:
+            vx_top_8 = float(np.clip((pts[-1, 0] - pts[0, 0]) / max(0.5, float(pts[-1, 1] - pts[0, 1])), -40.0, 40.0))
+        pt_b = pts[(pts[:, 1] <= y_bot_r - ins_b) & (pts[:, 1] >= y_bot_r - ins_b - 8.0)]
+        if len(pt_b) >= 2 and (pt_b[-1, 1] - pt_b[0, 1]) >= 1.0:
+            vx_bot_8 = float(np.clip((pt_b[-1, 0] - pt_b[0, 0]) / (pt_b[-1, 1] - pt_b[0, 1]), -40.0, 40.0))
+        else:
+            vx_bot_8 = float(np.clip((pts[-1, 0] - pts[0, 0]) / max(0.5, float(pts[-1, 1] - pts[0, 1])), -40.0, 40.0))
 
         conf_sum = float(run_conf[runs].sum())
         iz_sum = float(run_iz[runs].sum()) if run_iz is not None else float(L)
@@ -417,11 +462,15 @@ def extract_atomic_reeb_graph(
             "x_bot": float(pts[-1, 0]),
             "x_mid": float(np.median(pts[:, 0])),
             "vx_top_6": _ols_end_slope(pts, from_top=True, win_y=6.0),
+            "vx_top_8": vx_top_8,
             "vx_top_20": _ols_end_slope(pts, from_top=True, win_y=20.0),
             "vx_top_40": _ols_end_slope(pts, from_top=True, win_y=40.0),
             "vx_bot_6": _ols_end_slope(pts, from_top=False, win_y=6.0),
+            "vx_bot_8": vx_bot_8,
             "vx_bot_20": _ols_end_slope(pts, from_top=False, win_y=20.0),
             "vx_bot_40": _ols_end_slope(pts, from_top=False, win_y=40.0),
+            "ang_top_8": math.atan(vx_top_8),
+            "ang_bot_8": math.atan(vx_bot_8),
             "col_top": col_top,
             "col_bot": col_bot,
             "col_all": col_all,
@@ -445,13 +494,33 @@ def extract_atomic_reeb_graph(
             "u_top": _sample_v2_chord(pts, u_left_dn, from_bot=False),
             "u_bot": _sample_v2_chord(pts, u_right_dn, from_bot=True),
         })
+        if out_z >= 0:
+            zone_in.setdefault(out_z, []).append(a_id)
+        if in_z >= 0:
+            zone_out.setdefault(in_z, []).append(a_id)
 
     if not arcs:
         return {"empty": True, "arcs": [], "image_hw": fg.shape[:2]}
 
+    same_side_caps: list[tuple[int, int, int, int]] = []
+    for zid in range(n_zones):
+        in_list, out_list = zone_in.get(zid, []), zone_out.get(zid, [])
+        if len(in_list) == 2 and len(out_list) == 0:
+            a0, a1 = in_list[0], in_list[1]
+            if abs(arcs[a0]["x_bot"] - arcs[a1]["x_bot"]) <= 80.0 and (
+                not has_img or float(np.linalg.norm(arcs[a0]["col_bot"] - arcs[a1]["col_bot"])) <= 95.0
+            ):
+                same_side_caps.append((zid, 0, a0, a1))
+        elif len(in_list) == 0 and len(out_list) == 2:
+            b0, b1 = out_list[0], out_list[1]
+            if abs(arcs[b0]["x_top"] - arcs[b1]["x_top"]) <= 80.0 and (
+                not has_img or float(np.linalg.norm(arcs[b0]["col_top"] - arcs[b1]["col_top"])) <= 95.0
+            ):
+                same_side_caps.append((zid, 1, b0, b1))
+
     topo_order = sorted(
         range(len(arcs)),
-        key=lambda i: (arcs[i]["y_mid"], arcs[i]["y_top"], arcs[i]["x_mid"], i),
+        key=lambda i: (arcs[i]["y_top"] + arcs[i]["y_bot"], arcs[i]["y_bot"], arcs[i]["y_top"], arcs[i]["x_mid"], i),
     )
     topo_rank = [0] * len(arcs)
     for r, aid in enumerate(topo_order):
@@ -464,6 +533,7 @@ def extract_atomic_reeb_graph(
         "topo_rank": topo_rank,
         "n_zones": n_zones,
         "zone_row_runs": zone_row_runs,
+        "same_side_caps": same_side_caps,
         "run_x0": run_x0,
         "run_x1": run_x1,
         "has_inzone": has_iz,
@@ -472,28 +542,41 @@ def extract_atomic_reeb_graph(
     }
 
 
+def _v7_zone_cost_arcs(ai: dict, aj: dict, has_img: bool) -> float:
+    dy_raw = aj["y_top"] - ai["y_bot"]
+    if dy_raw < -2.0:
+        return INF
+    dy = max(1.0, dy_raw)
+    dx_raw = abs(aj["x_top"] - ai["x_bot"])
+    cd = float(np.linalg.norm(ai["col_bot"] - aj["col_top"])) if has_img else 0.0
+    dy_ext = min(dy, 6.0)
+    err_f = min(abs(aj["x_top"] - (ai["x_bot"] + ai["vx_bot_8"] * dy_ext)), dx_raw)
+    err_b = min(abs(ai["x_bot"] - (aj["x_top"] - aj["vx_top_8"] * dy_ext)), dx_raw)
+    pos_err = 0.5 * (err_f + err_b) / max(8.0, dy)
+    ang_w = 1.4 * float(np.exp(-max(0.0, dy - 6.0) / 14.0))
+    cost = ang_w * abs(ai["ang_bot_8"] - aj["ang_top_8"]) + 0.55 * min(pos_err, 6.0)
+    if has_img:
+        cost += 5.0 * cd / 255.0
+    return float(min(cost, 50.0))
+
+
 def _pair_heuristic_cost(ai: dict, aj: dict, etype: int, has_img: bool) -> float:
     dy = aj["y_top"] - ai["y_bot"]
     dx_signed = aj["x_top"] - ai["x_bot"]
     abs_dx = abs(dx_signed)
     cd = float(np.linalg.norm(ai["col_bot"] - aj["col_top"])) if has_img else 0.0
     if etype == 0:
-        dy_e = max(1.0, dy)
-        err_f = min(abs(aj["x_top"] - (ai["x_bot"] + ai["vx_bot_20"] * dy_e)), abs_dx)
-        err_b = min(abs(ai["x_bot"] - (aj["x_top"] - aj["vx_top_20"] * dy_e)), abs_dx)
-        pos_e = 0.5 * (err_f + err_b) / max(8.0, dy_e)
-        d_ang = abs(math.atan(ai["vx_bot_20"]) - math.atan(aj["vx_top_20"]))
-        return 1.2 * d_ang + 0.55 * min(pos_e, 8.0) + (5.0 * cd / 255.0 if has_img else 0.0)
+        return _v7_zone_cost_arcs(ai, aj, has_img)
     if etype == 2:
         d_ang = abs(math.atan(ai["vx_bot_20"]) - math.atan(aj["vx_top_20"]))
         sign_pen = 6.0 if (ai["vx_bot_20"] * aj["vx_top_20"] <= 0.0 or dx_signed * ai["vx_bot_20"] >= 0.0) else 0.0
-        return 0.4 * abs(dy) + 5.0 * d_ang + sign_pen + (0.08 * cd if has_img else 0.0)
+        return float(min(50.0, 0.4 * abs(dy) + 5.0 * d_ang + sign_pen + (0.08 * cd if has_img else 0.0)))
     dy_e = max(1.0, dy)
     err_f = min(abs(aj["x_top"] - (ai["x_bot"] + ai["vx_bot_20"] * dy_e)), abs_dx)
     err_b = min(abs(ai["x_bot"] - (aj["x_top"] - aj["vx_top_20"] * dy_e)), abs_dx)
     pos_e = 0.5 * (err_f + err_b) / max(12.0, dy_e)
     d_ang = abs(math.atan(ai["vx_bot_20"]) - math.atan(aj["vx_top_20"]))
-    return 0.015 * dy_e + 0.05 * abs_dx + 1.5 * d_ang + 0.8 * min(pos_e, 8.0) + (0.08 * cd if has_img else 0.0)
+    return float(min(50.0, 0.015 * dy_e + 0.05 * abs_dx + 1.5 * d_ang + 0.8 * min(pos_e, 8.0) + (0.08 * cd if has_img else 0.0)))
 
 
 def enumerate_candidate_edges(
@@ -532,11 +615,18 @@ def enumerate_candidate_edges(
                     continue
                 aj = arcs[j]
                 dy = aj["y_top"] - ai["y_bot"]
-                if dy < -2.0 or abs(aj["x_top"] - ai["x_bot"]) > max(220.0, 38.0 * max(1.0, dy)):
+                if dy < -2.0:
+                    continue
+                abs_dx = abs(aj["x_top"] - ai["x_bot"])
+                cd = float(np.linalg.norm(ai["col_bot"] - aj["col_top"])) if has_img else 0.0
+                if not (
+                    abs_dx <= max(220.0, 38.0 * max(1.0, dy))
+                    or (abs_dx <= 1600.0 and dy <= 35.0 and (not has_img or cd <= 80.0))
+                ):
                     continue
                 seen_pairs.add((i, j))
                 cand_edges.append((i, j, 0))
-                base_costs.append(_pair_heuristic_cost(ai, aj, 0, has_img))
+                base_costs.append(_v7_zone_cost_arcs(ai, aj, has_img))
 
         by_i, bx_i = ai["y_bot"], ai["x_bot"]
         gap_cands = []
@@ -677,6 +767,7 @@ def enumerate_candidate_edges(
             float(margin_out[e_idx]),
             float(rank_in[e_idx]),
             float(margin_in[e_idx]),
+            float(base_costs[e_idx]),
         )
 
     return cand_edges, X
@@ -886,6 +977,80 @@ def _zone_bridge_from_graph(graph: dict[str, Any], zid: int, p_start: np.ndarray
     return np.asarray(out_p, dtype=np.float64) if out_p else None
 
 
+def _logit(x: float) -> float:
+    xc = min(max(float(x), 1e-4), 1.0 - 1e-4)
+    return math.log(xc / (1.0 - xc))
+
+
+def _rev_parts(parts: list[np.ndarray]) -> list[np.ndarray]:
+    return [p[::-1].copy() for p in reversed(parts)]
+
+
+def _apply_same_side_caps_to_track_items(raw_tracks: list[dict[str, Any]], graph: dict[str, Any]) -> list[dict[str, Any]]:
+    caps = graph.get("same_side_caps", [])
+    if not raw_tracks or not caps:
+        return raw_tracks
+    zone_row_runs = graph.get("zone_row_runs", [])
+    run_x0 = graph.get("run_x0")
+    run_x1 = graph.get("run_x1")
+    alive = [True] * len(raw_tracks)
+    used_cap_arcs: set[int] = set()
+
+    def _find_live_by_end(aid: int, need_head: bool) -> int | None:
+        key = "head_arc" if need_head else "tail_arc"
+        matches = [idx for idx, tr in enumerate(raw_tracks) if alive[idx] and tr[key] == aid]
+        return matches[0] if len(matches) == 1 else None
+
+    for zid, is_top_cap, a0, a1 in caps:
+        if a0 == a1 or a0 in used_cap_arcs or a1 in used_cap_arcs:
+            continue
+        need_head = (is_top_cap == 1)
+        s0 = _find_live_by_end(a0, need_head=need_head)
+        s1 = _find_live_by_end(a1, need_head=need_head)
+        if s0 is None or s1 is None or s0 == s1:
+            continue
+        t0, t1 = raw_tracks[s0], raw_tracks[s1]
+        if is_top_cap == 1:
+            p0_parts = _rev_parts(t0["parts"])
+            p1_parts = [p.copy() for p in t1["parts"]]
+            new_head, new_tail = t0["tail_arc"], t1["tail_arc"]
+        else:
+            p0_parts = [p.copy() for p in t0["parts"]]
+            p1_parts = _rev_parts(t1["parts"])
+            new_head, new_tail = t0["head_arc"], t1["head_arc"]
+
+        p_end0, p_start1 = p0_parts[-1][-1], p1_parts[0][0]
+        cap_pts = []
+        if 0 <= zid < len(zone_row_runs) and zone_row_runs[zid] and run_x0 is not None and run_x1 is not None:
+            row_dict = zone_row_runs[zid]
+            y_cap = min(row_dict.keys()) if is_top_cap == 1 else max(row_dict.keys())
+            x_mid = 0.5 * (float(p_end0[0]) + float(p_start1[0]))
+            r_cap = min(row_dict[y_cap], key=lambda r: abs(0.5 * (float(run_x0[r]) + float(run_x1[r])) - x_mid))
+            cap_pts.append([min(max(x_mid, float(run_x0[r_cap])), float(run_x1[r_cap])), float(y_cap)])
+        joined_mid = np.concatenate(
+            [p0_parts[-1]] + ([np.asarray(cap_pts, dtype=np.float64)] if cap_pts else []) + [p1_parts[0]],
+            axis=0,
+        )
+        t0["parts"] = p0_parts[:-1] + [joined_mid] + p1_parts[1:]
+        t0["tot_arc"] += t1["tot_arc"] + math.hypot(float(p_start1[0] - p_end0[0]), float(p_start1[1] - p_end0[1]))
+        t0["conf_sum"] += t1["conf_sum"]
+        t0["iz_sum"] += t1["iz_sum"]
+        t0["m2_sum"] += t1["m2_sum"]
+        t0["n_px"] += t1["n_px"]
+        t0["dark_w"] += t1["dark_w"]
+        t0["wrapped_frac_num"] += t1["wrapped_frac_num"]
+        t0["edge_ps"].extend(t1["edge_ps"])
+        t0["stem_mults"].extend(t1["stem_mults"])
+        t0["aids"].extend(t1["aids"])
+        t0["head_arc"] = new_head
+        t0["tail_arc"] = new_tail
+        alive[s1] = False
+        used_cap_arcs.add(a0)
+        used_cap_arcs.add(a1)
+
+    return [tr for idx, tr in enumerate(raw_tracks) if alive[idx]]
+
+
 def solve_dag_mcf_tracks(
     graph: dict[str, Any],
     cand_edges: list[tuple[int, int, int]],
@@ -894,7 +1059,7 @@ def solve_dag_mcf_tracks(
     beta_birth: float = 2.0,
     enable_k2: bool = True,
     backend: str = "auto",
-    min_track_len: float = 100.0,
+    min_track_len: float = 80.0,
     dp_tol: float = 1.0,
 ) -> list[dict[str, Any]]:
     """Solve global DAG min-cost flow (`SimpleMinCostFlow` + `k=2` clone) and trace stitched curves."""
@@ -907,8 +1072,8 @@ def solve_dag_mcf_tracks(
     snk = 2 * n_arcs + 1
     n_nodes = 2 * n_arcs + 2
     total_supply = 2 * n_arcs
-    half_beta_m = int(round(0.5 * float(beta_birth) * 1000.0))
-    clone_pen_m = int(round(0.10 * float(beta_birth) * 1000.0))
+    birth_cost_m = int(round(float(beta_birth) * 1000.0))
+    clone_cost_m = -int(round((1.0 - 0.22) * float(beta_birth) * 1000.0))
 
     mcf_edges: list[tuple[int, int, int, int]] = []
     # Index ranges to read back flows cleanly
@@ -926,30 +1091,30 @@ def solve_dag_mcf_tracks(
         cap_end = 2 if allow_k2 else 1
 
         birth_idxs.append(len(mcf_edges))
-        mcf_edges.append((src, u_in, cap_end, half_beta_m))
+        mcf_edges.append((src, u_in, cap_end, birth_cost_m))
 
         death_idxs.append(len(mcf_edges))
-        mcf_edges.append((u_out, snk, cap_end, half_beta_m))
+        mcf_edges.append((u_out, snk, cap_end, 0))
 
-        rew = float(beta_birth) + min(12.0, max(0.5, a["arc"] / 35.0)) * (0.35 + 0.65 * a["mean_conf"])
+        rew = float(beta_birth) + 0.002 * float(beta_birth) * min(500.0, a["arc"]) * (0.35 + 0.65 * a["mean_conf"])
         prim_idxs.append(len(mcf_edges))
         mcf_edges.append((u_in, u_out, 1, -int(round(rew * 1000.0))))
 
         if allow_k2:
             clone_idxs.append(len(mcf_edges))
-            mcf_edges.append((u_in, u_out, 1, clone_pen_m))
+            mcf_edges.append((u_in, u_out, 1, clone_cost_m))
         else:
             clone_idxs.append(None)
 
+    gamma = 0.45 * float(beta_birth)
+    logit_tau = _logit(tau_edge)
     trans_items: list[tuple[int, int, int, int, float]] = []
     for e_idx, (i, j, etype) in enumerate(cand_edges):
         p = float(edge_probs[e_idx]) if e_idx < len(edge_probs) else 0.0
-        if etype != 0 and p < 0.25 * float(tau_edge):
+        if p < 0.35 * float(tau_edge):
             continue
-        if p < 0.10 * float(tau_edge):
-            continue
-        c_f = float(beta_birth) * (1.0 - p / max(1e-4, float(tau_edge)))
-        c_f = max(-0.95 * float(beta_birth), c_f)
+        c_f = float(beta_birth) - gamma * (_logit(p) - logit_tau)
+        c_f = max(-1.5 * float(beta_birth), c_f)
         mcf_idx = len(mcf_edges)
         mcf_edges.append((2 * i + 1, 2 * j, 1, int(round(c_f * 1000.0))))
         trans_items.append((mcf_idx, i, j, etype, p))
@@ -1088,8 +1253,8 @@ def solve_dag_mcf_tracks(
                 if start_pass == 0 and flows[birth_idxs[i]] > 0:
                     flows[birth_idxs[i]] -= 1
 
-    # Convert sequences into rich candidate track dicts
-    tracks_out: list[dict[str, Any]] = []
+    # Convert sequences into rich candidate track dicts + stitch U-turn same-side caps before filtering length
+    raw_tracks: list[dict[str, Any]] = []
     for seq in tracks_seq:
         parts: list[np.ndarray] = [arcs[seq[0][0]]["pts"].copy()]
         wrapped_frac_num = 0.0
@@ -1134,9 +1299,30 @@ def solve_dag_mcf_tracks(
                 else:
                     parts.append(av["pts"].copy())
 
+        raw_tracks.append({
+            "parts": parts,
+            "tot_arc": float(tot_arc),
+            "conf_sum": conf_sum,
+            "iz_sum": iz_sum,
+            "m2_sum": m2_sum,
+            "n_px": n_px,
+            "dark_w": dark_w,
+            "wrapped_frac_num": wrapped_frac_num,
+            "edge_ps": edge_ps,
+            "stem_mults": stem_mults,
+            "aids": aids,
+            "head_arc": seq[0][0],
+            "tail_arc": seq[-1][0],
+        })
+
+    raw_tracks = _apply_same_side_caps_to_track_items(raw_tracks, graph)
+
+    tracks_out: list[dict[str, Any]] = []
+    for raw_t in raw_tracks:
+        tot_arc = raw_t["tot_arc"]
         if tot_arc < min_track_len:
             continue
-        simp_parts = [_simplify_poly(p, dp_tol) for p in parts if len(p) >= 2]
+        simp_parts = [_simplify_poly(p, dp_tol) for p in raw_t["parts"] if len(p) >= 2]
         if not simp_parts:
             continue
         poly: list = []
@@ -1144,21 +1330,90 @@ def solve_dag_mcf_tracks(
             if idx_p > 0:
                 poly.append(None)
             poly.extend(arr.tolist())
+        n_px = max(1, int(raw_t["n_px"]))
+        edge_ps = raw_t["edge_ps"]
         tracks_out.append({
             "parts": simp_parts,
             "poly": poly,
             "arc": float(tot_arc),
-            "mean_conf": conf_sum / max(1, n_px),
-            "mean_in_zone": (iz_sum / max(1, n_px)) if graph["has_inzone"] else 1.0,
+            "mean_conf": raw_t["conf_sum"] / n_px,
+            "mean_in_zone": (raw_t["iz_sum"] / n_px) if graph["has_inzone"] else 1.0,
             "has_in_zone": bool(graph["has_inzone"]),
-            "mean_mult2": m2_sum / max(1, n_px),
-            "stem_mult_max": int(max(stem_mults)),
-            "stem_mult_mean": float(np.mean(stem_mults)),
-            "frac_wrapped": min(1.0, wrapped_frac_num / max(1.0, tot_arc)),
+            "mean_mult2": raw_t["m2_sum"] / n_px,
+            "stem_mult_max": int(max(raw_t["stem_mults"])),
+            "stem_mult_mean": float(np.mean(raw_t["stem_mults"])),
+            "frac_wrapped": min(1.0, raw_t["wrapped_frac_num"] / max(1.0, tot_arc)),
             "edge_prob_mean": float(np.mean(edge_ps)) if edge_ps else 1.0,
             "edge_prob_min": float(np.min(edge_ps)) if edge_ps else 1.0,
-            "body_dark_frac": dark_w / max(1.0, tot_arc),
-            "arc_ids": aids,
+            "body_dark_frac": raw_t["dark_w"] / max(1.0, tot_arc),
+            "arc_ids": raw_t["aids"],
+            "source_is_s5": 0.0,
+        })
+    return tracks_out
+
+
+def s5_chains_to_candidate_tracks(
+    chains: list[dict],
+    image: np.ndarray | None = None,
+    has_inzone: bool = False,
+    min_track_len: float = 80.0,
+    dp_tol: float = 1.0,
+) -> list[dict[str, Any]]:
+    """Convert Reeb v9 `S5` chain dicts into `WindowRanker2Round` candidate tracks."""
+    tracks_out: list[dict[str, Any]] = []
+    has_img = image is not None
+    if has_img:
+        H_i, W_i = image.shape[:2]
+    for ch in chains:
+        raw_parts = [np.asarray(p, dtype=np.float64) for p in ch.get("parts", []) if len(p) >= 2]
+        if not raw_parts:
+            continue
+        tot_arc = float(ch.get("arc", sum(_arc_length(p) for p in raw_parts)))
+        if tot_arc < min_track_len:
+            continue
+        simp_parts = [_simplify_poly(p, dp_tol) for p in raw_parts if len(p) >= 2]
+        if not simp_parts:
+            continue
+
+        wrap_len = 0.0
+        for p in simp_parts:
+            if len(p) >= 2:
+                diffs = np.abs(np.diff(p, axis=0))
+                wrap_mask = (diffs[:, 0] >= 140.0) & (diffs[:, 1] <= 35.0)
+                if np.any(wrap_mask):
+                    wrap_len += float(diffs[wrap_mask, 0].sum())
+
+        if has_img:
+            all_pts = np.concatenate(simp_parts, axis=0)
+            sel = all_pts[::max(1, len(all_pts) // 24)]
+            ys = np.clip(np.rint(sel[:, 1]).astype(np.int32), 0, H_i - 1)
+            xs = np.clip(np.rint(sel[:, 0]).astype(np.int32), 0, W_i - 1)
+            dark_frac = float((image[ys, xs].min(axis=1) < 200).mean())
+        else:
+            dark_frac = 1.0
+
+        poly: list = []
+        for idx_p, arr in enumerate(simp_parts):
+            if idx_p > 0:
+                poly.append(None)
+            poly.extend(arr.tolist())
+
+        tracks_out.append({
+            "parts": simp_parts,
+            "poly": poly,
+            "arc": float(tot_arc),
+            "mean_conf": float(ch.get("orig_mean_conf", 1.0)),
+            "mean_in_zone": float(ch.get("mean_in_zone", 1.0)) if has_inzone else 1.0,
+            "has_in_zone": bool(has_inzone),
+            "mean_mult2": float(ch.get("mean_mult2", 0.0)),
+            "stem_mult_max": 1,
+            "stem_mult_mean": 1.0,
+            "frac_wrapped": min(1.0, wrap_len / max(1.0, tot_arc)),
+            "edge_prob_mean": 0.85,
+            "edge_prob_min": 0.70,
+            "body_dark_frac": dark_frac,
+            "arc_ids": list(ch.get("arc_ids", [])),
+            "source_is_s5": 1.0,
         })
     return tracks_out
 
@@ -1194,6 +1449,7 @@ def _window_piece_base_features(
         float(tr["edge_prob_mean"]),
         float(tr["edge_prob_min"]),
         float(tr["body_dark_frac"]),
+        float(tr.get("source_is_s5", 0.0)),
     ], dtype=np.float32)
 
 
@@ -1335,9 +1591,10 @@ def _build_r2_features_for_window(cands_ordered: list[dict[str, Any]], r1_scores
             best_prev_m2,
             top_iz - float(cand["mean_in_zone"]),
         ], dtype=np.float32)
-        prev_pts.append(cand["pts_sampled"])
-        prev_tree = cKDTree(np.concatenate(prev_pts, axis=0), balanced_tree=False, compact_nodes=False)
-        best_prev_m2 = max(best_prev_m2, float(cand["mean_mult2"]))
+        if rank == 0 or (s_r1 >= 0.30 and (f4 < 0.78 or best_prev_m2 >= 0.35)):
+            prev_pts.append(cand["pts_sampled"])
+            prev_tree = cKDTree(np.concatenate(prev_pts, axis=0), balanced_tree=False, compact_nodes=False)
+            best_prev_m2 = max(best_prev_m2, float(cand["mean_mult2"]))
     return X_r2
 
 
@@ -1412,6 +1669,8 @@ class WindowRanker2Round:
             order = sorted(range(m), key=lambda idx: -float(scores_w[idx]))
             cands_ord = [wr["cands"][idx] for idx in order]
             scores_ord = scores_w[order]
+            for idx_ord, cand_ord in enumerate(cands_ord):
+                cand_ord["oof_r1"] = float(scores_ord[idx_ord])
             wr["_ord_cands"] = cands_ord
             X2_w = _build_r2_features_for_window(cands_ord, scores_ord)
             X2_blocks.append(X2_w)
@@ -1466,7 +1725,9 @@ class WindowRanker2Round:
         self,
         tracks: list[dict[str, Any]],
         img_w: int,
-        tau_win: float = 0.40,
+        tau_win: float = 0.36,
+        tau_first: float | None = None,
+        alpha_pq: float = 0.0,
         round_decimals: int | None = 0,
     ) -> list:
         win_cands = extract_window_candidates(tracks, img_w=img_w)
@@ -1474,6 +1735,7 @@ class WindowRanker2Round:
             return []
 
         kept_by_win: dict[int, list[list[np.ndarray]]] = {}
+        first_thr = float(tau_win if tau_first is None else tau_first)
         for k in sorted(win_cands.keys()):
             cands = win_cands[k]
             X1 = np.vstack([c["feat_r1"] for c in cands]).astype(np.float32)
@@ -1484,13 +1746,27 @@ class WindowRanker2Round:
             )
             order = sorted(range(len(cands)), key=lambda idx: -float(r1_scores[idx]))
             cands_ord = [cands[idx] for idx in order]
-            X2 = _build_r2_features_for_window(cands_ord, r1_scores[order])
+            scores_ord = r1_scores[order]
+            X2 = _build_r2_features_for_window(cands_ord, scores_ord)
             r2_scores = (
                 np.mean([self._predict_reg(m, X2) for m in self.r2_models], axis=0)
                 if self.r2_models
                 else np.ones(len(cands_ord), dtype=np.float32)
             )
-            sel_pcs = [cands_ord[i]["parts"] for i in range(len(cands_ord)) if float(r2_scores[i]) >= float(tau_win)]
+            sel_pcs: list[list[np.ndarray]] = []
+            sum_sel_r2 = 0.0
+            est_gt = max(1.0, float(sum(1 for s in scores_ord if float(s) >= 0.45)))
+            for i_c in range(len(cands_ord)):
+                sc2 = float(r2_scores[i_c])
+                n_sel = len(sel_pcs)
+                if n_sel == 0:
+                    ok = sc2 >= first_thr
+                else:
+                    hurdle = max(float(tau_win), float(alpha_pq) * (sum_sel_r2 / (est_gt + float(n_sel))))
+                    ok = sc2 >= hurdle
+                if ok:
+                    sel_pcs.append(cands_ord[i_c]["parts"])
+                    sum_sel_r2 += sc2
             if sel_pcs:
                 kept_by_win[k] = sel_pcs
 
