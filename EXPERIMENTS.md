@@ -27,6 +27,7 @@ Tags follow `SOLAR_KNOWHOW.md`:
 | 2026-12-03 | Phase 3d `v2 convnext_tiny` `center_10` (`D2_v2_c10_c4b`) | `scripts/kaggle_phase3d_v2_ensemble_dev280.py` | `dev280` `[b12-dev280-nested]` | `train_curves_b12.csv` / `curve_pq` | **`0.7313`** | **`+0.0202` vs `D0` (`P=1.0000`)**, `pairs/w 3.15->3.27`, `missed/w 1.40->1.27` |
 | 2026-12-03 | Phase 3d `D2_v2_c10_c4b` Public LB Submission | `scripts/kaggle_sub_phase3d_v1v2_c4b.py` | `Public LB` (`1,000` test wells) | `submission.csv.zip` / `curve_pq` | **`0.7146`** | **`+0.0106` vs `0.7040`** (`SubmissionStatus.COMPLETE` `22:01 UTC`, L4 resume); `-0.0167` vs `0.7313` CV reflects single-head `conf=0.68` edge sensitivity (`0.7313 -> 0.7079 @0.74`) |
 | 2026-12-03 | Phase 4a v2 PNG (`P4_3_mcf_k2_rank2r` / `P4_0_s5_ref`) | `scripts/kaggle_phase4a_b11_lgbm_mcf_png.py` | `dev60` `[b12-oracle]` / `unseen150` `[b12-oracle-unseen150]` | `train_curves_b12.csv` / `curve_pq` | `0.8470` / `0.8466` | `b11` (`n=160`) 5-fold OOF `LightGBM` (`AUC=0.9517`); `k=2` dup `+0.0146`/`+0.0060` (`P=1.0`); 2R Ranker `+0.0522`/`+0.0473` (`P=1.0`, `spur/w->0.18`); found MCF break-even offset bug |
+| 2026-12-04 | Phase 4a.2 PNG (`P4_4_union_rank2r` / `P4_3_s5_rank2r`) | `scripts/kaggle_phase4a_b11_lgbm_mcf_png.py` | `dev60` `[b12-oracle]` / `unseen150` `[b12-oracle-unseen150]` | `train_curves_b12.csv` / `curve_pq` | **`0.8750`** / **`0.8835`** | `Union(MCF_k2, S5) + 2R Ranker` **`+0.0243` / `+0.0193`** vs `S5` (`P=1.0000`) & **`+0.0072` (`P=0.9891`) / `+0.0041` (`P=0.9787`)** vs `P4_3_s5_rank2r` (`0.8678` / `0.8795`) |
 
 
 ## Real `[b12-oracle]` Day 1-2 Audit (`n=60` wells of `415`, `train_curves_b12.csv`)
@@ -578,6 +579,25 @@ Run: `adamppal/rogii-phase4a-b11-lgbm-mcf-png` v2 (`36.3 min`, Kaggle 4-vCPU CPU
   1. **Both core Phase 4 modules validated at `P = 1.0000`:** `k=2` shared-stem duplication adds `+0.0146` / `+0.0060` (`pairs/w: 2.87->3.00` & `2.98->3.05`), and the 2-Round Window Ranker adds `+0.0522` / `+0.0473` while cutting `spurious/w` `~10.7x` (`1.92 -> 0.18`, `4.5x` lower than `P4_0_s5_ref`'s `0.81`).
   2. **MCF transition break-even offset bug (`solve_dag_mcf_tracks`):** Setting `birth = +0.5*beta` and `death = +0.5*beta` (`die(i) + birth(j) = +beta`) alongside `c_f = beta * (1 - p / tau_edge)` made transitioning strictly cheaper than ending/starting all the way down to `p = 0.10 * tau_edge = 0.035`, causing MCF to stitch unrelated arcs with `p ~ 0.04` and steal junctions (`pairs/w` dropped `3.40 -> 2.98`).
   3. **Short inter-crossing bridge deletion & `same_side_caps` / `prev_tree` cleanup:** `extract_atomic_reeb_graph` filtered out `2..11 px` junction-connected bridge arcs (`min_arc_len=12`), sampled junction-widened RGB without insetting, omitted U-turn `same_side_caps`, and `_build_r2_features_for_window` added rejected fragments into `prev_tree`. Fixed in `Phase 4a.2`.
+
+
+## Phase 4a.2 — Calibrated MCF (`k=2`) + `Union(MCF_k2, S5)` 2-Round Ranker on PNGs (`adamppal/rogii-phase4a-b11-lgbm-mcf-png` v4)
+
+Run: `adamppal/rogii-phase4a-b11-lgbm-mcf-png` v4 (`87.0 min`, Kaggle CPU, `0 GPU quota`, `n_b11_train=160`, `gbdt_backend=lightgbm`, `mcf_backend=scipy.HiGHS`, `1,927,131` candidate edges / `465,721` positives, `edge_oof_auc=0.9359`, `tau_edge_oof=0.35`, `S5=(0.18, 0.36, 0.00)` -> `b11 OOF PQ=0.8720`, `Union=(0.18, 0.36, 0.00)` -> **`b11 OOF PQ=0.8811`** [`+0.0091`], unmodified official `metric.py` compiled with `libmetric_native.so`, `10,000x` paired bootstrap, `seed=2026`). Sources: [phase4a_b11_lgbm_mcf_png_report.txt](file:///Users/adampipal/rogii/work/kaggle_out/rogii-phase4a-b11-lgbm-mcf-png/phase4a_b11_lgbm_mcf_png_report.txt), [phase4a_b11_lgbm_mcf_png_summary.json](file:///Users/adampipal/rogii/work/kaggle_out/rogii-phase4a-b11-lgbm-mcf-png/phase4a_b11_lgbm_mcf_png_summary.json), [rogii-phase4a-b11-lgbm-mcf-png.log](file:///Users/adampipal/rogii/work/kaggle_out/rogii-phase4a-b11-lgbm-mcf-png/rogii-phase4a-b11_lgbm_mcf_png.log).
+
+| Stage | `dev60` `[b12-oracle]` (`95% CI`) | `pairs/m/s` (`dev60`) | `unseen150` `[b12-oracle-unseen150]` (`95% CI`) | `pairs/m/s` (`unseen150`) | Delta vs `P4_0_s5_ref` (`dev60` / `unseen150`, `P`) |
+|---|---|---:|---|---:|---|
+| `P4_0_s5_ref` | `0.8507` `[0.7985, 0.8991]` | `3.38 / 0.88 / 0.95` | `0.8642` `[0.8329, 0.8934]` | `3.40 / 0.95 / 0.81` | ref (`med_nc=4.0 / 4.0`, `med_ms=4082 / 3102`) |
+| `P4_1_mcf_k1` | `0.7611` `[0.6856, 0.8331]` | `2.91 / 1.35 / 3.24` | `0.7704` `[0.7273, 0.8119]` | `2.98 / 1.37 / 2.82` | `-0.0897` (`P=0.0000`) / `-0.0938` (`P=0.0000`) |
+| `P4_2_mcf_k2` | `0.7722` `[0.6975, 0.8419]` | `3.07 / 1.19 / 3.19` | `0.7803` `[0.7366, 0.8216]` | `3.11 / 1.24 / 2.82` | `+0.0111` (`P=1.0000`) / `+0.0099` (`P=1.0000`) vs `k=1` |
+| `P4_3_s5_rank2r` | `0.8678` `[0.8200, 0.9129]` | `3.16 / 1.10 / 0.20` | `0.8795` `[0.8505, 0.9064]` | `3.23 / 1.12 / 0.16` | **`+0.0171`** (`P=1.0000`) / **`+0.0152`** (`P=1.0000`) |
+| **`P4_4_union_rank2r`** | **`0.8750`** `[0.8305, 0.9168]` | **`3.21 / 1.05 / 0.20`** | **`0.8835`** `[0.8561, 0.9089]` | **`3.32 / 1.03 / 0.20`** | **`+0.0243`** (`P=1.0000`) / **`+0.0193`** (`P=1.0000`) |
+
+- **Orthogonal `Union` vs `S5_Rank2R` (`P4_4_union_rank2r vs P4_3_s5_rank2r`):**
+  - `dev60` `[b12-oracle]`: `0.8678 -> 0.8750`, **`delta = +0.0072`** (`SE=0.0032`, `CI=[+0.0011, +0.0136]`, **`P = 0.9891`**, `pairs/w: 3.16 -> 3.21`).
+  - `unseen150` `[b12-oracle-unseen150]`: `0.8795 -> 0.8835`, **`delta = +0.0041`** (`SE=0.0020`, `CI=[+0.0001, +0.0080]`, **`P = 0.9787`**, `pairs/w: 3.23 -> 3.32`).
+  - Clears keep threshold (`>= +0.0020 & P > 0.95`) on BOTH splits cleanly, cutting `spur/w` from `0.95 / 0.81` (`S5`) down to **`0.20 / 0.20`** while `Union` (`MCF_k2 + S5`) recovers `pairs/w` (`+0.05..+0.09` over `S5_Rank2R`) ready for **Phase 4b** on `prob2x` (`v2` 10-channel + `v1`)!
+
 
 
 
