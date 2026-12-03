@@ -1,0 +1,1517 @@
+"""Phase 4: Non-Destructive Reeb Graph -> 5-Fold OOF GBDT Linker -> `SimpleMinCostFlow` (`k=2`) -> 2-Round Window Ranker."""
+from __future__ import annotations
+
+from collections import deque
+import heapq
+import math
+from typing import Any
+
+import cv2
+import numpy as np
+from scipy.optimize import linear_sum_assignment
+from scipy.spatial import cKDTree
+from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
+from sklearn.model_selection import GroupKFold
+
+from src.curve_pq import (
+    MIN_LEN,
+    PAIR_F_MIN,
+    STEP,
+    TAU,
+    WINDOW,
+    _Parts,
+    _Sampled,
+    _assign,
+    _pair_f,
+    _parse_curves,
+    _parse_zone,
+    _prepare_sampled,
+    _sample_curve,
+)
+from src.reeb_v9_fast import (
+    INF,
+    REF_CONF,
+    SEL_HI,
+    SEL_LO,
+    _arc_length,
+    _build_overlap_dag_guarded,
+    _build_zones_and_chains,
+    _compute_all_run_centroids,
+    _extract_runs,
+    _parts_median_rgb,
+    _simplify_poly,
+    _slice_parts_y,
+    carve_valley_prob_u8,
+    hysteresis_mask,
+    pack_window_pieces_to_slots,
+    slice_curves_by_window,
+    split_bimodal_runs_fast,
+)
+
+cv2.setNumThreads(1)
+
+EDGE_FEATURE_NAMES: tuple[str, ...] = (
+    "edge_type_zone",
+    "edge_type_gap",
+    "edge_type_wrap",
+    "dy",
+    "dx_signed",
+    "abs_dx",
+    "chord_dist",
+    "arc_i",
+    "arc_j",
+    "arc_min",
+    "stem_mult_i",
+    "stem_mult_j",
+    "mean_conf_i",
+    "mean_conf_j",
+    "err_clamp_6",
+    "err_full_6",
+    "err_full_20",
+    "err_full_40",
+    "d_ang_6",
+    "d_ang_20",
+    "d_ang_40",
+    "rgb_dist",
+    "lab_de",
+    "d_width",
+    "wrap_slope_prod",
+    "wrap_sign_inv",
+    "bridge_prob_mean",
+    "bridge_prob_min",
+    "bridge_valley_max",
+    "bridge_dark_ink_frac",
+    "u_chord_cos",
+    "rank_out_i",
+    "margin_out_i",
+    "rank_in_j",
+    "margin_in_j",
+)
+
+R1_FEATURE_NAMES: tuple[str, ...] = (
+    "win_arc",
+    "curve_total_arc",
+    "arc_ratio_win",
+    "mean_conf",
+    "mean_in_zone",
+    "has_in_zone",
+    "mean_mult2",
+    "stem_mult_max",
+    "stem_mult_mean",
+    "n_parts_in_win",
+    "y_span",
+    "x_span",
+    "tortuosity",
+    "frac_wrapped",
+    "x_center_norm",
+    "edge_prob_mean",
+    "edge_prob_min",
+    "body_dark_frac",
+)
+
+R2_FEATURE_NAMES: tuple[str, ...] = R1_FEATURE_NAMES + (
+    "r1_score",
+    "rank_in_win",
+    "n_cands_in_win",
+    "r1_gap_to_top",
+    "r1_gap_to_prev",
+    "frac_within_2px_prev",
+    "frac_within_4px_prev",
+    "novel_arc_4px",
+    "prev_best_mult2",
+    "in_zone_diff_from_top",
+)
+
+
+def _try_make_lgbm_classifier(seed: int, n_samples: int = 1000):
+    min_child = min(20, max(2, int(n_samples) // 12))
+    try:
+        from lightgbm import LGBMClassifier
+
+        return LGBMClassifier(
+            n_estimators=260,
+            learning_rate=0.05,
+            num_leaves=31,
+            min_child_samples=min_child,
+            subsample=0.85,
+            subsample_freq=1,
+            colsample_bytree=0.85,
+            random_state=seed,
+            n_jobs=1,
+            verbose=-1,
+        )
+    except Exception:
+        return HistGradientBoostingClassifier(
+            max_iter=240,
+            learning_rate=0.06,
+            max_leaf_nodes=31,
+            min_samples_leaf=min_child,
+            random_state=seed,
+        )
+
+
+def _try_make_lgbm_regressor(seed: int, n_samples: int = 1000):
+    min_child = min(20, max(2, int(n_samples) // 12))
+    try:
+        from lightgbm import LGBMRegressor
+
+        return LGBMRegressor(
+            n_estimators=260,
+            learning_rate=0.05,
+            num_leaves=31,
+            min_child_samples=min_child,
+            subsample=0.85,
+            subsample_freq=1,
+            colsample_bytree=0.85,
+            random_state=seed,
+            n_jobs=1,
+            verbose=-1,
+        )
+    except Exception:
+        return HistGradientBoostingRegressor(
+            max_iter=240,
+            learning_rate=0.06,
+            max_leaf_nodes=31,
+            min_samples_leaf=min_child,
+            random_state=seed,
+        )
+
+
+def _ols_end_slope(pts: np.ndarray, from_top: bool, win_y: float, max_pts: int = 64) -> float:
+    if len(pts) < 2:
+        return 0.0
+    pts_c = pts[2:-2] if len(pts) >= 12 else pts
+    if from_top:
+        sub = pts_c[pts_c[:, 1] <= pts_c[0, 1] + win_y]
+        if len(sub) < 2:
+            sub = pts_c[:min(max_pts, len(pts_c))]
+        elif len(sub) > max_pts:
+            sub = sub[:max_pts]
+    else:
+        sub = pts_c[pts_c[:, 1] >= pts_c[-1, 1] - win_y]
+        if len(sub) < 2:
+            sub = pts_c[-min(max_pts, len(pts_c)):]
+        elif len(sub) > max_pts:
+            sub = sub[-max_pts:]
+    yr, xr = sub[:, 1].astype(np.float64), sub[:, 0].astype(np.float64)
+    if float(yr.max() - yr.min()) < 1.5 or len(sub) < 3:
+        return float(np.clip((xr[-1] - xr[0]) / max(0.5, float(yr[-1] - yr[0])), -40.0, 40.0))
+    ym, xm = float(yr.mean()), float(xr.mean())
+    vy = yr - ym
+    return float(np.clip(np.dot(vy, xr - xm) / max(1e-6, float(np.dot(vy, vy))), -40.0, 40.0))
+
+
+def _rgb_to_lab(rgb: np.ndarray) -> np.ndarray:
+    arr = np.clip(np.rint(rgb), 0, 255).astype(np.uint8).reshape(1, 1, 3)
+    return cv2.cvtColor(arr, cv2.COLOR_RGB2Lab).reshape(3).astype(np.float64)
+
+
+def _sample_v2_chord(pts: np.ndarray, u_dn: np.ndarray | None, from_bot: bool) -> np.ndarray:
+    if u_dn is None or len(pts) == 0:
+        return np.zeros(2, dtype=np.float64)
+    H, W = u_dn.shape[:2]
+    sel = pts[-min(5, len(pts)):] if from_bot else pts[:min(5, len(pts))]
+    ys = np.clip(np.rint(sel[:, 1]).astype(np.int32), 0, H - 1)
+    xs = np.clip(np.rint(sel[:, 0]).astype(np.int32), 0, W - 1)
+    v = np.mean(u_dn[ys, xs].astype(np.float64), axis=0)
+    norm = float(np.hypot(v[0], v[1]))
+    return (v / norm) if norm > 1e-6 else np.zeros(2, dtype=np.float64)
+
+
+def extract_atomic_reeb_graph(
+    fg: np.ndarray,
+    image: np.ndarray | None = None,
+    prob_u8: np.ndarray | None = None,
+    split_prob_u8: np.ndarray | None = None,
+    valley_u8: np.ndarray | None = None,
+    in_zone_u8: np.ndarray | None = None,
+    mult2_u8: np.ndarray | None = None,
+    u_left_dn: np.ndarray | None = None,
+    u_right_dn: np.ndarray | None = None,
+    min_prom: float = 0.08,
+    min_peak_p: float = 0.48,
+    max_valley_p: float = 0.86,
+    min_arc_len: float = 12.0,
+) -> dict[str, Any]:
+    """Extract non-destructive atomic Reeb arcs with shared-stem multiplicity & rich geometry."""
+    run_y, run_x0, run_x1, row_ptr, y_min, H_sub = _extract_runs(fg)
+    if len(run_y) < 4:
+        return {"empty": True, "arcs": [], "image_hw": fg.shape[:2]}
+
+    split_side, valley_x = None, None
+    p_split_src = split_prob_u8 if split_prob_u8 is not None else prob_u8
+    if p_split_src is not None:
+        run_y, run_x0, run_x1, row_ptr, split_side, valley_x = split_bimodal_runs_fast(
+            run_y,
+            run_x0,
+            run_x1,
+            row_ptr,
+            y_min,
+            H_sub,
+            p_split_src,
+            min_prom=min_prom,
+            min_peak_p=min_peak_p,
+            max_valley_p=max_valley_p,
+        )
+
+    n_runs = len(run_y)
+    if n_runs < 4:
+        return {"empty": True, "arcs": [], "image_hw": fg.shape[:2]}
+
+    run_xc, sample_x = _compute_all_run_centroids(run_y, run_x0, run_x1, prob_u8, use_prob_centroid=True)
+    run_conf = prob_u8[run_y, sample_x].astype(np.float64) / 255.0 if prob_u8 is not None else np.ones(n_runs, dtype=np.float64)
+    run_iz = in_zone_u8[run_y, sample_x].astype(np.float64) / 255.0 if in_zone_u8 is not None else None
+    run_m2 = mult2_u8[run_y, sample_x].astype(np.float64) / 255.0 if mult2_u8 is not None else None
+    run_val = valley_u8[run_y, sample_x].astype(np.float64) / 255.0 if valley_u8 is not None else None
+
+    in_edges, out_edges, in_deg, out_deg, eu_arr, ev_arr = _build_overlap_dag_guarded(
+        run_x0, run_x1, row_ptr, H_sub, split_side=split_side, valley_x=valley_x, valley_guard_dx=3.0
+    )
+    is_junc = (in_deg > 1) | (out_deg > 1)
+    visited_init = np.zeros(n_runs, dtype=bool)
+    for r0 in range(n_runs):
+        if is_junc[r0] or visited_init[r0] or (in_deg[r0] == 1 and not is_junc[in_edges[r0][0]]):
+            continue
+        chain, cur = [], r0
+        while True:
+            visited_init[cur] = True
+            chain.append(cur)
+            if out_deg[cur] != 1:
+                break
+            nxt = out_edges[cur][0]
+            if is_junc[nxt] or visited_init[nxt]:
+                break
+            cur = nxt
+        top_junc = (in_deg[chain[0]] == 1) and is_junc[in_edges[chain[0]][0]]
+        bot_junc = (out_deg[chain[-1]] == 1) and is_junc[out_edges[chain[-1]][0]]
+        if top_junc and bot_junc and len(chain) <= 6:
+            is_junc[chain] = True
+        elif (top_junc or bot_junc) and (in_deg[chain[0]] == 0 or out_deg[chain[-1]] == 0) and len(chain) <= 3:
+            is_junc[chain] = True
+
+    j_nodes, zone_of, n_zones, chains_runs, c_in_z, c_out_z, z_in, z_out = _build_zones_and_chains(
+        is_junc, n_runs, in_edges, out_edges, in_deg, out_deg, eu_arr, ev_arr
+    )
+
+    # IMPORTANT: Compute topological multiplicity WITHOUT dissolving shared stems into `is_junc`.
+    topo_mult = [1] * len(chains_runs)
+    if n_zones > 1:
+        z_ymin = np.full(n_zones, 1 << 30, dtype=np.int32)
+        z_ymax = np.full(n_zones, -1, dtype=np.int32)
+        for r_id in j_nodes.tolist():
+            z, y_val = int(zone_of[r_id]), int(run_y[r_id])
+            if y_val < z_ymin[z]:
+                z_ymin[z] = y_val
+            if y_val > z_ymax[z]:
+                z_ymax[z] = y_val
+        f_in = [len(z_in[z]) for z in range(n_zones)]
+        f_out = [len(z_out[z]) for z in range(n_zones)]
+        for z_src in sorted(range(n_zones), key=lambda z: int(z_ymin[z])):
+            while f_in[z_src] > f_out[z_src]:
+                q, best_path, visited_z = deque([(z_src, 0, [])]), None, {z_src}
+                while q:
+                    z_cur, hops, path = q.popleft()
+                    if hops >= 8:
+                        continue
+                    for cid in z_out[z_cur]:
+                        if topo_mult[cid] >= 4 or len(chains_runs[cid]) > 1400:
+                            continue
+                        z_nxt = c_out_z[cid]
+                        if z_nxt < 0 or z_nxt in visited_z or int(z_ymax[z_nxt]) - int(z_ymin[z_src]) > 1800:
+                            continue
+                        new_path = path + [cid]
+                        if f_out[z_nxt] > f_in[z_nxt]:
+                            best_path = (z_nxt, new_path)
+                            break
+                        visited_z.add(z_nxt)
+                        q.append((z_nxt, hops + 1, new_path))
+                    if best_path is not None:
+                        break
+                if best_path is None:
+                    break
+                z_dst, path_cids = best_path
+                for cid in path_cids:
+                    topo_mult[cid] += 1
+                f_out[z_src] += 1
+                f_in[z_dst] += 1
+
+    zone_row_runs: list[dict[int, list[int]]] = [{} for _ in range(n_zones)]
+    for r_id in j_nodes.tolist():
+        zone_row_runs[int(zone_of[r_id])].setdefault(int(run_y[r_id]), []).append(r_id)
+
+    has_img = image is not None
+    has_iz = in_zone_u8 is not None
+    vert_w_max = 8.0 if prob_u8 is not None else 6.0
+    arcs: list[dict[str, Any]] = []
+    cid_to_aid: dict[int, int] = {}
+
+    for cid, runs in enumerate(chains_runs):
+        L = len(runs)
+        ry = run_y[runs].astype(np.float64)
+        rx0 = run_x0[runs].astype(np.float64)
+        rx1 = run_x1[runs].astype(np.float64)
+        rxm = run_xc[runs]
+        rw = rx1 - rx0
+
+        if bool((rw <= vert_w_max).all()):
+            pts = np.column_stack([rxm, ry])
+        else:
+            pts_list = []
+            for k in range(L):
+                xm_prev = rxm[k - 1] if k > 0 else rxm[0]
+                xm_next = rxm[k + 1] if k + 1 < L else rxm[-1]
+                if rw[k] <= vert_w_max or (rw[k] <= 18.0 and abs(xm_next - xm_prev) <= 4.0):
+                    pts_list.append([rxm[k], ry[k]])
+                elif xm_prev <= xm_next:
+                    pts_list.extend([[rx0[k], ry[k]], [rx1[k], ry[k]]])
+                else:
+                    pts_list.extend([[rx1[k], ry[k]], [rx0[k], ry[k]]])
+            pts = np.asarray(pts_list, dtype=np.float64)
+
+        arc_len = _arc_length(pts)
+        if arc_len < min_arc_len:
+            continue
+
+        in_z, out_z = c_in_z[cid], c_out_z[cid]
+        if has_img:
+            col_top = _parts_median_rgb(pts, image, from_top=True)
+            col_bot = _parts_median_rgb(pts, image, from_top=False)
+            col_all = _parts_median_rgb(pts, image, from_top=None)
+            lab_top = _rgb_to_lab(col_top)
+            lab_bot = _rgb_to_lab(col_bot)
+            H_i, W_i = image.shape[:2]
+            sel_s = pts[::max(1, len(pts) // 24)]
+            ys_s = np.clip(np.rint(sel_s[:, 1]).astype(np.int32), 0, H_i - 1)
+            xs_s = np.clip(np.rint(sel_s[:, 0]).astype(np.int32), 0, W_i - 1)
+            dark_frac = float((image[ys_s, xs_s].min(axis=1) < 200).mean())
+        else:
+            col_top = np.zeros(3, dtype=np.float64)
+            col_bot = col_top.copy()
+            col_all = col_top.copy()
+            lab_top = col_top.copy()
+            lab_bot = col_top.copy()
+            dark_frac = 1.0
+
+        conf_sum = float(run_conf[runs].sum())
+        iz_sum = float(run_iz[runs].sum()) if run_iz is not None else float(L)
+        m2_sum = float(run_m2[runs].sum()) if run_m2 is not None else 0.0
+        val_sum = float(run_val[runs].sum()) if run_val is not None else 0.0
+        mean_m2 = m2_sum / max(1, L)
+        t_mult = int(topo_mult[cid])
+        s_mult = max(t_mult, 2 if mean_m2 >= 0.30 else 1)
+
+        a_id = len(arcs)
+        cid_to_aid[cid] = a_id
+        arcs.append({
+            "arc_id": a_id,
+            "pts": pts,
+            "arc": arc_len,
+            "y_top": float(pts[0, 1]),
+            "y_bot": float(pts[-1, 1]),
+            "y_mid": 0.5 * float(pts[0, 1] + pts[-1, 1]),
+            "x_top": float(pts[0, 0]),
+            "x_bot": float(pts[-1, 0]),
+            "x_mid": float(np.median(pts[:, 0])),
+            "vx_top_6": _ols_end_slope(pts, from_top=True, win_y=6.0),
+            "vx_top_20": _ols_end_slope(pts, from_top=True, win_y=20.0),
+            "vx_top_40": _ols_end_slope(pts, from_top=True, win_y=40.0),
+            "vx_bot_6": _ols_end_slope(pts, from_top=False, win_y=6.0),
+            "vx_bot_20": _ols_end_slope(pts, from_top=False, win_y=20.0),
+            "vx_bot_40": _ols_end_slope(pts, from_top=False, win_y=40.0),
+            "col_top": col_top,
+            "col_bot": col_bot,
+            "col_all": col_all,
+            "lab_top": lab_top,
+            "lab_bot": lab_bot,
+            "med_w": float(np.median(rw) + 1.0),
+            "conf_sum": conf_sum,
+            "iz_sum": iz_sum,
+            "m2_sum": m2_sum,
+            "n_px": L,
+            "mean_conf": conf_sum / max(1, L),
+            "mean_in_zone": (iz_sum / max(1, L)) if has_iz else 1.0,
+            "has_in_zone": has_iz,
+            "mean_mult2": mean_m2,
+            "mean_valley": val_sum / max(1, L),
+            "dark_frac": dark_frac,
+            "topo_mult": t_mult,
+            "stem_mult": s_mult,
+            "in_z": in_z,
+            "out_z": out_z,
+            "u_top": _sample_v2_chord(pts, u_left_dn, from_bot=False),
+            "u_bot": _sample_v2_chord(pts, u_right_dn, from_bot=True),
+        })
+
+    if not arcs:
+        return {"empty": True, "arcs": [], "image_hw": fg.shape[:2]}
+
+    topo_order = sorted(
+        range(len(arcs)),
+        key=lambda i: (arcs[i]["y_mid"], arcs[i]["y_top"], arcs[i]["x_mid"], i),
+    )
+    topo_rank = [0] * len(arcs)
+    for r, aid in enumerate(topo_order):
+        topo_rank[aid] = r
+
+    return {
+        "empty": False,
+        "arcs": arcs,
+        "topo_order": topo_order,
+        "topo_rank": topo_rank,
+        "n_zones": n_zones,
+        "zone_row_runs": zone_row_runs,
+        "run_x0": run_x0,
+        "run_x1": run_x1,
+        "has_inzone": has_iz,
+        "has_img": has_img,
+        "image_hw": fg.shape[:2],
+    }
+
+
+def _pair_heuristic_cost(ai: dict, aj: dict, etype: int, has_img: bool) -> float:
+    dy = aj["y_top"] - ai["y_bot"]
+    dx_signed = aj["x_top"] - ai["x_bot"]
+    abs_dx = abs(dx_signed)
+    cd = float(np.linalg.norm(ai["col_bot"] - aj["col_top"])) if has_img else 0.0
+    if etype == 0:
+        dy_e = max(1.0, dy)
+        err_f = min(abs(aj["x_top"] - (ai["x_bot"] + ai["vx_bot_20"] * dy_e)), abs_dx)
+        err_b = min(abs(ai["x_bot"] - (aj["x_top"] - aj["vx_top_20"] * dy_e)), abs_dx)
+        pos_e = 0.5 * (err_f + err_b) / max(8.0, dy_e)
+        d_ang = abs(math.atan(ai["vx_bot_20"]) - math.atan(aj["vx_top_20"]))
+        return 1.2 * d_ang + 0.55 * min(pos_e, 8.0) + (5.0 * cd / 255.0 if has_img else 0.0)
+    if etype == 2:
+        d_ang = abs(math.atan(ai["vx_bot_20"]) - math.atan(aj["vx_top_20"]))
+        sign_pen = 6.0 if (ai["vx_bot_20"] * aj["vx_top_20"] <= 0.0 or dx_signed * ai["vx_bot_20"] >= 0.0) else 0.0
+        return 0.4 * abs(dy) + 5.0 * d_ang + sign_pen + (0.08 * cd if has_img else 0.0)
+    dy_e = max(1.0, dy)
+    err_f = min(abs(aj["x_top"] - (ai["x_bot"] + ai["vx_bot_20"] * dy_e)), abs_dx)
+    err_b = min(abs(ai["x_bot"] - (aj["x_top"] - aj["vx_top_20"] * dy_e)), abs_dx)
+    pos_e = 0.5 * (err_f + err_b) / max(12.0, dy_e)
+    d_ang = abs(math.atan(ai["vx_bot_20"]) - math.atan(aj["vx_top_20"]))
+    return 0.015 * dy_e + 0.05 * abs_dx + 1.5 * d_ang + 0.8 * min(pos_e, 8.0) + (0.08 * cd if has_img else 0.0)
+
+
+def enumerate_candidate_edges(
+    graph: dict[str, Any],
+    image: np.ndarray | None = None,
+    prob_u8: np.ndarray | None = None,
+    valley_u8: np.ndarray | None = None,
+    max_gap_cands: int = 6,
+    max_wrap_cands: int = 4,
+) -> tuple[list[tuple[int, int, int]], np.ndarray]:
+    """Generate strict-DAG candidate edges `(i, j, edge_type)` and `(E, F)` float32 features."""
+    arcs = graph.get("arcs", [])
+    n_arcs = len(arcs)
+    if graph.get("empty", True) or n_arcs < 2:
+        return [], np.zeros((0, len(EDGE_FEATURE_NAMES)), dtype=np.float32)
+
+    topo_rank = graph["topo_rank"]
+    has_img = image is not None
+    y_tops = np.array([a["y_top"] for a in arcs], dtype=np.float64)
+    x_tops = np.array([a["x_top"] for a in arcs], dtype=np.float64)
+
+    cand_edges: list[tuple[int, int, int]] = []
+    seen_pairs: set[tuple[int, int]] = set()
+    base_costs: list[float] = []
+
+    zone_in_map: dict[int, list[int]] = {}
+    for j, aj in enumerate(arcs):
+        if aj["in_z"] >= 0:
+            zone_in_map.setdefault(aj["in_z"], []).append(j)
+
+    for i, ai in enumerate(arcs):
+        oz = ai["out_z"]
+        if oz >= 0:
+            for j in zone_in_map.get(oz, ()):
+                if i == j or topo_rank[i] >= topo_rank[j]:
+                    continue
+                aj = arcs[j]
+                dy = aj["y_top"] - ai["y_bot"]
+                if dy < -2.0 or abs(aj["x_top"] - ai["x_bot"]) > max(220.0, 38.0 * max(1.0, dy)):
+                    continue
+                seen_pairs.add((i, j))
+                cand_edges.append((i, j, 0))
+                base_costs.append(_pair_heuristic_cost(ai, aj, 0, has_img))
+
+        by_i, bx_i = ai["y_bot"], ai["x_bot"]
+        gap_cands = []
+        wrap_cands = []
+        dy_all = y_tops - by_i
+        dx_all = np.abs(x_tops - bx_i)
+
+        gap_mask = (dy_all >= 0.0) & (dy_all <= 1600.0) & (dx_all <= 28.0 + 0.12 * dy_all)
+        for j in np.flatnonzero(gap_mask).tolist():
+            if i == j or topo_rank[i] >= topo_rank[j] or (i, j) in seen_pairs:
+                continue
+            c = _pair_heuristic_cost(ai, arcs[j], 1, has_img)
+            if c < 40.0:
+                gap_cands.append((c, j))
+        gap_cands.sort()
+        for c, j in gap_cands[:max_gap_cands]:
+            seen_pairs.add((i, j))
+            cand_edges.append((i, j, 1))
+            base_costs.append(c)
+
+        wrap_mask = (dy_all >= -4.0) & (dy_all <= 30.0) & (dx_all >= 140.0) & (dx_all <= 2400.0)
+        for j in np.flatnonzero(wrap_mask).tolist():
+            if i == j or topo_rank[i] >= topo_rank[j] or (i, j) in seen_pairs:
+                continue
+            c = _pair_heuristic_cost(ai, arcs[j], 2, has_img)
+            if c < 45.0:
+                wrap_cands.append((c, j))
+        wrap_cands.sort()
+        for c, j in wrap_cands[:max_wrap_cands]:
+            seen_pairs.add((i, j))
+            cand_edges.append((i, j, 2))
+            base_costs.append(c)
+
+    n_e = len(cand_edges)
+    if n_e == 0:
+        return [], np.zeros((0, len(EDGE_FEATURE_NAMES)), dtype=np.float32)
+
+    out_lists: list[list[int]] = [[] for _ in range(n_arcs)]
+    in_lists: list[list[int]] = [[] for _ in range(n_arcs)]
+    for e_idx, (u, v, _) in enumerate(cand_edges):
+        out_lists[u].append(e_idx)
+        in_lists[v].append(e_idx)
+
+    rank_out = np.zeros(n_e, dtype=np.float32)
+    margin_out = np.zeros(n_e, dtype=np.float32)
+    rank_in = np.zeros(n_e, dtype=np.float32)
+    margin_in = np.zeros(n_e, dtype=np.float32)
+
+    for grp, r_arr, m_arr in ((out_lists, rank_out, margin_out), (in_lists, rank_in, margin_in)):
+        for lst in grp:
+            if not lst:
+                continue
+            lst_s = sorted(lst, key=lambda idx: base_costs[idx])
+            best_c = base_costs[lst_s[0]]
+            sec_c = base_costs[lst_s[1]] if len(lst_s) > 1 else best_c + 20.0
+            for rk, idx in enumerate(lst_s):
+                r_arr[idx] = float(rk)
+                m_arr[idx] = float((sec_c - base_costs[idx]) if rk == 0 else (best_c - base_costs[idx]))
+
+    t_samp = np.linspace(0.06, 0.94, 16)
+    H_i, W_i = graph["image_hw"]
+    X = np.zeros((n_e, len(EDGE_FEATURE_NAMES)), dtype=np.float32)
+
+    for e_idx, (i, j, etype) in enumerate(cand_edges):
+        ai, aj = arcs[i], arcs[j]
+        dy = aj["y_top"] - ai["y_bot"]
+        dy_e = max(1.0, dy)
+        dx_signed = aj["x_top"] - ai["x_bot"]
+        abs_dx = abs(dx_signed)
+        chord_dist = math.hypot(dx_signed, dy)
+
+        dy_c6 = min(dy_e, 6.0)
+        ef_c6 = min(abs(aj["x_top"] - (ai["x_bot"] + ai["vx_bot_6"] * dy_c6)), abs_dx)
+        eb_c6 = min(abs(ai["x_bot"] - (aj["x_top"] - aj["vx_top_6"] * dy_c6)), abs_dx)
+        err_c6 = 0.5 * (ef_c6 + eb_c6) / max(8.0, dy_e)
+
+        ef_6 = min(abs(aj["x_top"] - (ai["x_bot"] + ai["vx_bot_6"] * dy_e)), max(100.0, 2.0 * abs_dx))
+        eb_6 = min(abs(ai["x_bot"] - (aj["x_top"] - aj["vx_top_6"] * dy_e)), max(100.0, 2.0 * abs_dx))
+        ef_20 = min(abs(aj["x_top"] - (ai["x_bot"] + ai["vx_bot_20"] * dy_e)), max(100.0, 2.0 * abs_dx))
+        eb_20 = min(abs(ai["x_bot"] - (aj["x_top"] - aj["vx_top_20"] * dy_e)), max(100.0, 2.0 * abs_dx))
+        ef_40 = min(abs(aj["x_top"] - (ai["x_bot"] + ai["vx_bot_40"] * dy_e)), max(100.0, 2.0 * abs_dx))
+        eb_40 = min(abs(ai["x_bot"] - (aj["x_top"] - aj["vx_top_40"] * dy_e)), max(100.0, 2.0 * abs_dx))
+
+        rgb_dist = float(np.linalg.norm(ai["col_bot"] - aj["col_top"])) if has_img else 0.0
+        lab_de = float(np.linalg.norm(ai["lab_bot"] - aj["lab_top"])) if has_img else 0.0
+
+        xs = np.clip(np.rint(ai["x_bot"] + t_samp * dx_signed).astype(np.int32), 0, max(0, W_i - 1))
+        ys = np.clip(np.rint(ai["y_bot"] + t_samp * dy).astype(np.int32), 0, max(0, H_i - 1))
+        if prob_u8 is not None:
+            p_b = prob_u8[ys, xs].astype(np.float32) / 255.0
+            b_pmean, b_pmin = float(p_b.mean()), float(p_b.min())
+        else:
+            b_pmean, b_pmin = 0.0, 0.0
+        b_vmax = float(valley_u8[ys, xs].max()) / 255.0 if valley_u8 is not None else 0.0
+        b_ink = float((image[ys, xs].min(axis=1) < 190).mean()) if has_img else 0.0
+
+        u_cos = 0.0
+        if chord_dist > 1e-3:
+            ux, uy = dx_signed / chord_dist, dy / chord_dist
+            if np.any(ai["u_bot"] != 0.0):
+                u_cos += float(ai["u_bot"][0] * ux + ai["u_bot"][1] * uy)
+            if np.any(aj["u_top"] != 0.0):
+                u_cos += float(-(aj["u_top"][0] * ux + aj["u_top"][1] * uy))
+
+        X[e_idx] = (
+            1.0 if etype == 0 else 0.0,
+            1.0 if etype == 1 else 0.0,
+            1.0 if etype == 2 else 0.0,
+            float(dy),
+            float(dx_signed),
+            float(abs_dx),
+            float(chord_dist),
+            float(ai["arc"]),
+            float(aj["arc"]),
+            float(min(ai["arc"], aj["arc"])),
+            float(ai["stem_mult"]),
+            float(aj["stem_mult"]),
+            float(ai["mean_conf"]),
+            float(aj["mean_conf"]),
+            float(err_c6),
+            float(0.5 * (ef_6 + eb_6) / max(8.0, dy_e)),
+            float(0.5 * (ef_20 + eb_20) / max(8.0, dy_e)),
+            float(0.5 * (ef_40 + eb_40) / max(8.0, dy_e)),
+            float(abs(math.atan(ai["vx_bot_6"]) - math.atan(aj["vx_top_6"]))),
+            float(abs(math.atan(ai["vx_bot_20"]) - math.atan(aj["vx_top_20"]))),
+            float(abs(math.atan(ai["vx_bot_40"]) - math.atan(aj["vx_top_40"]))),
+            float(rgb_dist),
+            float(lab_de),
+            float(abs(ai["med_w"] - aj["med_w"])),
+            float(ai["vx_bot_20"] * aj["vx_top_20"]),
+            float(-dx_signed * ai["vx_bot_20"]),
+            b_pmean,
+            b_pmin,
+            b_vmax,
+            b_ink,
+            u_cos,
+            float(rank_out[e_idx]),
+            float(margin_out[e_idx]),
+            float(rank_in[e_idx]),
+            float(margin_in[e_idx]),
+        )
+
+    return cand_edges, X
+
+
+def _normalize_parsed_gt(gt_curves_raw: Any) -> list[list[np.ndarray]]:
+    if not gt_curves_raw:
+        return []
+    if isinstance(gt_curves_raw, str):
+        return _parse_curves(gt_curves_raw, ValueError, "gt")
+    first = gt_curves_raw[0]
+    if isinstance(first, np.ndarray):
+        return [[np.asarray(c, dtype=np.float64)] for c in gt_curves_raw if len(c) >= 2]
+    if isinstance(first, list) and first and isinstance(first[0], np.ndarray):
+        return gt_curves_raw
+    return _parse_curves(gt_curves_raw, ValueError, "gt")
+
+
+def label_candidate_edges_gt(
+    graph: dict[str, Any],
+    cand_edges: list[tuple[int, int, int]],
+    gt_curves_raw: Any,
+    cov_thr: float = 0.65,
+    interm_min_arc: float = 25.0,
+) -> np.ndarray:
+    """Label edge `(i -> j)` = 1 iff same GT covers both >=65% with 0 intermediate GT arcs in DAG order."""
+    n_e = len(cand_edges)
+    gt_parsed = _normalize_parsed_gt(gt_curves_raw)
+    if n_e == 0 or not gt_parsed:
+        return np.zeros(n_e, dtype=np.int32)
+
+    arcs = graph["arcs"]
+    n_arcs = len(arcs)
+    topo_rank = graph["topo_rank"]
+
+    gt_trees = []
+    for arrays in gt_parsed:
+        pts_g, _ = _sample_curve(arrays)
+        if len(pts_g) >= 2:
+            gt_trees.append(cKDTree(pts_g, balanced_tree=False, compact_nodes=False))
+    n_gt = len(gt_trees)
+    if n_gt == 0:
+        return np.zeros(n_e, dtype=np.int32)
+
+    arc_sampled = [_sample_curve([a["pts"]])[0] for a in arcs]
+    cov_mat = np.zeros((n_arcs, n_gt), dtype=np.float32)
+    for g_idx, gt_tree in enumerate(gt_trees):
+        for a_idx, pts_a in enumerate(arc_sampled):
+            dists, _ = gt_tree.query(pts_a, distance_upper_bound=TAU + 1e-6)
+            cov_mat[a_idx, g_idx] = float(np.isfinite(dists).mean())
+
+    covered = cov_mat >= float(cov_thr)
+    gt_ranks: list[list[int]] = []
+    for g_idx in range(n_gt):
+        ranks = sorted(
+            topo_rank[a_idx]
+            for a_idx in np.flatnonzero(covered[:, g_idx]).tolist()
+            if arcs[a_idx]["arc"] >= interm_min_arc
+        )
+        gt_ranks.append(ranks)
+
+    y = np.zeros(n_e, dtype=np.int32)
+    for e_idx, (i, j, _) in enumerate(cand_edges):
+        ri, rj = topo_rank[i], topo_rank[j]
+        both = np.flatnonzero(covered[i] & covered[j])
+        if len(both) == 0:
+            continue
+        is_pos = False
+        for g_idx in both.tolist():
+            r_list = gt_ranks[g_idx]
+            lo = int(np.searchsorted(r_list, ri, side="right"))
+            has_mid = lo < len(r_list) and r_list[lo] < rj
+            if not has_mid:
+                is_pos = True
+                break
+        if is_pos:
+            y[e_idx] = 1
+    return y
+
+
+class EdgeLinkerGBDT:
+    """5-fold well-grouped LightGBM / HistGBDT candidate edge classifier."""
+
+    def __init__(self, seed: int = 2026):
+        self.seed = int(seed)
+        self.models: list[Any] = []
+
+    @staticmethod
+    def _predict_pos_proba(model: Any, X: np.ndarray) -> np.ndarray:
+        if model is None:
+            return np.full(len(X), 0.5, dtype=np.float32)
+        if isinstance(model, tuple) and model[0] == "const":
+            return np.full(len(X), float(model[1]), dtype=np.float32)
+        probs = model.predict_proba(X)
+        if probs.shape[1] == 1:
+            cls0 = int(model.classes_[0])
+            return np.full(len(X), float(cls0), dtype=np.float32)
+        pos_col = int(np.argmax(model.classes_))
+        return probs[:, pos_col].astype(np.float32)
+
+    def fit_oof(self, X: np.ndarray, y: np.ndarray, groups: np.ndarray, n_splits: int = 5) -> np.ndarray:
+        n = len(y)
+        self.models = []
+        if n == 0:
+            return np.zeros(0, dtype=np.float32)
+        uniq = np.unique(groups)
+        k = min(int(n_splits), len(uniq))
+        if k < 2 or len(np.unique(y)) < 2:
+            if len(np.unique(y)) < 2:
+                const_m = ("const", float(y[0]))
+                self.models.append(const_m)
+                return np.full(n, float(y[0]), dtype=np.float32)
+            m = _try_make_lgbm_classifier(self.seed, n_samples=len(y))
+            m.fit(X, y)
+            self.models.append(m)
+            return self._predict_pos_proba(m, X)
+
+        oof = np.zeros(n, dtype=np.float32)
+        gkf = GroupKFold(n_splits=k)
+        for fold, (tr_idx, va_idx) in enumerate(gkf.split(X, y, groups)):
+            y_tr = y[tr_idx]
+            if len(np.unique(y_tr)) < 2:
+                m: Any = ("const", float(y_tr[0]))
+            else:
+                m = _try_make_lgbm_classifier(self.seed + fold, n_samples=len(y_tr))
+                m.fit(X[tr_idx], y_tr)
+            self.models.append(m)
+            oof[va_idx] = self._predict_pos_proba(m, X[va_idx])
+        return oof
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        if len(X) == 0:
+            return np.zeros(0, dtype=np.float32)
+        if not self.models:
+            return np.zeros(len(X), dtype=np.float32)
+        preds = np.mean([self._predict_pos_proba(m, X) for m in self.models], axis=0)
+        return np.clip(preds, 0.0, 1.0).astype(np.float32)
+
+
+def _solve_mcf_ortools(n_nodes: int, edges: list[tuple[int, int, int, int]], supplies: list[int]) -> list[int]:
+    from ortools.graph.python import min_cost_flow
+
+    smcf = min_cost_flow.SimpleMinCostFlow()
+    starts = np.array([e[0] for e in edges], dtype=np.int32)
+    ends = np.array([e[1] for e in edges], dtype=np.int32)
+    caps = np.array([e[2] for e in edges], dtype=np.int64)
+    costs = np.array([e[3] for e in edges], dtype=np.int64)
+    arcs = smcf.add_arcs_with_capacity_and_unit_cost(starts, ends, caps, costs)
+    smcf.set_nodes_supplies(np.arange(n_nodes, dtype=np.int32), np.asarray(supplies, dtype=np.int64))
+    status = smcf.solve()
+    if status != smcf.OPTIMAL:
+        raise RuntimeError(f"OR-Tools SimpleMinCostFlow failed with status={status}")
+    return [int(smcf.flow(int(a))) for a in arcs]
+
+
+def _solve_mcf_ssp(n_nodes: int, edges: list[tuple[int, int, int, int]], src: int, snk: int, total_flow: int) -> list[int]:
+    """Exact Successive Shortest Path min-cost flow using SPFA (handles negative DAG costs directly)."""
+    adj: list[list[list[int]]] = [[] for _ in range(n_nodes)]
+    fwd_refs: list[tuple[int, int]] = []
+    for u, v, cap, cost in edges:
+        fwd_idx = len(adj[u])
+        rev_idx = len(adj[v])
+        adj[u].append([v, int(cap), int(cost), rev_idx, 0])
+        adj[v].append([u, 0, -int(cost), fwd_idx, 0])
+        fwd_refs.append((u, fwd_idx))
+
+    pushed = 0
+    while pushed < total_flow:
+        dist = [10 ** 18] * n_nodes
+        par_u = [-1] * n_nodes
+        par_e = [-1] * n_nodes
+        in_q = [False] * n_nodes
+        dist[src] = 0
+        q: deque[int] = deque([src])
+        in_q[src] = True
+        while q:
+            u = q.popleft()
+            in_q[u] = False
+            du = dist[u]
+            for ei, (v, cap, cost, _, _) in enumerate(adj[u]):
+                if cap > 0 and du + cost < dist[v]:
+                    dist[v] = du + cost
+                    par_u[v] = u
+                    par_e[v] = ei
+                    if not in_q[v]:
+                        q.append(v)
+                        in_q[v] = True
+        if par_u[snk] < 0 or dist[snk] > 0:
+            break
+        add = total_flow - pushed
+        v = snk
+        while v != src:
+            u = par_u[v]
+            ei = par_e[v]
+            add = min(add, adj[u][ei][1])
+            v = u
+        v = snk
+        while v != src:
+            u = par_u[v]
+            ei = par_e[v]
+            rev = adj[u][ei][3]
+            adj[u][ei][1] -= add
+            adj[u][ei][4] += add
+            adj[v][rev][1] += add
+            adj[v][rev][4] -= add
+            v = u
+        pushed += add
+    return [adj[u][ei][4] for u, ei in fwd_refs]
+
+
+def _zone_bridge_from_graph(graph: dict[str, Any], zid: int, p_start: np.ndarray, p_end: np.ndarray) -> np.ndarray | None:
+    zone_row_runs = graph.get("zone_row_runs", [])
+    if zid < 0 or zid >= len(zone_row_runs):
+        return None
+    y_a, y_b = int(np.rint(p_start[1])), int(np.rint(p_end[1]))
+    if y_b <= y_a + 1:
+        return None
+    row_dict = zone_row_runs[zid]
+    run_x0, run_x1 = graph["run_x0"], graph["run_x1"]
+    out_p, span = [], float(y_b - y_a)
+    for yr in range(y_a + 1, y_b):
+        t = float(yr - y_a) / span
+        x_lin = float(p_start[0]) * (1.0 - t) + float(p_end[0]) * t
+        cands = row_dict.get(yr)
+        if cands:
+            best_x, best_d = x_lin, 1e18
+            for r_id in cands:
+                x0_r, x1_r = float(run_x0[r_id]), float(run_x1[r_id])
+                xc = 0.5 * (x0_r + x1_r) if (len(cands) == 1 and x1_r - x0_r <= 6.0) else min(max(x_lin, x0_r), x1_r)
+                d = abs(xc - x_lin)
+                if d < best_d:
+                    best_d, best_x = d, xc
+            out_p.append([best_x, float(yr)])
+        else:
+            out_p.append([x_lin, float(yr)])
+    return np.asarray(out_p, dtype=np.float64) if out_p else None
+
+
+def solve_dag_mcf_tracks(
+    graph: dict[str, Any],
+    cand_edges: list[tuple[int, int, int]],
+    edge_probs: np.ndarray,
+    tau_edge: float = 0.50,
+    beta_birth: float = 2.0,
+    enable_k2: bool = True,
+    backend: str = "auto",
+    min_track_len: float = 100.0,
+    dp_tol: float = 1.0,
+) -> list[dict[str, Any]]:
+    """Solve global DAG min-cost flow (`SimpleMinCostFlow` + `k=2` clone) and trace stitched curves."""
+    arcs = graph.get("arcs", [])
+    n_arcs = len(arcs)
+    if graph.get("empty", True) or n_arcs == 0:
+        return []
+
+    src = 2 * n_arcs
+    snk = 2 * n_arcs + 1
+    n_nodes = 2 * n_arcs + 2
+    total_supply = 2 * n_arcs
+    half_beta_m = int(round(0.5 * float(beta_birth) * 1000.0))
+    clone_pen_m = int(round(0.10 * float(beta_birth) * 1000.0))
+
+    mcf_edges: list[tuple[int, int, int, int]] = []
+    # Index ranges to read back flows cleanly
+    bypass_idx = len(mcf_edges)
+    mcf_edges.append((src, snk, total_supply, 0))
+
+    birth_idxs: list[int] = []
+    death_idxs: list[int] = []
+    prim_idxs: list[int] = []
+    clone_idxs: list[int | None] = []
+
+    for i, a in enumerate(arcs):
+        u_in, u_out = 2 * i, 2 * i + 1
+        allow_k2 = bool(enable_k2 and int(a["stem_mult"]) >= 2)
+        cap_end = 2 if allow_k2 else 1
+
+        birth_idxs.append(len(mcf_edges))
+        mcf_edges.append((src, u_in, cap_end, half_beta_m))
+
+        death_idxs.append(len(mcf_edges))
+        mcf_edges.append((u_out, snk, cap_end, half_beta_m))
+
+        rew = float(beta_birth) + min(12.0, max(0.5, a["arc"] / 35.0)) * (0.35 + 0.65 * a["mean_conf"])
+        prim_idxs.append(len(mcf_edges))
+        mcf_edges.append((u_in, u_out, 1, -int(round(rew * 1000.0))))
+
+        if allow_k2:
+            clone_idxs.append(len(mcf_edges))
+            mcf_edges.append((u_in, u_out, 1, clone_pen_m))
+        else:
+            clone_idxs.append(None)
+
+    trans_items: list[tuple[int, int, int, int, float]] = []
+    for e_idx, (i, j, etype) in enumerate(cand_edges):
+        p = float(edge_probs[e_idx]) if e_idx < len(edge_probs) else 0.0
+        if etype != 0 and p < 0.25 * float(tau_edge):
+            continue
+        if p < 0.10 * float(tau_edge):
+            continue
+        c_f = float(beta_birth) * (1.0 - p / max(1e-4, float(tau_edge)))
+        c_f = max(-0.95 * float(beta_birth), c_f)
+        mcf_idx = len(mcf_edges)
+        mcf_edges.append((2 * i + 1, 2 * j, 1, int(round(c_f * 1000.0))))
+        trans_items.append((mcf_idx, i, j, etype, p))
+
+    supplies = [0] * n_nodes
+    supplies[src] = total_supply
+    supplies[snk] = -total_supply
+
+    use_ortools = False
+    if backend == "ortools":
+        use_ortools = True
+    elif backend == "auto":
+        try:
+            from ortools.graph.python import min_cost_flow as _  # noqa: F401
+
+            use_ortools = True
+        except Exception:
+            use_ortools = False
+
+    if use_ortools:
+        flows = _solve_mcf_ortools(n_nodes, mcf_edges, supplies)
+    else:
+        flows = _solve_mcf_ssp(n_nodes, mcf_edges, src, snk, total_supply)
+
+    # Extract active transitions
+    in_links: list[list[tuple[int, int, float]]] = [[] for _ in range(n_arcs)]
+    out_links: list[list[tuple[int, int, float]]] = [[] for _ in range(n_arcs)]
+    active_edge_map: dict[tuple[int, int], tuple[int, float]] = {}
+    for mcf_idx, i, j, etype, p in trans_items:
+        fl = flows[mcf_idx]
+        if fl > 0:
+            out_links[i].append((j, etype, p))
+            in_links[j].append((i, etype, p))
+            active_edge_map[(i, j)] = (etype, p)
+
+    arc_rem_flow = []
+    for i in range(n_arcs):
+        f_tot = flows[prim_idxs[i]] + (flows[clone_idxs[i]] if clone_idxs[i] is not None else 0)
+        arc_rem_flow.append(f_tot)
+
+    # Pair (in_arc -> stem_i -> out_arc) when stem_i has multiplicity 2 via minimal continuity cost.
+    paired_next: dict[tuple[int, int], tuple[int, int, float]] = {}  # (prev_or_-1, i) -> (j, etype, p)
+    has_paired_in: set[tuple[int, int]] = set()
+    topo_order = graph["topo_order"]
+
+    for i in topo_order:
+        ins = list(in_links[i])
+        outs = list(out_links[i])
+        if not outs:
+            continue
+        if len(ins) == 0:
+            for rk, (j, etype, p) in enumerate(outs):
+                paired_next[(-1 - rk, i)] = (j, etype, p)
+            continue
+        if len(ins) == 1 and len(outs) == 1:
+            u, _, _ = ins[0]
+            j, etype, p = outs[0]
+            paired_next[(u, i)] = (j, etype, p)
+            has_paired_in.add((u, i))
+            continue
+
+        # Multi-in / multi-out pairing using geometry+color between in-branch and out-branch
+        C = np.zeros((len(ins), len(outs)), dtype=np.float64)
+        for ii, (u, _, _) in enumerate(ins):
+            for jj, (v, _, _) in enumerate(outs):
+                d_ang = abs(math.atan(arcs[u]["vx_bot_20"]) - math.atan(arcs[v]["vx_top_20"]))
+                cd = float(np.linalg.norm(arcs[u]["col_bot"] - arcs[v]["col_top"])) if graph["has_img"] else 0.0
+                dx_span = abs(arcs[v]["x_top"] - arcs[u]["x_bot"]) / max(10.0, abs(arcs[v]["y_top"] - arcs[u]["y_bot"]))
+                C[ii, jj] = d_ang + 0.02 * cd + 0.25 * min(dx_span, 5.0)
+        ri, ci_idx = linear_sum_assignment(C)
+        used_ins, used_outs = set(), set()
+        for r_i, c_i in zip(ri.tolist(), ci_idx.tolist()):
+            u = ins[r_i][0]
+            j, etype, p = outs[c_i]
+            paired_next[(u, i)] = (j, etype, p)
+            has_paired_in.add((u, i))
+            used_ins.add(r_i)
+            used_outs.add(c_i)
+        extra_rk = 0
+        for c_i in range(len(outs)):
+            if c_i not in used_outs:
+                j, etype, p = outs[c_i]
+                paired_next[(-1 - extra_rk, i)] = (j, etype, p)
+                extra_rk += 1
+
+    # Decompose flow into ordered sequences of `(arc_id, edge_to_next_or_None)`
+    # Track exact remaining traversals on each arc & edge.
+    tracks_seq: list[list[tuple[int, int, float]]] = []  # list of [(aid, etype_next, p_next)]
+    rem_arc = list(arc_rem_flow)
+    used_edge_count: dict[tuple[int, int], int] = {k: 1 for k in active_edge_map}
+
+    # Build start handles (arcs with unused births / unpaired starts)
+    for start_pass in (0, 1):
+        for i in topo_order:
+            while rem_arc[i] > 0:
+                if start_pass == 0 and flows[birth_idxs[i]] <= 0 and len(in_links[i]) > 0:
+                    break
+                seq: list[tuple[int, int, float]] = []
+                cur = i
+                prev = -1
+                visited_in_path: set[int] = set()
+                while cur is not None and rem_arc[cur] > 0 and cur not in visited_in_path:
+                    visited_in_path.add(cur)
+                    rem_arc[cur] -= 1
+                    nxt_info = None
+                    # Try paired transition matching `(prev, cur)` first, else any available out_link
+                    if prev >= 0 and (prev, cur) in paired_next:
+                        cand = paired_next[(prev, cur)]
+                        if used_edge_count.get((cur, cand[0]), 0) > 0 and rem_arc[cand[0]] > 0:
+                            nxt_info = cand
+                    if nxt_info is None:
+                        for cand_k in sorted(paired_next.keys()):
+                            if cand_k[1] == cur and cand_k[0] < 0:
+                                cand = paired_next[cand_k]
+                                if used_edge_count.get((cur, cand[0]), 0) > 0 and rem_arc[cand[0]] > 0:
+                                    nxt_info = cand
+                                    break
+                    if nxt_info is None:
+                        for j, etype, p in out_links[cur]:
+                            if used_edge_count.get((cur, j), 0) > 0 and rem_arc[j] > 0:
+                                nxt_info = (j, etype, p)
+                                break
+                    if nxt_info is not None:
+                        j, etype, p = nxt_info
+                        used_edge_count[(cur, j)] -= 1
+                        seq.append((cur, etype, p))
+                        prev, cur = cur, j
+                    else:
+                        seq.append((cur, -1, 1.0))
+                        break
+                if seq:
+                    tracks_seq.append(seq)
+                if start_pass == 0 and flows[birth_idxs[i]] > 0:
+                    flows[birth_idxs[i]] -= 1
+
+    # Convert sequences into rich candidate track dicts
+    tracks_out: list[dict[str, Any]] = []
+    for seq in tracks_seq:
+        parts: list[np.ndarray] = [arcs[seq[0][0]]["pts"].copy()]
+        wrapped_frac_num = 0.0
+        edge_ps: list[float] = []
+        tot_arc = arcs[seq[0][0]]["arc"]
+        conf_sum = arcs[seq[0][0]]["conf_sum"]
+        iz_sum = arcs[seq[0][0]]["iz_sum"]
+        m2_sum = arcs[seq[0][0]]["m2_sum"]
+        n_px = arcs[seq[0][0]]["n_px"]
+        dark_w = arcs[seq[0][0]]["dark_frac"] * arcs[seq[0][0]]["arc"]
+        stem_mults = [arcs[seq[0][0]]["stem_mult"]]
+        aids = [seq[0][0]]
+
+        for k_s in range(len(seq) - 1):
+            u, etype, p = seq[k_s]
+            v = seq[k_s + 1][0]
+            edge_ps.append(p)
+            au, av = arcs[u], arcs[v]
+            tot_arc += av["arc"]
+            conf_sum += av["conf_sum"]
+            iz_sum += av["iz_sum"]
+            m2_sum += av["m2_sum"]
+            n_px += av["n_px"]
+            dark_w += av["dark_frac"] * av["arc"]
+            stem_mults.append(av["stem_mult"])
+            aids.append(v)
+
+            if etype == 0:
+                bp = _zone_bridge_from_graph(graph, au["out_z"], parts[-1][-1], av["pts"][0])
+                blocks = [parts[-1]] + ([bp] if bp is not None else []) + [av["pts"]]
+                parts[-1] = np.concatenate(blocks, axis=0)
+            elif etype == 2:
+                wrapped_frac_num += abs(float(av["pts"][0, 0] - parts[-1][-1, 0]))
+                tot_arc += math.hypot(av["pts"][0, 0] - parts[-1][-1, 0], av["pts"][0, 1] - parts[-1][-1, 1])
+                parts[-1] = np.vstack([parts[-1], av["pts"]])
+            else:
+                dy = float(av["pts"][0, 1] - parts[-1][-1, 1])
+                dx = abs(float(av["pts"][0, 0] - parts[-1][-1, 0]))
+                if -2.0 <= dy <= 25.0 and dx <= 35.0:
+                    tot_arc += math.hypot(dx, dy)
+                    parts[-1] = np.vstack([parts[-1], av["pts"]])
+                else:
+                    parts.append(av["pts"].copy())
+
+        if tot_arc < min_track_len:
+            continue
+        simp_parts = [_simplify_poly(p, dp_tol) for p in parts if len(p) >= 2]
+        if not simp_parts:
+            continue
+        poly: list = []
+        for idx_p, arr in enumerate(simp_parts):
+            if idx_p > 0:
+                poly.append(None)
+            poly.extend(arr.tolist())
+        tracks_out.append({
+            "parts": simp_parts,
+            "poly": poly,
+            "arc": float(tot_arc),
+            "mean_conf": conf_sum / max(1, n_px),
+            "mean_in_zone": (iz_sum / max(1, n_px)) if graph["has_inzone"] else 1.0,
+            "has_in_zone": bool(graph["has_inzone"]),
+            "mean_mult2": m2_sum / max(1, n_px),
+            "stem_mult_max": int(max(stem_mults)),
+            "stem_mult_mean": float(np.mean(stem_mults)),
+            "frac_wrapped": min(1.0, wrapped_frac_num / max(1.0, tot_arc)),
+            "edge_prob_mean": float(np.mean(edge_ps)) if edge_ps else 1.0,
+            "edge_prob_min": float(np.min(edge_ps)) if edge_ps else 1.0,
+            "body_dark_frac": dark_w / max(1.0, tot_arc),
+            "arc_ids": aids,
+        })
+    return tracks_out
+
+
+def _window_piece_base_features(
+    pcs: list[np.ndarray],
+    tr: dict[str, Any],
+    img_w: int,
+) -> np.ndarray:
+    win_arc = sum(_arc_length(p) for p in pcs)
+    all_pts = np.concatenate(pcs, axis=0)
+    y_span = max(1.0, float(all_pts[:, 1].max() - all_pts[:, 1].min()))
+    x_span = float(all_pts[:, 0].max() - all_pts[:, 0].min())
+    chord = math.hypot(x_span, y_span)
+    tort = float(win_arc / max(1.0, chord))
+    xc_norm = float(np.median(all_pts[:, 0]) / max(1, img_w))
+    return np.array([
+        float(win_arc),
+        float(tr["arc"]),
+        float(win_arc / max(1.0, tr["arc"])),
+        float(tr["mean_conf"]),
+        float(tr["mean_in_zone"]),
+        1.0 if tr["has_in_zone"] else 0.0,
+        float(tr["mean_mult2"]),
+        float(tr["stem_mult_max"]),
+        float(tr["stem_mult_mean"]),
+        float(len(pcs)),
+        float(y_span),
+        float(x_span),
+        min(tort, 20.0),
+        float(tr["frac_wrapped"]),
+        xc_norm,
+        float(tr["edge_prob_mean"]),
+        float(tr["edge_prob_min"]),
+        float(tr["body_dark_frac"]),
+    ], dtype=np.float32)
+
+
+def _greedy_best_match_score(F_sub: np.ndarray) -> float:
+    if F_sub.size == 0:
+        return 0.0
+    r, c = linear_sum_assignment(-F_sub.astype(np.float64))
+    vals = F_sub[r, c]
+    return float(vals[vals >= PAIR_F_MIN].sum())
+
+
+def extract_window_candidates(
+    tracks: list[dict[str, Any]],
+    img_w: int,
+    min_win_arc: float = 50.0,
+) -> dict[int, list[dict[str, Any]]]:
+    """Slice MCF tracks by `y=1600*k` and return window-level candidate dicts with R1 features."""
+    win_cands: dict[int, list[dict[str, Any]]] = {}
+    for tr_idx, tr in enumerate(tracks):
+        sliced = slice_curves_by_window([tr["poly"]], window_h=float(WINDOW), eps_y=0.6)
+        for k, piece_list in sliced.items():
+            for pcs in piece_list:
+                w_arc = sum(_arc_length(p) for p in pcs)
+                if w_arc < min_win_arc:
+                    continue
+                pts_w, _ = _sample_curve(pcs)
+                if len(pts_w) < 2:
+                    continue
+                win_cands.setdefault(k, []).append({
+                    "track_idx": tr_idx,
+                    "parts": pcs,
+                    "pts_sampled": pts_w,
+                    "tree": cKDTree(pts_w, balanced_tree=False, compact_nodes=False),
+                    "mean_mult2": float(tr["mean_mult2"]),
+                    "mean_in_zone": float(tr["mean_in_zone"]),
+                    "feat_r1": _window_piece_base_features(pcs, tr, img_w),
+                })
+    return win_cands
+
+
+def build_window_training_data_for_well(
+    tracks: list[dict[str, Any]],
+    img_w: int,
+    gt_curves_raw: list,
+    zone_raw: Any,
+    well_id: str,
+) -> tuple[np.ndarray, np.ndarray, list[dict[str, Any]]]:
+    """Compute Round-1 features & exact zone-clipped GT targets inside GT-active windows."""
+    win_cands = extract_window_candidates(tracks, img_w=img_w)
+    if not win_cands:
+        return np.zeros((0, len(R1_FEATURE_NAMES)), dtype=np.float32), np.zeros(0, dtype=np.float32), []
+
+    gt_parsed = _parse_curves(gt_curves_raw, ValueError, "gt") if gt_curves_raw else []
+    gt_parts = _Parts(gt_parsed)
+    zone_arr = _parse_zone(zone_raw)
+
+    X_rows: list[np.ndarray] = []
+    y_r1: list[float] = []
+    win_records: list[dict[str, Any]] = []
+
+    for k in sorted(win_cands.keys()):
+        ya, yb = k * WINDOW, (k + 1) * WINDOW
+        zc = zone_arr[(zone_arr[:, 3] >= ya) & (zone_arr[:, 1] <= yb)].copy()
+        if len(zc) == 0:
+            continue
+        zc[:, 1] = np.maximum(zc[:, 1], ya)
+        zc[:, 3] = np.minimum(zc[:, 3], yb)
+        zc = zc[zc[:, 3] > zc[:, 1]]
+        if len(zc) == 0:
+            continue
+        gt_win = gt_parts.window(zc)
+        if not gt_win:
+            continue
+
+        cands_k = win_cands[k]
+        valid_cands = []
+        F_rows = []
+        for cand in cands_k:
+            sp = _Sampled(cand["pts_sampled"])
+            clipped = _prepare_sampled([sp], zc)
+            if clipped is None:
+                continue
+            f_vec = np.array([_pair_f(clipped, g) for g in gt_win], dtype=np.float64)
+            best_f = float(f_vec.max()) if len(f_vec) else 0.0
+            cand_copy = dict(cand)
+            cand_copy["f_vec"] = f_vec
+            cand_copy["y_r1"] = best_f if best_f >= PAIR_F_MIN else 0.0
+            valid_cands.append(cand_copy)
+            F_rows.append(f_vec)
+            X_rows.append(cand["feat_r1"])
+            y_r1.append(cand_copy["y_r1"])
+
+        if valid_cands:
+            win_records.append({
+                "well_id": well_id,
+                "k": k,
+                "n_gt": len(gt_win),
+                "cands": valid_cands,
+            })
+
+    if not X_rows:
+        return np.zeros((0, len(R1_FEATURE_NAMES)), dtype=np.float32), np.zeros(0, dtype=np.float32), []
+    return np.vstack(X_rows).astype(np.float32), np.asarray(y_r1, dtype=np.float32), win_records
+
+
+def _build_r2_features_for_window(cands_ordered: list[dict[str, Any]], r1_scores: np.ndarray) -> np.ndarray:
+    """Compute Round-2 competition features for descending R1-sorted candidates in one window."""
+    m = len(cands_ordered)
+    X_r2 = np.zeros((m, len(R2_FEATURE_NAMES)), dtype=np.float32)
+    if m == 0:
+        return X_r2
+    n_r1 = len(R1_FEATURE_NAMES)
+    top_r1 = float(r1_scores[0])
+    top_iz = float(cands_ordered[0]["mean_in_zone"])
+    prev_pts: list[np.ndarray] = []
+    prev_tree: cKDTree | None = None
+    best_prev_m2 = 0.0
+
+    for rank, cand in enumerate(cands_ordered):
+        s_r1 = float(r1_scores[rank])
+        gap_prev = 0.0 if rank == 0 else float(r1_scores[rank - 1] - s_r1)
+        if prev_tree is None:
+            f2, f4, novel_arc = 0.0, 0.0, float(cand["feat_r1"][0])
+        else:
+            dists, _ = prev_tree.query(cand["pts_sampled"], distance_upper_bound=TAU + 1e-6)
+            f2 = float((dists <= 2.0).mean())
+            f4 = float(np.isfinite(dists).mean())
+            novel_arc = float(cand["feat_r1"][0]) * (1.0 - f4)
+        X_r2[rank, :n_r1] = cand["feat_r1"]
+        X_r2[rank, n_r1:] = np.array([
+            s_r1,
+            float(rank),
+            float(m),
+            top_r1 - s_r1,
+            gap_prev,
+            f2,
+            f4,
+            novel_arc,
+            best_prev_m2,
+            top_iz - float(cand["mean_in_zone"]),
+        ], dtype=np.float32)
+        prev_pts.append(cand["pts_sampled"])
+        prev_tree = cKDTree(np.concatenate(prev_pts, axis=0), balanced_tree=False, compact_nodes=False)
+        best_prev_m2 = max(best_prev_m2, float(cand["mean_mult2"]))
+    return X_r2
+
+
+class WindowRanker2Round:
+    """2-Round `(curve, window k)` LightGBM/HistGBDT ranker predicting marginal Hungarian gain."""
+
+    def __init__(self, seed: int = 2026, accept_train_delta: float = 0.38):
+        self.seed = int(seed)
+        self.accept_train_delta = float(accept_train_delta)
+        self.r1_models: list[Any] = []
+        self.r2_models: list[Any] = []
+
+    @staticmethod
+    def _predict_reg(model: Any, X: np.ndarray) -> np.ndarray:
+        if len(X) == 0:
+            return np.zeros(0, dtype=np.float32)
+        if isinstance(model, tuple) and model[0] == "const":
+            return np.full(len(X), float(model[1]), dtype=np.float32)
+        return np.clip(model.predict(X), 0.0, 1.0).astype(np.float32)
+
+    def fit_oof(self, well_win_records: list[dict[str, Any]], n_splits: int = 5) -> np.ndarray:
+        """Fit 5-fold OOF Round-1 & Round-2 regressors and return OOF Round-2 scores aligned to records."""
+        if not well_win_records:
+            return np.zeros(0, dtype=np.float32)
+
+        X1_list = [cand["feat_r1"] for wr in well_win_records for cand in wr["cands"]]
+        y1_list = [cand["y_r1"] for wr in well_win_records for cand in wr["cands"]]
+        g1_list = [wr["well_id"] for wr in well_win_records for _ in wr["cands"]]
+        if not X1_list:
+            return np.zeros(0, dtype=np.float32)
+
+        X1 = np.vstack(X1_list).astype(np.float32)
+        y1 = np.asarray(y1_list, dtype=np.float32)
+        g1 = np.asarray(g1_list)
+
+        uniq_w = np.unique(g1)
+        k = min(int(n_splits), len(uniq_w))
+        self.r1_models = []
+        oof_r1 = np.zeros(len(X1), dtype=np.float32)
+
+        if k < 2:
+            if float(np.std(y1)) < 1e-8:
+                m1: Any = ("const", float(y1.mean()))
+                self.r1_models.append(m1)
+                oof_r1[:] = float(y1.mean())
+            else:
+                m1 = _try_make_lgbm_regressor(self.seed, n_samples=len(y1))
+                m1.fit(X1, y1)
+                self.r1_models.append(m1)
+                oof_r1 = self._predict_reg(m1, X1)
+        else:
+            gkf = GroupKFold(n_splits=k)
+            for fold, (tr_idx, va_idx) in enumerate(gkf.split(X1, y1, g1)):
+                if float(np.std(y1[tr_idx])) < 1e-8:
+                    m1 = ("const", float(y1[tr_idx].mean()))
+                else:
+                    m1 = _try_make_lgbm_regressor(self.seed + fold, n_samples=len(tr_idx))
+                    m1.fit(X1[tr_idx], y1[tr_idx])
+                self.r1_models.append(m1)
+                oof_r1[va_idx] = self._predict_reg(m1, X1[va_idx])
+
+        # Assemble Round-2 dataset using OOF Round-1 ordering & exact marginal Hungarian gain ΔM
+        offset = 0
+        X2_blocks: list[np.ndarray] = []
+        y2_list: list[float] = []
+        g2_list: list[str] = []
+
+        for wr in well_win_records:
+            m = len(wr["cands"])
+            scores_w = oof_r1[offset:offset + m]
+            offset += m
+            order = sorted(range(m), key=lambda idx: -float(scores_w[idx]))
+            cands_ord = [wr["cands"][idx] for idx in order]
+            scores_ord = scores_w[order]
+            wr["_ord_cands"] = cands_ord
+            X2_w = _build_r2_features_for_window(cands_ord, scores_ord)
+            X2_blocks.append(X2_w)
+
+            acc_rows: list[np.ndarray] = []
+            cur_m = 0.0
+            for cand in cands_ord:
+                trial = np.vstack(acc_rows + [cand["f_vec"]])
+                new_m = _greedy_best_match_score(trial)
+                dm = max(0.0, new_m - cur_m)
+                y2_list.append(dm)
+                g2_list.append(wr["well_id"])
+                cand["y_r2"] = dm
+                if dm >= self.accept_train_delta:
+                    acc_rows.append(cand["f_vec"])
+                    cur_m = new_m
+
+        X2 = np.vstack(X2_blocks).astype(np.float32)
+        y2 = np.asarray(y2_list, dtype=np.float32)
+        g2 = np.asarray(g2_list)
+
+        self.r2_models = []
+        oof_r2 = np.zeros(len(X2), dtype=np.float32)
+        if k < 2:
+            if float(np.std(y2)) < 1e-8:
+                m2: Any = ("const", float(y2.mean()))
+                self.r2_models.append(m2)
+                oof_r2[:] = float(y2.mean())
+            else:
+                m2 = _try_make_lgbm_regressor(self.seed + 100, n_samples=len(y2))
+                m2.fit(X2, y2)
+                self.r2_models.append(m2)
+                oof_r2 = self._predict_reg(m2, X2)
+        else:
+            gkf2 = GroupKFold(n_splits=k)
+            for fold, (tr_idx, va_idx) in enumerate(gkf2.split(X2, y2, g2)):
+                if float(np.std(y2[tr_idx])) < 1e-8:
+                    m2 = ("const", float(y2[tr_idx].mean()))
+                else:
+                    m2 = _try_make_lgbm_regressor(self.seed + 100 + fold, n_samples=len(tr_idx))
+                    m2.fit(X2[tr_idx], y2[tr_idx])
+                self.r2_models.append(m2)
+                oof_r2[va_idx] = self._predict_reg(m2, X2[va_idx])
+        return oof_r2
+
+    def predict_and_pack_curves(
+        self,
+        tracks: list[dict[str, Any]],
+        img_w: int,
+        tau_win: float = 0.40,
+        round_decimals: int | None = 0,
+    ) -> list:
+        win_cands = extract_window_candidates(tracks, img_w=img_w)
+        if not win_cands:
+            return []
+
+        kept_by_win: dict[int, list[list[np.ndarray]]] = {}
+        for k in sorted(win_cands.keys()):
+            cands = win_cands[k]
+            X1 = np.vstack([c["feat_r1"] for c in cands]).astype(np.float32)
+            r1_scores = (
+                np.mean([self._predict_reg(m, X1) for m in self.r1_models], axis=0)
+                if self.r1_models
+                else np.ones(len(cands), dtype=np.float32)
+            )
+            order = sorted(range(len(cands)), key=lambda idx: -float(r1_scores[idx]))
+            cands_ord = [cands[idx] for idx in order]
+            X2 = _build_r2_features_for_window(cands_ord, r1_scores[order])
+            r2_scores = (
+                np.mean([self._predict_reg(m, X2) for m in self.r2_models], axis=0)
+                if self.r2_models
+                else np.ones(len(cands_ord), dtype=np.float32)
+            )
+            sel_pcs = [cands_ord[i]["parts"] for i in range(len(cands_ord)) if float(r2_scores[i]) >= float(tau_win)]
+            if sel_pcs:
+                kept_by_win[k] = sel_pcs
+
+        if not kept_by_win:
+            return []
+        curves, _ = pack_window_pieces_to_slots(kept_by_win, round_decimals=round_decimals)
+        return curves

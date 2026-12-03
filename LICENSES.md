@@ -16,4 +16,7 @@ Verify exact checkpoint ID before training:
 - Python, NumPy, SciPy, scikit-image, pandas: **BSD-3-Clause / PSF**
 - PyTorch, torchvision: **BSD-3-Clause**
 - OpenCV (`opencv-python-headless`), `timm`: **Apache-2.0**
+- `LightGBM`: **MIT**
+- `OR-Tools` (`ortools.graph.python.min_cost_flow`): **Apache-2.0**
+- `scikit-learn` (`HistGradientBoosting` / metrics): **BSD-3-Clause**
 - `segmentation_models_pytorch` (if used): **MIT**

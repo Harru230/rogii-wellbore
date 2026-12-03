@@ -1,0 +1,3931 @@
+"""Self-contained Kaggle CPU (`0 GPU quota`) Phase 4a: `b11` OOF `LightGBM` + `SimpleMinCostFlow` (`k=2`) + 2-Round Ranker on PNGs."""
+from __future__ import annotations
+
+from collections import deque
+import copy
+import ctypes
+import gc
+import json
+import math
+import multiprocessing as mp
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import cv2
+cv2.setNumThreads(1)
+import numpy as np
+import pandas as pd
+from PIL import Image
+from scipy.optimize import linear_sum_assignment
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
+from scipy.spatial import cKDTree
+from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
+from sklearn.metrics import roc_auc_score
+from sklearn.model_selection import GroupKFold
+
+Image.MAX_IMAGE_PIXELS = None
+SEED = 2026
+N_B11_TRAIN = 160
+MAX_B11_EXTRACT_S = 25 * 60
+
+
+# --- Pure-Python Curve-PQ Utilities ---
+"""Curve-PQ local evaluation module mirroring official metric.py + native Rust kernel.
+
+If an unmodified official `metric.py` is placed in the repository root or `data/metric.py`,
+`crosscheck.py` verifies exact numerical agreement against this module.
+"""
+
+
+
+TAU = 4.0            # pixels; 95th percentile of annotation error measured on train
+STEP = 1.0           # resampling step along a polyline, pixels
+MIN_LEN = 50         # minimal length of a clipped curve, pixels
+PAIR_F_MIN = 0.5     # minimal F for a pair to count
+WINDOW = 1600        # rows; default scoring window
+
+MAX_CURVES = 300
+MAX_POINTS = 5_000_000
+MAX_COORD = 1_000_000.0
+MAX_CURVE_LENGTH = 2_000_000.0
+MAX_NEIGHBOUR_PAIRS = 5_000_000
+
+
+class ParticipantVisibleError(Exception):
+    """Errors with a message that is safe to show to participants."""
+
+
+_NATIVE = None
+
+
+class _Curve:
+    __slots__ = ("pts", "_tree", "bbox")
+
+    def __init__(self, pts):
+        self.pts = pts
+        self._tree = None
+        lo, hi = pts.min(axis=0), pts.max(axis=0)
+        self.bbox = (lo[0], lo[1], hi[0], hi[1])
+
+    @property
+    def tree(self):
+        if self._tree is None:
+            self._tree = cKDTree(self.pts, balanced_tree=False, compact_nodes=False)
+        return self._tree
+
+
+def _empty(cell):
+    return cell is None or (isinstance(cell, float) and math.isnan(cell)) or (isinstance(cell, str) and not cell.strip())
+
+
+def _parse_curves(cell, err, what):
+    if _empty(cell):
+        return []
+    try:
+        data = json.loads(cell) if isinstance(cell, str) else cell
+    except ValueError:
+        raise err(f"{what}: not valid JSON")
+    if not isinstance(data, list):
+        raise err(f"{what}: expected a list of curves")
+    if len(data) > MAX_CURVES:
+        raise err(f"{what}: more than {MAX_CURVES} curves")
+    out, total = [], 0
+    for k, c in enumerate(data):
+        if not isinstance(c, list):
+            raise err(f"{what}: curve {k} is not a list of [x, y] points")
+        gaps = [i for i, p in enumerate(c) if p is None]
+        if gaps:
+            cuts = [-1] + gaps + [len(c)]
+            lens = [e - s - 1 for s, e in zip(cuts[:-1], cuts[1:])]
+            lens = [n for n in lens if n > 0]
+            points = [p for p in c if p is not None]
+        else:
+            lens = [len(c)] if c else []
+            points = c
+        if not points:
+            raise err(f"{what}: curve {k} needs at least two points")
+        try:
+            a = np.asarray(points, dtype=float)
+        except (ValueError, TypeError):
+            raise err(f"{what}: curve {k} is not a list of [x, y] numbers")
+        if a.ndim != 2 or a.shape[1] != 2:
+            raise err(f"{what}: curve {k} must have shape (n, 2)")
+        if not np.isfinite(a).all() or np.abs(a).max() > MAX_COORD:
+            raise err(f"{what}: curve {k} has non-finite or out-of-range coordinates")
+        total += a.shape[0]
+        if total > MAX_POINTS:
+            raise err(f"{what}: more than {MAX_POINTS} points")
+        edges = np.concatenate([[0], np.cumsum(lens)])
+        if err is ParticipantVisibleError:
+            seg = np.hypot(np.diff(a[:, 0]), np.diff(a[:, 1]))
+            seg[edges[1:-1] - 1] = 0.0
+            cs = np.concatenate([[0.0], np.cumsum(seg)])
+            if (cs[edges[1:] - 1] - cs[edges[:-1]] > MAX_CURVE_LENGTH).any():
+                raise err(f"{what}: curve {k} is too long")
+        arrays = [a[s:e] for s, e, n in zip(edges[:-1], edges[1:], lens) if n >= 2]
+        if not arrays:
+            raise err(f"{what}: curve {k} needs at least two points")
+        out.append(arrays)
+    return out
+
+
+def _parse_zone(cell):
+    zone = _parse_curves_like(cell)
+    if zone.size == 0:
+        raise ValueError("empty zone in solution")
+    return zone
+
+
+def _parse_curves_like(cell):
+    data = json.loads(cell) if isinstance(cell, str) else cell
+    a = np.asarray(data, dtype=float)
+    if a.ndim != 2 or a.shape[1] != 4:
+        raise ValueError("zone must be a list of [x0, y0, x1, y1]")
+    return a
+
+
+def _sample(poly):
+    seg = np.hypot(*np.diff(poly, axis=0).T)
+    s = np.concatenate([[0.0], np.cumsum(seg)])
+    length = s[-1]
+    if length == 0:
+        return poly[:1]
+    t = np.append(np.arange(0.0, length, STEP), length)
+    return np.column_stack([np.interp(t, s, poly[:, 0]), np.interp(t, s, poly[:, 1])])
+
+
+def _clip(pts, zone):
+    inside = np.zeros(len(pts), bool)
+    for x0, y0, x1, y1 in zone:
+        inside |= (pts[:, 0] >= x0) & (pts[:, 0] <= x1) & (pts[:, 1] >= y0) & (pts[:, 1] <= y1)
+    if not inside.any():
+        return pts[:0]
+    e = np.flatnonzero(np.diff(np.concatenate([[0], inside.astype(np.int8), [0]])))
+    need = MIN_LEN / STEP
+    keep = [pts[a:b] for a, b in zip(e[::2], e[1::2]) if b - a >= need]
+    return np.concatenate(keep) if keep else pts[:0]
+
+
+def _prepare(parts, zone):
+    chunks = [c for c in (_clip(_sample(a), zone) for a in parts) if len(c)]
+    if not chunks:
+        return None
+    pts = np.concatenate(chunks)
+    return None if len(pts) < MIN_LEN / STEP else _Curve(pts)
+
+
+def _pair_f(p, g):
+    m = TAU + 1e-6
+    bx0, by0, bx1, by1 = g.bbox
+    px, py = p.pts[:, 0], p.pts[:, 1]
+    pu = float(((px >= bx0 - m) & (px <= bx1 + m) & (py >= by0 - m) & (py <= by1 + m)).mean())
+    bx0, by0, bx1, by1 = p.bbox
+    gx, gy = g.pts[:, 0], g.pts[:, 1]
+    ru = float(((gx >= bx0 - m) & (gx <= bx1 + m) & (gy >= by0 - m) & (gy <= by1 + m)).mean())
+    if pu + ru == 0 or 2 * pu * ru / (pu + ru) < PAIR_F_MIN:
+        return 0.0
+    dp, _ = g.tree.query(p.pts, distance_upper_bound=TAU + 1e-9)
+    precision = float(np.isfinite(dp).mean())
+    if 2 * precision / (precision + 1.0) < PAIR_F_MIN:
+        return 0.0
+    dg, _ = p.tree.query(g.pts, distance_upper_bound=TAU + 1e-9)
+    recall = float(np.isfinite(dg).mean())
+    return 0.0 if precision + recall == 0 else 2 * precision * recall / (precision + recall)
+
+
+def _sample_curve(arrays):
+    k = len(arrays)
+    lens = np.array([len(a) for a in arrays])
+    P = np.concatenate(arrays)
+    pid = np.repeat(np.arange(k), lens)
+    same = pid[1:] == pid[:-1]
+    seg = np.hypot(np.diff(P[:, 0]), np.diff(P[:, 1]))
+    s = np.concatenate([[0.0], np.cumsum(np.where(same, seg, 2.0))])
+    first = np.cumsum(lens) - lens
+    last = first + lens - 1
+    length = s[last] - s[first]
+    n = np.ceil(length / STEP).astype(np.int64) + 1
+    part = np.repeat(np.arange(k), n)
+    j = np.arange(n.sum()) - np.repeat(np.cumsum(n) - n, n)
+    is_last = j == n[part] - 1
+    S = np.where(is_last, s[last][part], s[first][part] + j * STEP)
+    return np.column_stack([np.interp(S, s, P[:, 0]), np.interp(S, s, P[:, 1])]), part
+
+
+class _Sampled:
+    __slots__ = ("pts", "part", "order", "ys")
+
+    def __init__(self, pts, part=None):
+        self.pts = pts
+        self.part = np.zeros(len(pts), np.int32) if part is None else part
+        self.order = np.argsort(pts[:, 1], kind="stable")
+        self.ys = pts[self.order, 1]
+
+
+def _clip_window(sp, zone):
+    ya, yb = zone[:, 1].min(), zone[:, 3].max()
+    lo, hi = np.searchsorted(sp.ys, ya, "left"), np.searchsorted(sp.ys, yb, "right")
+    if hi <= lo:
+        return sp.pts[:0]
+    idx = np.sort(sp.order[lo:hi])
+    pts = sp.pts[idx]
+    inside = np.zeros(len(pts), bool)
+    for x0, y0, x1, y1 in zone:
+        inside |= (pts[:, 0] >= x0) & (pts[:, 0] <= x1) & (pts[:, 1] >= y0) & (pts[:, 1] <= y1)
+    if not inside.any():
+        return pts[:0]
+    contiguous = np.concatenate([[False], (np.diff(idx) == 1) & (sp.part[idx][1:] == sp.part[idx][:-1])])
+    start = inside & ~(np.concatenate([[False], inside[:-1]]) & contiguous)
+    run = np.cumsum(start)
+    counts = np.bincount(run[inside], minlength=run[-1] + 1)
+    keep = inside & (counts[run] >= MIN_LEN / STEP)
+    return pts[keep]
+
+
+class _Parts:
+    def __init__(self, curves):
+        self.curves = [_Sampled(*_sample_curve(arrays)) for arrays in curves]
+        self.ymin = np.array([sp.ys[0] for sp in self.curves]) if self.curves else np.zeros(0)
+        self.ymax = np.array([sp.ys[-1] for sp in self.curves]) if self.curves else np.zeros(0)
+
+    def window(self, zone):
+        cand = np.flatnonzero((self.ymax >= zone[:, 1].min()) & (self.ymin <= zone[:, 3].max()))
+        out = []
+        for i in cand:
+            c = _prepare_sampled([self.curves[i]], zone)
+            if c is not None:
+                out.append(c)
+        return out
+
+
+def _prepare_sampled(parts, zone):
+    chunks = [c for c in (_clip_window(sp, zone) for sp in parts) if len(c)]
+    if not chunks:
+        return None
+    pts = np.concatenate(chunks)
+    return None if len(pts) < MIN_LEN / STEP else _Curve(pts)
+
+
+def _unpack_native_buffer(ptr, out_len):
+    arr = np.ctypeslib.as_array(ptr, shape=(out_len,)).copy()
+    _NATIVE.wm_free(ptr, out_len)
+    results, weights = [], []
+    pos = 0
+    while pos < out_len:
+        ng = int(arr[pos])
+        np_ = int(arr[pos + 1])
+        wlen = float(arr[pos + 2])
+        pos += 3
+        if np_ == 0:
+            results.append((0.0, 0, ng, 0))
+        else:
+            F = arr[pos:pos + np_ * ng].reshape(np_, ng)
+            pos += np_ * ng
+            results.append(_assign(F, ng, np_))
+        weights.append(wlen)
+    return results, weights
+
+
+def _flatten_parts(curves):
+    if not curves:
+        return np.zeros((0, 2), np.float64), np.zeros(0, np.int64), np.zeros(0, np.int64)
+    pts_list, lens, curve_of = [], [], []
+    for ci, arrays in enumerate(curves):
+        for a in arrays:
+            pts_list.append(np.ascontiguousarray(a, dtype=np.float64))
+            lens.append(len(a))
+            curve_of.append(ci)
+    if not pts_list:
+        return np.zeros((0, 2), np.float64), np.zeros(0, np.int64), np.zeros(0, np.int64)
+    return (
+        np.ascontiguousarray(np.concatenate(pts_list, axis=0), dtype=np.float64),
+        np.ascontiguousarray(lens, dtype=np.int64),
+        np.ascontiguousarray(curve_of, dtype=np.int64),
+    )
+
+
+
+
+def _assign(F, n_g, n_p):
+    r, c = linear_sum_assignment(-F)
+    ok = F[r, c] >= PAIR_F_MIN
+    pairs = int(ok.sum())
+    missed = n_g - pairs
+    spurious = n_p - pairs
+    value = float(F[r, c][ok].sum() / (pairs + 0.5 * missed + 0.5 * spurious))
+    return (value, pairs, missed, spurious)
+
+
+def _match(G, P):
+    if not P:
+        return (0.0, 0, len(G), 0)
+    n_g, n_p = len(G), len(P)
+    gl = np.array([len(c.pts) for c in G])
+    pl = np.array([len(c.pts) for c in P])
+    tg = cKDTree(np.concatenate([c.pts for c in G]), balanced_tree=False, compact_nodes=False)
+    tp = cKDTree(np.concatenate([c.pts for c in P]), balanced_tree=False, compact_nodes=False)
+    reach = TAU + 1e-9
+    if tp.count_neighbors(tg, reach) > MAX_NEIGHBOUR_PAIRS:
+        return _match_pairwise(G, P)
+    g_of = np.repeat(np.arange(n_g), gl)
+    p_of = np.repeat(np.arange(n_p), pl)
+    m = tp.sparse_distance_matrix(tg, reach, output_type="ndarray")
+    i, j = m["i"], m["j"]
+    u = np.unique(i * n_g + g_of[j])
+    prec = np.bincount(p_of[u // n_g] * n_g + u % n_g, minlength=n_p * n_g).reshape(n_p, n_g) / pl[:, None]
+    u = np.unique(j * n_p + p_of[i])
+    rec = np.bincount(g_of[u // n_p] * n_p + u % n_p, minlength=n_p * n_g).reshape(n_g, n_p).T / gl[None, :]
+    tot = prec + rec
+    F = np.where(tot > 0, 2 * prec * rec / np.where(tot > 0, tot, 1.0), 0.0)
+    F[F < PAIR_F_MIN] = 0.0
+    return _assign(F, n_g, n_p)
+
+
+def _match_pairwise(G, P):
+    pb = np.array([c.bbox for c in P])
+    gb = np.array([c.bbox for c in G])
+    near = ((pb[:, None, 0] <= gb[None, :, 2] + TAU) & (pb[:, None, 2] >= gb[None, :, 0] - TAU)
+            & (pb[:, None, 1] <= gb[None, :, 3] + TAU) & (pb[:, None, 3] >= gb[None, :, 1] - TAU))
+    F = np.zeros((len(P), len(G)))
+    for i, j in zip(*np.nonzero(near)):
+        f = _pair_f(P[i], G[j])
+        F[i, j] = f if f >= PAIR_F_MIN else 0.0
+    return _assign(F, len(G), len(P))
+
+
+# --- Vectorized Reeb v9 Utilities ---
+"""Production-fast vectorized `Reeb v9` (`C4b_full_mod`) extractor with `v2` multi-channel hooks.
+
+Implements the Phase 3c winner (`C4b_full_mod`: `1D` bimodal valley splitter + Valley-Crossing DAG Guard
++ prefix-sum `O(1)` subpixel probability centroids + `C1b` `prob`-chord + `S2` host-stem bridge
++ `S3` window-bounded graft with intrinsic `orig_mean_conf` guard + `S5` integer slot recycling),
+plus optional `v2 convnext_tiny` multi-task fusion hooks (`valley_sep`, `in_zone_prob`, `mult2_prob`).
+"""
+
+
+
+
+WINDOW = 1600
+MAX_CURVES = 300
+MAX_POINTS = 4_800_000
+MAX_CURVE_LENGTH = 1_500_000.0
+INF = 1e6
+
+SEL_HI = 0.65
+SEL_LO = 0.42
+REF_CONF = 0.74
+
+
+def carve_valley_prob_u8(
+    prob_u8: np.ndarray,
+    valley_u8: np.ndarray | None,
+    alpha: float = 0.65,
+) -> np.ndarray:
+    """Attenuate center probability along `v2` `valley_sep` saddles before hysteresis & valley splitting."""
+    if valley_u8 is None or alpha <= 0.0:
+        return prob_u8
+    eff = prob_u8.astype(np.float32) * (1.0 - float(alpha) * (valley_u8.astype(np.float32) / 255.0))
+    return np.clip(np.rint(eff), 0.0, 255.0).astype(np.uint8)
+
+
+def hysteresis_mask(prob_u8: np.ndarray, hi_thr: float, lo_thr: float | None = None) -> np.ndarray:
+    hi_m = prob_u8 >= int(round(hi_thr * 255))
+    if lo_thr is None or lo_thr >= hi_thr or not hi_m.any():
+        return hi_m
+    lo_m = prob_u8 >= int(round(lo_thr * 255))
+    r_idx = np.flatnonzero(lo_m.any(axis=1))
+    y0, y1 = int(r_idx[0]), int(r_idx[-1]) + 1
+    c_idx = np.flatnonzero(lo_m[y0:y1].any(axis=0))
+    x0, x1 = int(c_idx[0]), int(c_idx[-1]) + 1
+    n_cc, labels = cv2.connectedComponents(lo_m[y0:y1, x0:x1].astype(np.uint8), connectivity=8)
+    keep = np.zeros(n_cc, dtype=bool)
+    keep[labels[hi_m[y0:y1, x0:x1]]] = True
+    keep[0] = False
+    out = np.zeros(prob_u8.shape, dtype=bool)
+    out[y0:y1, x0:x1] = keep[labels]
+    return out
+
+
+def cap_part_length(
+    poly: list,
+    max_len: float = MAX_CURVE_LENGTH,
+    prefer_interior_after: float = 1_200_000.0,
+) -> list:
+    out, cur, cur_len = [], [], 0.0
+    for pt in poly:
+        if pt is None:
+            if len(cur) >= 2:
+                if out:
+                    out.append(None)
+                out.extend(cur)
+            cur, cur_len = [], 0.0
+            continue
+        if not cur:
+            cur, cur_len = [pt], 0.0
+            continue
+        prev = cur[-1]
+        seg = float(np.hypot(pt[0] - prev[0], pt[1] - prev[1]))
+        in_win_interior = 600.0 <= (float(pt[1]) % float(WINDOW)) <= 1000.0
+        must_split = (cur_len + seg > max_len) or (
+            prefer_interior_after > 0.0 and cur_len >= prefer_interior_after and in_win_interior
+        )
+        if len(cur) >= 2 and must_split:
+            if out:
+                out.append(None)
+            out.extend(cur)
+            cur, cur_len = [prev, pt], seg
+        else:
+            cur.append(pt)
+            cur_len += seg
+    if len(cur) >= 2:
+        if out:
+            out.append(None)
+        out.extend(cur)
+    return out
+
+
+def _arc_length(pts: np.ndarray) -> float:
+    return 0.0 if len(pts) < 2 else float(np.hypot(np.diff(pts[:, 0]), np.diff(pts[:, 1])).sum())
+
+
+def _simplify_poly(pts: np.ndarray, dp_tol: float) -> np.ndarray:
+    if len(pts) <= 2 or dp_tol <= 0.0:
+        return pts
+    simp = cv2.approxPolyDP(
+        pts.astype(np.float32).reshape(-1, 1, 2),
+        epsilon=float(dp_tol),
+        closed=False,
+    ).reshape(-1, 2).astype(np.float64)
+    return simp if len(simp) >= 2 else pts[[0, -1]]
+
+
+def _split_parts_np(curve: list) -> list[np.ndarray]:
+    parts, cur = [], []
+    for pt in list(curve) + [None]:
+        if pt is None:
+            if len(cur) >= 2:
+                parts.append(np.asarray(cur, dtype=np.float64))
+            cur = []
+        else:
+            cur.append(pt)
+    return parts
+
+
+def slice_curves_by_window(curves: list, window_h: float = float(WINDOW), eps_y: float = 0.6) -> dict[int, list[list[np.ndarray]]]:
+    win_pieces: dict[int, list[list[np.ndarray]]] = {}
+    for c in curves:
+        parts = _split_parts_np(c)
+        if not parts:
+            continue
+        c_by_win: dict[int, list[list[list[float]]]] = {}
+        for arr in parts:
+            for i in range(len(arr) - 1):
+                x0, y0 = float(arr[i, 0]), float(arr[i, 1])
+                x1, y1 = float(arr[i + 1, 0]), float(arr[i + 1, 1])
+                if abs(y1 - y0) <= 1e-6:
+                    if abs(x1 - x0) <= 1e-7:
+                        continue
+                    ym = 0.5 * (y0 + y1)
+                    k = int(math.floor(ym / window_h))
+                    targets = [(k, max(k * window_h + eps_y, min((k + 1) * window_h - eps_y, ym)))]
+                    if k > 0 and abs(ym - k * window_h) <= 1e-4:
+                        targets.append((k - 1, k * window_h - eps_y))
+                    for tk, yc in targets:
+                        q0, q1 = [x0, float(yc)], [x1, float(yc)]
+                        lst = c_by_win.setdefault(tk, [])
+                        if lst and math.hypot(lst[-1][-1][0] - q0[0], lst[-1][-1][1] - q0[1]) < 1e-5:
+                            lst[-1].append(q1)
+                        else:
+                            lst.append([q0, q1])
+                    continue
+                ymin, ymax = (y0, y1) if y0 <= y1 else (y1, y0)
+                k0 = int(math.floor(ymin / window_h))
+                k1 = int(math.floor(ymax / window_h))
+                dy = y1 - y0
+                for k in range(k0, k1 + 1):
+                    ya, yb = k * window_h + eps_y, (k + 1) * window_h - eps_y
+                    if ya >= yb:
+                        continue
+                    ta, tb = (ya - y0) / dy, (yb - y0) / dy
+                    t0, t1 = max(0.0, min(ta, tb)), min(1.0, max(ta, tb))
+                    if t0 >= t1 - 1e-12:
+                        continue
+                    qx0, qy0 = x0 + t0 * (x1 - x0), min(yb, max(ya, y0 + t0 * dy))
+                    qx1, qy1 = x0 + t1 * (x1 - x0), min(yb, max(ya, y0 + t1 * dy))
+                    if math.hypot(qx1 - qx0, qy1 - qy0) <= 1e-6:
+                        continue
+                    q0, q1 = [qx0, qy0], [qx1, qy1]
+                    lst = c_by_win.setdefault(k, [])
+                    if lst and math.hypot(lst[-1][-1][0] - q0[0], lst[-1][-1][1] - q0[1]) < 1e-5:
+                        lst[-1].append(q1)
+                    else:
+                        lst.append([q0, q1])
+        for k, seg_lists in c_by_win.items():
+            np_parts = [np.asarray(s, dtype=np.float64) for s in seg_lists if len(s) >= 2]
+            if np_parts:
+                win_pieces.setdefault(k, []).append(np_parts)
+    return win_pieces
+
+
+def pack_window_pieces_to_slots(
+    win_pieces: dict[int, list[list[np.ndarray]]],
+    perm_seed: int | None = None,
+    round_decimals: int | None = 0,
+    max_curves: int = MAX_CURVES,
+) -> tuple[list, int]:
+    if not win_pieces:
+        return [], 0
+    rng = np.random.default_rng(perm_seed) if perm_seed is not None else None
+    max_slots = min(max_curves, max(len(v) for v in win_pieces.values()))
+    slots: list[list] = [[] for _ in range(max_slots)]
+    for k in sorted(win_pieces.keys()):
+        pcs = list(win_pieces[k])
+        order = rng.permutation(len(pcs)).tolist() if rng is not None else list(range(len(pcs)))
+        for slot_idx, piece_idx in enumerate(order[:max_slots]):
+            for arr in pcs[piece_idx]:
+                if len(arr) < 2:
+                    continue
+                if round_decimals is None:
+                    pts_l = arr.tolist()
+                elif round_decimals == 0:
+                    pts_l = np.rint(arr).astype(int).tolist()
+                else:
+                    pts_l = np.round(arr, round_decimals).tolist()
+                if slots[slot_idx]:
+                    slots[slot_idx].append(None)
+                slots[slot_idx].extend(pts_l)
+    out, total_pts = [], 0
+    for s in slots:
+        if not s:
+            continue
+        c = cap_part_length(s)
+        n_pts = sum(1 for pt in c if pt is not None)
+        if n_pts >= 2 and total_pts + n_pts <= MAX_POINTS:
+            out.append(c)
+            total_pts += n_pts
+    return out, len(out)
+
+
+def slice_and_pack_window_slots(
+    curves: list,
+    window_h: float = float(WINDOW),
+    eps_y: float = 0.6,
+    round_decimals: int | None = 0,
+) -> tuple[list, int]:
+    return pack_window_pieces_to_slots(slice_curves_by_window(curves, window_h=window_h, eps_y=eps_y), round_decimals=round_decimals)
+
+
+def _slice_parts_y(parts: list[np.ndarray], y_lo: float, y_hi: float) -> list[np.ndarray]:
+    if y_hi <= y_lo + 1e-6 or not parts:
+        return []
+    out: list[list[list[float]]] = []
+    for arr in parts:
+        for i in range(len(arr) - 1):
+            x0, y0 = float(arr[i, 0]), float(arr[i, 1])
+            x1, y1 = float(arr[i + 1, 0]), float(arr[i + 1, 1])
+            if abs(y1 - y0) <= 1e-6:
+                if y_lo - 1e-6 <= 0.5 * (y0 + y1) <= y_hi + 1e-6 and math.hypot(x1 - x0, y1 - y0) > 1e-6:
+                    yc0 = min(y_hi, max(y_lo, y0))
+                    yc1 = min(y_hi, max(y_lo, y1))
+                    q0, q1 = [x0, yc0], [x1, yc1]
+                    if out and math.hypot(out[-1][-1][0] - q0[0], out[-1][-1][1] - q0[1]) < 1e-4:
+                        out[-1].append(q1)
+                    else:
+                        out.append([q0, q1])
+                continue
+            dy = y1 - y0
+            ta, tb = (y_lo - y0) / dy, (y_hi - y0) / dy
+            t0, t1 = max(0.0, min(ta, tb)), min(1.0, max(ta, tb))
+            if t0 >= t1 - 1e-12:
+                continue
+            qx0, qy0 = x0 + t0 * (x1 - x0), min(y_hi, max(y_lo, y0 + t0 * dy))
+            qx1, qy1 = x0 + t1 * (x1 - x0), min(y_hi, max(y_lo, y0 + t1 * dy))
+            if math.hypot(qx1 - qx0, qy1 - qy0) <= 1e-6:
+                continue
+            q0, q1 = [qx0, qy0], [qx1, qy1]
+            if out and math.hypot(out[-1][-1][0] - q0[0], out[-1][-1][1] - q0[1]) < 1e-4:
+                out[-1].append(q1)
+            else:
+                out.append([q0, q1])
+    np_out = [np.asarray(p, dtype=np.float64) for p in out if len(p) >= 2]
+    for k in range(len(np_out)):
+        p = np_out[k]
+        if p[0, 1] > p[-1, 1] or (p[0, 1] == p[-1, 1] and p[0, 0] > p[-1, 0]):
+            np_out[k] = p[::-1]
+    np_out.sort(key=lambda a: (float(a[0, 1]), float(a[0, 0])))
+    return np_out
+
+
+def _arc_in_y_band(parts: list[np.ndarray], y_lo: float, y_hi: float) -> float:
+    return sum(_arc_length(p) for p in _slice_parts_y(parts, y_lo, y_hi))
+
+
+def _join_parts_list(
+    parts_a: list[np.ndarray],
+    parts_b: list[np.ndarray],
+    dy_join: float = 25.0,
+    dx_join: float = 60.0,
+) -> list[np.ndarray]:
+    if not parts_a:
+        return [p.copy() for p in parts_b]
+    if not parts_b:
+        return [p.copy() for p in parts_a]
+    res = [p.copy() for p in parts_a]
+    p_end = res[-1][-1]
+    p_beg = parts_b[0][0]
+    dy = float(p_beg[1] - p_end[1])
+    dx = abs(float(p_beg[0] - p_end[0]))
+    if -2.0 <= dy <= dy_join and dx <= dx_join:
+        res[-1] = np.vstack([res[-1], parts_b[0]])
+        res.extend([p.copy() for p in parts_b[1:]])
+    else:
+        res.extend([p.copy() for p in parts_b])
+    return res
+
+
+def format_curves_at_conf(scored_list: list[tuple[float, float, list]], min_conf: float, linear_rank: bool = True) -> list:
+    items = (
+        sorted((t for t in scored_list if t[0] >= min_conf), key=lambda t: -(t[0] * t[1]))
+        if linear_rank
+        else [t for t in scored_list if t[0] >= min_conf]
+    )
+    out, total_pts = [], 0
+    for _, _, poly in items:
+        poly = cap_part_length(poly)
+        n_pts = sum(1 for pt in poly if pt is not None)
+        if n_pts < 2 or len(out) >= MAX_CURVES:
+            continue
+        if total_pts + n_pts > MAX_POINTS:
+            break
+        out.append(poly)
+        total_pts += n_pts
+    return out
+
+
+# --- Fast Prefix-Sum Centroids, Sparse Bimodal Splitter & Guarded Overlap DAG ---
+
+def _extract_runs(fg: np.ndarray, chunk_rows: int = 16384):
+    row_any = fg.any(axis=1)
+    if not row_any.any():
+        empty_i = np.zeros(0, dtype=np.int32)
+        return empty_i, empty_i, empty_i, np.zeros(1, dtype=np.int32), 0, 0
+    r_idx = np.flatnonzero(row_any)
+    y_min, y_max = int(r_idx[0]), int(r_idx[-1]) + 1
+    H_sub = y_max - y_min
+    ry_c, x0_c, x1_c = [], [], []
+    for y0 in range(y_min, y_max, chunk_rows):
+        y1 = min(y_max, y0 + chunk_rows)
+        padded = np.pad((fg[y0:y1] > 0).astype(np.uint8), ((0, 0), (1, 1)), constant_values=0)
+        ys_s, x0_s = np.nonzero(padded[:, 1:] > padded[:, :-1])
+        _, x1_ex = np.nonzero(padded[:, 1:] < padded[:, :-1])
+        if len(ys_s) > 0:
+            ry_c.append((ys_s + y0).astype(np.int32))
+            x0_c.append(x0_s.astype(np.int32))
+            x1_c.append((x1_ex - 1).astype(np.int32))
+    run_y = np.concatenate(ry_c) if len(ry_c) > 1 else (ry_c[0] if ry_c else np.zeros(0, dtype=np.int32))
+    run_x0 = np.concatenate(x0_c) if len(x0_c) > 1 else (x0_c[0] if x0_c else np.zeros(0, dtype=np.int32))
+    run_x1 = np.concatenate(x1_c) if len(x1_c) > 1 else (x1_c[0] if x1_c else np.zeros(0, dtype=np.int32))
+    counts = np.bincount(run_y - y_min, minlength=H_sub) if len(run_y) > 0 else np.zeros(H_sub, dtype=np.int64)
+    return run_y, run_x0, run_x1, np.concatenate([[0], np.cumsum(counts)]).astype(np.int32), y_min, H_sub
+
+
+def split_bimodal_runs_fast(
+    run_y: np.ndarray,
+    run_x0: np.ndarray,
+    run_x1: np.ndarray,
+    row_ptr: np.ndarray,
+    y_min: int,
+    H_sub: int,
+    prob_u8: np.ndarray,
+    min_prom: float = 0.08,
+    min_peak_p: float = 0.48,
+    max_valley_p: float = 0.86,
+):
+    """Sparse-loop 1D bimodal valley splitter (only visits `7 <= w <= 26` runs) + vectorized rebuild."""
+    n_runs = len(run_y)
+    widths = run_x1 - run_x0 + 1
+    cand_idx = np.flatnonzero((widths >= 7) & (widths <= 26))
+    if len(cand_idx) == 0:
+        return run_y, run_x0, run_x1, row_ptr, None, None
+
+    splits: list[tuple[int, int, int, int]] = []  # (orig_idx, x0, x1, x_v)
+    for idx in cand_idx.tolist():
+        ry = int(run_y[idx])
+        x0 = int(run_x0[idx])
+        x1 = int(run_x1[idx])
+        w = x1 - x0 + 1
+        p = prob_u8[ry, x0:x1 + 1].astype(np.float64) / 255.0
+        ps = p.copy()
+        ps[1:-1] = 0.25 * p[:-2] + 0.50 * p[1:-1] + 0.25 * p[2:]
+        peaks = [
+            m for m in range(1, w - 1)
+            if ps[m] >= ps[m - 1] and ps[m] >= ps[m + 1] and (ps[m] > ps[m - 1] or ps[m] > ps[m + 1])
+        ]
+        if len(peaks) < 2:
+            continue
+        best_prom = -1.0
+        best_v = -1
+        for i_l in range(len(peaks)):
+            m_l = peaks[i_l]
+            for i_r in range(i_l + 1, len(peaks)):
+                m_r = peaks[i_r]
+                if m_r - m_l < 3:
+                    continue
+                if min(ps[m_l], ps[m_r]) < min_peak_p:
+                    continue
+                seg = ps[m_l + 1:m_r]
+                v_off = int(np.argmin(seg))
+                v_p = float(seg[v_off])
+                if v_p > max_valley_p:
+                    continue
+                prom = min(float(ps[m_l]), float(ps[m_r])) - v_p
+                if prom >= min_prom and prom > best_prom:
+                    best_prom = prom
+                    best_v = m_l + 1 + v_off
+        if best_v > 0 and x0 + best_v - 1 >= x0 and x0 + best_v + 1 <= x1:
+            splits.append((idx, x0, x1, x0 + best_v))
+
+    if not splits:
+        return run_y, run_x0, run_x1, row_ptr, None, None
+
+    rep = np.ones(n_runs, dtype=np.int32)
+    split_indices = np.array([s[0] for s in splits], dtype=np.int32)
+    rep[split_indices] = 2
+    dst = np.concatenate([[0], np.cumsum(rep[:-1])]).astype(np.int32)
+
+    ny = np.repeat(run_y, rep)
+    nx0 = np.repeat(run_x0, rep)
+    nx1 = np.repeat(run_x1, rep)
+    nside = np.zeros(len(ny), dtype=np.int8)
+    nvx = np.full(len(ny), -1.0, dtype=np.float64)
+
+    for idx, x0, x1, x_v in splits:
+        p0 = int(dst[idx])
+        nx0[p0] = x0
+        nx1[p0] = x_v - 1
+        nside[p0] = -1
+        nvx[p0] = float(x_v)
+
+        nx0[p0 + 1] = x_v + 1
+        nx1[p0 + 1] = x1
+        nside[p0 + 1] = 1
+        nvx[p0 + 1] = float(x_v)
+
+    counts = np.bincount(ny - y_min, minlength=H_sub)
+    new_row_ptr = np.concatenate([[0], np.cumsum(counts)]).astype(np.int32)
+    return ny, nx0, nx1, new_row_ptr, nside, nvx
+
+
+def _compute_all_run_centroids(
+    run_y: np.ndarray,
+    run_x0: np.ndarray,
+    run_x1: np.ndarray,
+    prob_u8: np.ndarray | None,
+    use_prob_centroid: bool = True,
+    chunk_rows: int = 4096,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized O(1) prefix-sum weighted centroids for ALL runs in chunked pure NumPy."""
+    n_runs = len(run_y)
+    if n_runs == 0:
+        return np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.int32)
+    if (not use_prob_centroid) or prob_u8 is None:
+        rxm = 0.5 * (run_x0.astype(np.float64) + run_x1.astype(np.float64))
+        sample_x = (run_x0 + run_x1) >> 1
+        return rxm, sample_x
+
+    W_img = prob_u8.shape[1]
+    xs_f = np.arange(W_img, dtype=np.float64)[None, :]
+    run_xc = run_x0.astype(np.float64)
+    multi = run_x1 > run_x0
+    if multi.any():
+        y_start = int(run_y[0])
+        y_end = int(run_y[-1]) + 1
+        for y0 in range(y_start, y_end, chunk_rows):
+            y1 = min(y_end, y0 + chunk_rows)
+            lo = int(np.searchsorted(run_y, y0, "left"))
+            hi = int(np.searchsorted(run_y, y1, "left"))
+            if hi <= lo:
+                continue
+            sub_m = multi[lo:hi]
+            if not sub_m.any():
+                continue
+            sub_rows = prob_u8[y0:y1].astype(np.float64)
+            wp = np.maximum(sub_rows - 64.0, 1.0)
+            cs_w = np.empty((y1 - y0, W_img + 1), dtype=np.float64)
+            cs_w[:, 0] = 0.0
+            np.cumsum(wp, axis=1, out=cs_w[:, 1:])
+
+            xwp = wp * xs_f
+            cs_xw = np.empty((y1 - y0, W_img + 1), dtype=np.float64)
+            cs_xw[:, 0] = 0.0
+            np.cumsum(xwp, axis=1, out=cs_xw[:, 1:])
+
+            idxs = np.flatnonzero(sub_m) + lo
+            rr = run_y[idxs] - y0
+            x0s = run_x0[idxs]
+            x1s = run_x1[idxs]
+            w_tot = cs_w[rr, x1s + 1] - cs_w[rr, x0s]
+            xw_tot = cs_xw[rr, x1s + 1] - cs_xw[rr, x0s]
+            run_xc[idxs] = xw_tot / np.maximum(w_tot, 1e-12)
+
+    sample_x = np.clip(np.rint(run_xc).astype(np.int32), run_x0, run_x1)
+    return run_xc, sample_x
+
+
+def _build_overlap_dag_guarded(
+    run_x0: np.ndarray,
+    run_x1: np.ndarray,
+    row_ptr: np.ndarray,
+    H_sub: int,
+    split_side: np.ndarray | None = None,
+    valley_x: np.ndarray | None = None,
+    valley_guard_dx: float = 3.0,
+):
+    n_runs = len(run_x0)
+    out_edges: list[list[int]] = [[] for _ in range(n_runs)]
+    in_edges: list[list[int]] = [[] for _ in range(n_runs)]
+    e_u, e_v = [], []
+    use_guard = split_side is not None and valley_x is not None
+    for dy in range(H_sub - 1):
+        a0, a1 = int(row_ptr[dy]), int(row_ptr[dy + 1])
+        b0, b1 = int(row_ptr[dy + 1]), int(row_ptr[dy + 2])
+        if a0 == a1 or b0 == b1:
+            continue
+        i, j = a0, b0
+        while i < a1 and j < b1:
+            xa0, xa1 = int(run_x0[i]), int(run_x1[i])
+            xb0, xb1 = int(run_x0[j]), int(run_x1[j])
+            if xb0 <= xa1 + 1 and xb1 >= xa0 - 1:
+                skip = False
+                if use_guard:
+                    si = int(split_side[i])
+                    sj = int(split_side[j])
+                    if si != 0 and sj != 0 and si != sj and abs(float(valley_x[i]) - float(valley_x[j])) <= valley_guard_dx:
+                        skip = True
+                if not skip:
+                    out_edges[i].append(j)
+                    in_edges[j].append(i)
+                    e_u.append(i)
+                    e_v.append(j)
+            if xa1 < xb1:
+                i += 1
+            elif xb1 < xa1:
+                j += 1
+            else:
+                i += 1
+                j += 1
+    in_deg = np.array([len(lst) for lst in in_edges], dtype=np.int32)
+    out_deg = np.array([len(lst) for lst in out_edges], dtype=np.int32)
+    return in_edges, out_edges, in_deg, out_deg, np.array(e_u, dtype=np.int32), np.array(e_v, dtype=np.int32)
+
+
+def _build_zones_and_chains(is_junc, n_runs, in_edges, out_edges, in_deg, out_deg, eu_arr, ev_arr):
+    j_nodes = np.flatnonzero(is_junc)
+    n_zones, zone_of = 0, np.full(n_runs, -1, dtype=np.int32)
+    if len(j_nodes) > 0:
+        je = is_junc[eu_arr] & is_junc[ev_arr]
+        ju, jv = eu_arr[je], ev_arr[je]
+        j_adj = coo_matrix(
+            (np.ones(2 * len(ju), dtype=np.int8), (np.concatenate([ju, jv]), np.concatenate([jv, ju]))),
+            shape=(n_runs, n_runs),
+        )
+        _, raw_zc = connected_components(j_adj, directed=False)
+        uniq_zc, z_comp = np.unique(raw_zc[j_nodes], return_inverse=True)
+        n_zones = len(uniq_zc)
+        zone_of[j_nodes] = z_comp.astype(np.int32)
+    chains_runs, c_in_z, c_out_z = [], [], []
+    z_in, z_out = [[] for _ in range(n_zones)], [[] for _ in range(n_zones)]
+    visited = np.zeros(n_runs, dtype=bool)
+    for r0 in range(n_runs):
+        if is_junc[r0] or visited[r0] or (in_deg[r0] == 1 and not is_junc[in_edges[r0][0]]):
+            continue
+        runs, cur = [], r0
+        while True:
+            visited[cur] = True
+            runs.append(cur)
+            if out_deg[cur] != 1:
+                break
+            nxt = out_edges[cur][0]
+            if is_junc[nxt] or visited[nxt]:
+                break
+            cur = nxt
+        iz = int(zone_of[in_edges[runs[0]][0]]) if in_deg[runs[0]] == 1 else -1
+        oz = int(zone_of[out_edges[runs[-1]][0]]) if out_deg[runs[-1]] == 1 else -1
+        cid = len(chains_runs)
+        chains_runs.append(runs)
+        c_in_z.append(iz)
+        c_out_z.append(oz)
+        if oz >= 0:
+            z_in[oz].append(cid)
+        if iz >= 0:
+            z_out[iz].append(cid)
+    return j_nodes, zone_of, n_zones, chains_runs, c_in_z, c_out_z, z_in, z_out
+
+
+def _runs_to_polyline_and_meta_fast(
+    runs: list[int],
+    run_y: np.ndarray,
+    run_x0: np.ndarray,
+    run_x1: np.ndarray,
+    run_xc: np.ndarray,
+    run_conf: np.ndarray,
+    run_iz: np.ndarray | None,
+    run_m2: np.ndarray | None,
+    has_top_zone: bool,
+    has_bot_zone: bool,
+    vel_win: int,
+    image: np.ndarray | None,
+    vert_w_max: float = 8.0,
+):
+    L = len(runs)
+    ry = run_y[runs].astype(np.float64)
+    rx0 = run_x0[runs].astype(np.float64)
+    rx1 = run_x1[runs].astype(np.float64)
+    rxm = run_xc[runs]
+    rw = rx1 - rx0
+
+    if bool((rw <= vert_w_max).all()):
+        pts = np.column_stack([rxm, ry])
+    else:
+        pts_list = []
+        for k in range(L):
+            xm_prev = rxm[k - 1] if k > 0 else rxm[0]
+            xm_next = rxm[k + 1] if k + 1 < L else rxm[-1]
+            if rw[k] <= vert_w_max or (rw[k] <= 18.0 and abs(xm_next - xm_prev) <= 4.0):
+                pts_list.append([rxm[k], ry[k]])
+            elif xm_prev <= xm_next:
+                pts_list.extend([[rx0[k], ry[k]], [rx1[k], ry[k]]])
+            else:
+                pts_list.extend([[rx1[k], ry[k]], [rx0[k], ry[k]]])
+        pts = np.asarray(pts_list, dtype=np.float64)
+
+    conf_sum = float(run_conf[runs].sum())
+    iz_sum = float(run_iz[runs].sum()) if run_iz is not None else float(L)
+    m2_sum = float(run_m2[runs].sum()) if run_m2 is not None else 0.0
+
+    y_top, y_bot = ry[0], ry[-1]
+    ins_t = 1.0 if (has_top_zone and L > 3) else 0.0
+    ins_b = 1.0 if (has_bot_zone and L > 3) else 0.0
+    pt_t = pts[(pts[:, 1] >= y_top + ins_t) & (pts[:, 1] <= y_top + ins_t + vel_win)]
+    if len(pt_t) >= 2 and (pt_t[-1, 1] - pt_t[0, 1]) >= 1.0:
+        vx_top = float(np.clip((pt_t[-1, 0] - pt_t[0, 0]) / (pt_t[-1, 1] - pt_t[0, 1]), -40.0, 40.0))
+    else:
+        vx_top = float(np.clip((pts[-1, 0] - pts[0, 0]) / max(0.5, float(pts[-1, 1] - pts[0, 1])), -40.0, 40.0))
+    pt_b = pts[(pts[:, 1] <= y_bot - ins_b) & (pts[:, 1] >= y_bot - ins_b - vel_win)]
+    if len(pt_b) >= 2 and (pt_b[-1, 1] - pt_b[0, 1]) >= 1.0:
+        vx_bot = float(np.clip((pt_b[-1, 0] - pt_b[0, 0]) / (pt_b[-1, 1] - pt_b[0, 1]), -40.0, 40.0))
+    else:
+        vx_bot = float(np.clip((pts[-1, 0] - pts[0, 0]) / max(0.5, float(pts[-1, 1] - pts[0, 1])), -40.0, 40.0))
+
+    if image is not None:
+        med_w = float(np.median(rw))
+        skip_t = 2 if (has_top_zone and L > 6) else 0
+        if has_top_zone and L > 12:
+            lim_t = min(50, L - 6)
+            while skip_t < lim_t and rw[skip_t] > med_w + 1.5:
+                skip_t += 1
+        skip_b = 2 if (has_bot_zone and L > 6) else 0
+        if has_bot_zone and L > 12:
+            lim_b = min(50, L - skip_t - 6)
+            while skip_b < lim_b and rw[L - 1 - skip_b] > med_w + 1.5:
+                skip_b += 1
+        clean_runs = runs[skip_t:L - skip_b if skip_b > 0 else L] or runs
+
+        def _median_rgb(sel_runs):
+            pix = [
+                image[int(run_y[r]), int(run_x0[r]) + 1:int(run_x1[r])]
+                if int(run_x1[r]) - int(run_x0[r]) >= 2
+                else image[int(run_y[r]), int(run_x0[r]):int(run_x1[r]) + 1]
+                for r in sel_runs
+            ]
+            return np.median(np.concatenate(pix, axis=0).astype(np.float64), axis=0)
+
+        col_top = _median_rgb(clean_runs[:20])
+        col_bot = _median_rgb(clean_runs[-20:])
+        col_all = _median_rgb(clean_runs[::max(1, len(clean_runs) // 32)])
+    else:
+        z3 = np.zeros(3, dtype=np.float64)
+        col_top, col_bot, col_all = z3, z3.copy(), z3.copy()
+    return pts, vx_top, vx_bot, col_top, col_bot, col_all, conf_sum, iz_sum, m2_sum
+
+
+def _v7_zone_cost(a_arc: dict, b_arc: dict, has_image: bool) -> float:
+    pa, vxa, anga, cola = a_arc["pts"][-1], a_arc["vx_bot"], a_arc["ang_bot"], a_arc["col_bot"]
+    pb = b_arc["pts"][0]
+    dy_raw = float(pb[1] - pa[1])
+    if dy_raw < -2.0:
+        return INF
+    dy = max(1.0, dy_raw)
+    dx_raw = abs(float(pb[0] - pa[0]))
+    cd = float(np.linalg.norm(cola - b_arc["col_top"])) if has_image else 0.0
+    if not (dx_raw <= max(200.0, 35.0 * dy) or (dx_raw <= 1600.0 and dy <= 35.0 and (not has_image or cd <= 75.0))):
+        return INF
+    vxb, angb = b_arc["vx_top"], b_arc["ang_top"]
+    dy_ext = min(dy, 6.0)
+    err_f = min(abs(float(pb[0]) - (float(pa[0]) + vxa * dy_ext)), dx_raw)
+    err_b = min(abs(float(pa[0]) - (float(pb[0]) - vxb * dy_ext)), dx_raw)
+    pos_err = 0.5 * (err_f + err_b) / max(8.0, dy)
+    ang_w = 1.4 * float(np.exp(-max(0.0, dy - 6.0) / 14.0))
+    return ang_w * abs(anga - angb) + 0.55 * min(pos_err, 6.0) + (5.0 * cd / 255.0 if has_image else 0.0)
+
+
+def extract_fast_chain_state(
+    fg: np.ndarray,
+    image: np.ndarray | None = None,
+    prob_u8: np.ndarray | None = None,
+    split_prob_u8: np.ndarray | None = None,
+    in_zone_u8: np.ndarray | None = None,
+    mult2_u8: np.ndarray | None = None,
+    split_valleys: bool = True,
+    min_prom: float = 0.08,
+    min_peak_p: float = 0.48,
+    max_valley_p: float = 0.86,
+    use_prob_centroid: bool = True,
+    min_chain_arc: float = 80.0,
+) -> dict:
+    """Fast vectorized Reeb chain extractor with sparse bimodal run splitting & DAG guard."""
+    run_y, run_x0, run_x1, row_ptr, y_min, H_sub = _extract_runs(fg)
+    if len(run_y) < 10:
+        return {"empty": True}
+
+    split_side, valley_x = None, None
+    p_split_src = split_prob_u8 if split_prob_u8 is not None else prob_u8
+    if split_valleys and p_split_src is not None:
+        run_y, run_x0, run_x1, row_ptr, split_side, valley_x = split_bimodal_runs_fast(
+            run_y,
+            run_x0,
+            run_x1,
+            row_ptr,
+            y_min,
+            H_sub,
+            p_split_src,
+            min_prom=min_prom,
+            min_peak_p=min_peak_p,
+            max_valley_p=max_valley_p,
+        )
+
+    n_runs = len(run_y)
+    if n_runs < 10:
+        return {"empty": True}
+
+    run_xc, sample_x = _compute_all_run_centroids(
+        run_y, run_x0, run_x1, prob_u8, use_prob_centroid=use_prob_centroid
+    )
+    run_conf = prob_u8[run_y, sample_x].astype(np.float64) / 255.0 if prob_u8 is not None else np.ones(n_runs, dtype=np.float64)
+    run_iz = in_zone_u8[run_y, sample_x].astype(np.float64) / 255.0 if in_zone_u8 is not None else None
+    run_m2 = mult2_u8[run_y, sample_x].astype(np.float64) / 255.0 if mult2_u8 is not None else None
+
+    in_edges, out_edges, in_deg, out_deg, eu_arr, ev_arr = _build_overlap_dag_guarded(
+        run_x0, run_x1, row_ptr, H_sub, split_side=split_side, valley_x=valley_x, valley_guard_dx=3.0
+    )
+    is_junc = (in_deg > 1) | (out_deg > 1)
+    visited_init = np.zeros(n_runs, dtype=bool)
+    for r0 in range(n_runs):
+        if is_junc[r0] or visited_init[r0] or (in_deg[r0] == 1 and not is_junc[in_edges[r0][0]]):
+            continue
+        chain, cur = [], r0
+        while True:
+            visited_init[cur] = True
+            chain.append(cur)
+            if out_deg[cur] != 1:
+                break
+            nxt = out_edges[cur][0]
+            if is_junc[nxt] or visited_init[nxt]:
+                break
+            cur = nxt
+        top_junc = (in_deg[chain[0]] == 1) and is_junc[in_edges[chain[0]][0]]
+        bot_junc = (out_deg[chain[-1]] == 1) and is_junc[out_edges[chain[-1]][0]]
+        if top_junc and bot_junc and len(chain) <= 8:
+            is_junc[chain] = True
+        elif (top_junc or bot_junc) and (in_deg[chain[0]] == 0 or out_deg[chain[-1]] == 0) and len(chain) <= 3:
+            is_junc[chain] = True
+
+    j_nodes, zone_of, n_zones, chains_runs, c_in_z, c_out_z, z_in, z_out = _build_zones_and_chains(
+        is_junc, n_runs, in_edges, out_edges, in_deg, out_deg, eu_arr, ev_arr
+    )
+    if n_zones > 1:
+        z_ymin, z_ymax = np.full(n_zones, 1 << 30, dtype=np.int32), np.full(n_zones, -1, dtype=np.int32)
+        for r_id in j_nodes.tolist():
+            z, y_val = int(zone_of[r_id]), int(run_y[r_id])
+            if y_val < z_ymin[z]:
+                z_ymin[z] = y_val
+            if y_val > z_ymax[z]:
+                z_ymax[z] = y_val
+        mult = [1] * len(chains_runs)
+        f_in, f_out = [len(z_in[z]) for z in range(n_zones)], [len(z_out[z]) for z in range(n_zones)]
+        for z_src in sorted(range(n_zones), key=lambda z: int(z_ymin[z])):
+            while f_in[z_src] > f_out[z_src]:
+                q, best_path, visited_z = deque([(z_src, 0, [])]), None, {z_src}
+                while q:
+                    z_cur, hops, path = q.popleft()
+                    if hops >= 8:
+                        continue
+                    for cid in z_out[z_cur]:
+                        if mult[cid] >= 4 or len(chains_runs[cid]) > 1200:
+                            continue
+                        z_nxt = c_out_z[cid]
+                        if z_nxt < 0 or z_nxt in visited_z or int(z_ymax[z_nxt]) - int(z_ymin[z_src]) > 1500:
+                            continue
+                        new_path = path + [cid]
+                        if f_out[z_nxt] > f_in[z_nxt]:
+                            best_path = (z_nxt, new_path)
+                            break
+                        visited_z.add(z_nxt)
+                        q.append((z_nxt, hops + 1, new_path))
+                    if best_path is not None:
+                        break
+                if best_path is None:
+                    break
+                z_dst, path_cids = best_path
+                involved_zs = {z_src, z_dst} | {c_out_z[c] for c in path_cids if c_out_z[c] >= 0}
+                if (
+                    sum(1 for z in involved_zs for c in z_in[z] if c not in path_cids) > 28
+                    or sum(1 for z in involved_zs for c in z_out[z] if c not in path_cids) > 28
+                ):
+                    break
+                for cid in path_cids:
+                    mult[cid] += 1
+                f_out[z_src] += 1
+                f_in[z_dst] += 1
+        if any(m >= 2 for m in mult):
+            for cid, m in enumerate(mult):
+                if m >= 2:
+                    is_junc[chains_runs[cid]] = True
+            j_nodes, zone_of, n_zones, chains_runs, c_in_z, c_out_z, z_in, z_out = _build_zones_and_chains(
+                is_junc, n_runs, in_edges, out_edges, in_deg, out_deg, eu_arr, ev_arr
+            )
+
+    zone_row_runs: list[dict[int, list[int]]] = [{} for _ in range(n_zones)]
+    for r_id in j_nodes.tolist():
+        zone_row_runs[int(zone_of[r_id])].setdefault(int(run_y[r_id]), []).append(r_id)
+
+    has_img = image is not None
+    vert_w_max = 8.0 if (use_prob_centroid and prob_u8 is not None) else 6.0
+    arcs, zone_in, zone_out = [], {}, {}
+    for cid, runs in enumerate(chains_runs):
+        in_z, out_z = c_in_z[cid], c_out_z[cid]
+        pts, vx_t, vx_b, col_t, col_b, col_a, conf_sum, iz_sum, m2_sum = _runs_to_polyline_and_meta_fast(
+            runs,
+            run_y,
+            run_x0,
+            run_x1,
+            run_xc,
+            run_conf,
+            run_iz,
+            run_m2,
+            has_top_zone=(in_z >= 0),
+            has_bot_zone=(out_z >= 0),
+            vel_win=8,
+            image=image,
+            vert_w_max=vert_w_max,
+        )
+        a_id = len(arcs)
+        n_r = len(runs)
+        arcs.append({
+            "pts": pts,
+            "arc": _arc_length(pts),
+            "vx_top": vx_t,
+            "vx_bot": vx_b,
+            "ang_top": float(np.arctan(vx_t)),
+            "ang_bot": float(np.arctan(vx_b)),
+            "col_top": col_t,
+            "col_bot": col_b,
+            "col_all": col_a,
+            "conf_sum": conf_sum,
+            "iz_sum": iz_sum,
+            "m2_sum": m2_sum,
+            "mean_mult2": m2_sum / max(1, n_r),
+            "n_px": n_r,
+            "in_z": in_z,
+            "out_z": out_z,
+        })
+        if out_z >= 0:
+            zone_in.setdefault(out_z, []).append(a_id)
+        if in_z >= 0:
+            zone_out.setdefault(in_z, []).append(a_id)
+
+    if not arcs:
+        return {"empty": True}
+
+    next_arc, prev_arc, same_side_caps = {}, {}, []
+    for zid in range(n_zones):
+        in_list, out_list = zone_in.get(zid, []), zone_out.get(zid, [])
+        if len(in_list) == 2 and len(out_list) == 0:
+            a0, a1 = in_list[0], in_list[1]
+            if abs(float(arcs[a0]["pts"][-1, 0] - arcs[a1]["pts"][-1, 0])) <= 80.0 and (
+                not has_img or float(np.linalg.norm(arcs[a0]["col_bot"] - arcs[a1]["col_bot"])) <= 95.0
+            ):
+                same_side_caps.append((zid, 0, a0, a1))
+            continue
+        if len(in_list) == 0 and len(out_list) == 2:
+            b0, b1 = out_list[0], out_list[1]
+            if abs(float(arcs[b0]["pts"][0, 0] - arcs[b1]["pts"][0, 0])) <= 80.0 and (
+                not has_img or float(np.linalg.norm(arcs[b0]["col_top"] - arcs[b1]["col_top"])) <= 95.0
+            ):
+                same_side_caps.append((zid, 1, b0, b1))
+            continue
+        if not in_list or not out_list:
+            continue
+        ni, no = len(in_list), len(out_list)
+        C = np.full((ni, no), INF, dtype=np.float64)
+        for ii, a in enumerate(in_list):
+            for jj, b in enumerate(out_list):
+                if a == b:
+                    continue
+                C[ii, jj] = _v7_zone_cost(arcs[a], arcs[b], has_img)
+        slack = np.full((ni, ni), INF, dtype=np.float64)
+        np.fill_diagonal(slack, 12.0)
+        ri, ci = linear_sum_assignment(np.hstack([C, slack]))
+        for r_i, c_i in zip(ri.tolist(), ci.tolist()):
+            if c_i < no and C[r_i, c_i] < 12.0:
+                next_arc[in_list[r_i]] = out_list[c_i]
+                prev_arc[out_list[c_i]] = in_list[r_i]
+        for side_list, is_top_cap, used_map, pt_idx, col_key in (
+            (in_list, 0, next_arc, -1, "col_bot"),
+            (out_list, 1, prev_arc, 0, "col_top"),
+        ):
+            unm = [u for u in side_list if u not in used_map]
+            if len(unm) >= 2:
+                cands = []
+                for i0 in range(len(unm)):
+                    u0 = unm[i0]
+                    for i1 in range(i0 + 1, len(unm)):
+                        u1 = unm[i1]
+                        dx_c = abs(float(arcs[u0]["pts"][pt_idx, 0] - arcs[u1]["pts"][pt_idx, 0]))
+                        if dx_c > 90.0:
+                            continue
+                        cd_c = float(np.linalg.norm(arcs[u0][col_key] - arcs[u1][col_key])) if has_img else 0.0
+                        if has_img and cd_c > 95.0:
+                            continue
+                        cands.append((dx_c + 0.5 * cd_c, u0, u1))
+                cands.sort()
+                used_res = set()
+                for _, u0, u1 in cands:
+                    if u0 not in used_res and u1 not in used_res:
+                        used_res.add(u0)
+                        used_res.add(u1)
+                        same_side_caps.append((zid, is_top_cap, u0, u1))
+
+    def _zone_bridge_pts(zid, p_start, p_end):
+        y_a, y_b = int(np.rint(p_start[1])), int(np.rint(p_end[1]))
+        if y_b <= y_a + 1:
+            return None
+        row_dict = zone_row_runs[zid] if 0 <= zid < len(zone_row_runs) else {}
+        out_p, span = [], float(y_b - y_a)
+        for yr in range(y_a + 1, y_b):
+            t = float(yr - y_a) / span
+            x_lin = float(p_start[0]) * (1.0 - t) + float(p_end[0]) * t
+            cands = row_dict.get(yr)
+            if cands:
+                best_x, best_d = x_lin, 1e18
+                for r_id in cands:
+                    x0_r, x1_r = float(run_x0[r_id]), float(run_x1[r_id])
+                    xc = 0.5 * (x0_r + x1_r) if (len(cands) == 1 and x1_r - x0_r <= 6.0) else min(max(x_lin, x0_r), x1_r)
+                    d = abs(xc - x_lin)
+                    if d < best_d:
+                        best_d, best_x = d, xc
+                out_p.append([best_x, float(yr)])
+            else:
+                out_p.append([x_lin, float(yr)])
+        return np.asarray(out_p, dtype=np.float64) if out_p else None
+
+    stitched_seqs, visited_s = [], set()
+    for pass_u in (True, False):
+        for a_i in range(len(arcs)):
+            if a_i not in visited_s and ((a_i not in prev_arc) if pass_u else True):
+                seq, cur = [], a_i
+                while cur is not None and cur not in visited_s:
+                    visited_s.add(cur)
+                    seq.append(cur)
+                    cur = next_arc.get(cur)
+                stitched_seqs.append(seq)
+
+    super_curves, arc_to_sc = [], {}
+    for seq in stitched_seqs:
+        pts_blocks, col_blocks = [], []
+        for idx_s, a_id in enumerate(seq):
+            if idx_s > 0:
+                bp = _zone_bridge_pts(arcs[seq[idx_s - 1]]["out_z"], arcs[seq[idx_s - 1]]["pts"][-1], arcs[a_id]["pts"][0])
+                if bp is not None:
+                    pts_blocks.append(bp)
+            pts_blocks.append(arcs[a_id]["pts"])
+            col_blocks.append(arcs[a_id]["col_all"])
+        cat_pts = np.concatenate(pts_blocks, axis=0) if len(pts_blocks) > 1 else pts_blocks[0]
+        sc_idx = len(super_curves)
+        super_curves.append({
+            "pts": cat_pts,
+            "arc": _arc_length(cat_pts),
+            "col": np.mean(col_blocks, axis=0),
+            "conf_sum": sum(arcs[a_id]["conf_sum"] for a_id in seq),
+            "iz_sum": sum(arcs[a_id]["iz_sum"] for a_id in seq),
+            "m2_sum": sum(arcs[a_id]["m2_sum"] for a_id in seq),
+            "n_px": sum(arcs[a_id]["n_px"] for a_id in seq),
+            "head_arc": seq[0],
+            "tail_arc": seq[-1],
+            "arc_ids": list(seq),
+        })
+        arc_to_sc[seq[0]] = sc_idx
+        arc_to_sc[seq[-1]] = sc_idx
+
+    merged_alive = [True] * len(super_curves)
+    cap_used_arcs: set[int] = set()
+    for zid, is_top_cap, a0, a1 in same_side_caps:
+        s0, s1 = arc_to_sc.get(a0, -1), arc_to_sc.get(a1, -1)
+        if s0 < 0 or s1 < 0 or s0 == s1 or not (merged_alive[s0] and merged_alive[s1]):
+            continue
+        c0, c1 = super_curves[s0], super_curves[s1]
+        if a0 not in (c0["head_arc"], c0["tail_arc"]) or a1 not in (c1["head_arc"], c1["tail_arc"]):
+            continue
+        a0_h = (c0["head_arc"] != c0["tail_arc"] and a0 == c0["head_arc"]) or (c0["head_arc"] == c0["tail_arc"] and is_top_cap == 1)
+        a1_t = (c1["head_arc"] != c1["tail_arc"] and a1 == c1["tail_arc"]) or (c1["head_arc"] == c1["tail_arc"] and is_top_cap == 0)
+        if a0_h:
+            pts0, new_head, a0_ids = c0["pts"][::-1], c0["tail_arc"], list(reversed(c0["arc_ids"]))
+        else:
+            pts0, new_head, a0_ids = c0["pts"], c0["head_arc"], list(c0["arc_ids"])
+        if a1_t:
+            pts1, new_tail, a1_ids = c1["pts"][::-1], c1["head_arc"], list(reversed(c1["arc_ids"]))
+        else:
+            pts1, new_tail, a1_ids = c1["pts"], c1["tail_arc"], list(c1["arc_ids"])
+
+        row_dict = zone_row_runs[zid] if 0 <= zid < len(zone_row_runs) else {}
+        cap_pts = []
+        if row_dict:
+            y_cap = min(row_dict.keys()) if is_top_cap == 1 else max(row_dict.keys())
+            x_mid = 0.5 * (float(pts0[-1, 0]) + float(pts1[0, 0]))
+            r_cap = min(row_dict[y_cap], key=lambda r: abs(0.5 * (run_x0[r] + run_x1[r]) - x_mid))
+            cap_pts.append([min(max(x_mid, float(run_x0[r_cap])), float(run_x1[r_cap])), float(y_cap)])
+        comb = np.concatenate([pts0] + ([np.asarray(cap_pts, dtype=np.float64)] if cap_pts else []) + [pts1], axis=0)
+        c0["pts"] = comb
+        c0["arc"] = _arc_length(comb)
+        c0["col"] = 0.5 * (c0["col"] + c1["col"])
+        c0["conf_sum"] += c1["conf_sum"]
+        c0["iz_sum"] += c1["iz_sum"]
+        c0["m2_sum"] += c1["m2_sum"]
+        c0["n_px"] += c1["n_px"]
+        c0["head_arc"] = new_head
+        c0["tail_arc"] = new_tail
+        c0["arc_ids"] = a0_ids + a1_ids
+        arc_to_sc[new_head] = s0
+        arc_to_sc[new_tail] = s0
+        merged_alive[s1] = False
+        cap_used_arcs.add(a0)
+        cap_used_arcs.add(a1)
+
+    active_sc = [sc for idx, sc in enumerate(super_curves) if merged_alive[idx]]
+    n_sc = len(active_sc)
+    if n_sc == 0:
+        return {"empty": True}
+    for sc in active_sc:
+        pts = sc["pts"]
+        if pts[0, 1] > pts[-1, 1] or (pts[0, 1] == pts[-1, 1] and pts[0, 0] > pts[-1, 0]):
+            sc["pts"] = pts[::-1]
+            sc["arc_ids"] = list(reversed(sc["arc_ids"]))
+            sc["head_arc"], sc["tail_arc"] = sc["tail_arc"], sc["head_arc"]
+
+    parent = list(range(n_sc))
+    def find_root(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    next_sc, prev_sc = {}, {}
+    if n_sc > 1:
+        ty = np.array([sc["pts"][0, 1] for sc in active_sc], dtype=np.float64)
+        tx = np.array([sc["pts"][0, 0] for sc in active_sc], dtype=np.float64)
+        by = np.array([sc["pts"][-1, 1] for sc in active_sc], dtype=np.float64)
+        bx = np.array([sc["pts"][-1, 0] for sc in active_sc], dtype=np.float64)
+        cols = np.array([sc["col"] for sc in active_sc], dtype=np.float64)
+        by_top = np.argsort(ty)
+        tys = ty[by_top]
+        cand = []
+        for i in range(n_sc):
+            js = by_top[np.searchsorted(tys, by[i] - 15.0, "left"):np.searchsorted(tys, by[i] + 2500.0, "right")]
+            js = js[js != i]
+            if len(js) == 0:
+                continue
+            gap = np.maximum(ty[js] - by[i], 0.0)
+            dx = np.abs(tx[js] - bx[i])
+            cd = np.linalg.norm(cols[js] - cols[i], axis=1)
+            ok = (dx <= 20.0 + 0.08 * gap) & ((not has_img) or (cd <= 110.0))
+            for j, g_, d_, c_ in zip(js[ok].tolist(), gap[ok].tolist(), dx[ok].tolist(), cd[ok].tolist()):
+                cand.append((d_ + 0.05 * g_ + 0.3 * c_, i, int(j)))
+        cand.sort()
+        for _, i, j in cand:
+            if i in next_sc or j in prev_sc:
+                continue
+            ri, rj = find_root(i), find_root(j)
+            if ri == rj:
+                continue
+            parent[rj] = ri
+            next_sc[i] = j
+            prev_sc[j] = i
+
+    tracks, visited_t = [], set()
+    for pass_u in (True, False):
+        for i in range(n_sc):
+            if i not in visited_t and ((i not in prev_sc) if pass_u else True):
+                seq, cur = [], i
+                while cur is not None and cur not in visited_t:
+                    visited_t.add(cur)
+                    seq.append(cur)
+                    cur = next_sc.get(cur)
+                tracks.append(seq)
+
+    has_inzone = in_zone_u8 is not None
+    chains = []
+    for seq in tracks:
+        total_arc = sum(active_sc[k]["arc"] for k in seq)
+        if total_arc < min_chain_arc:
+            continue
+        conf_sum = sum(active_sc[k]["conf_sum"] for k in seq)
+        iz_sum = sum(active_sc[k]["iz_sum"] for k in seq)
+        m2_sum = sum(active_sc[k]["m2_sum"] for k in seq)
+        n_px = sum(active_sc[k]["n_px"] for k in seq)
+        chains.append({
+            "parts": [active_sc[k]["pts"] for k in seq],
+            "part_arcs": [(active_sc[k]["head_arc"], active_sc[k]["tail_arc"]) for k in seq],
+            "arc": total_arc,
+            "conf_sum": conf_sum,
+            "iz_sum": iz_sum,
+            "m2_sum": m2_sum,
+            "n_px": n_px,
+            "orig_mean_conf": conf_sum / max(1, n_px),
+            "mean_in_zone": (iz_sum / max(1, n_px)) if has_inzone else 0.0,
+            "mean_mult2": m2_sum / max(1, n_px),
+            "head_arc": active_sc[seq[0]]["head_arc"],
+            "tail_arc": active_sc[seq[-1]]["tail_arc"],
+            "arc_ids": [aid for k in seq for aid in active_sc[k]["arc_ids"]],
+        })
+
+    return {
+        "empty": len(chains) == 0,
+        "has_inzone": has_inzone,
+        "arcs": arcs,
+        "zone_in": zone_in,
+        "zone_out": zone_out,
+        "next_arc": next_arc,
+        "prev_arc": prev_arc,
+        "cap_used_arcs": cap_used_arcs,
+        "chains": chains,
+    }
+
+
+def _ols_end_slope_pts(pts: np.ndarray, from_top: bool, max_pts: int = 36) -> float:
+    if len(pts) < 2:
+        return 0.0
+    pts_c = pts[2:-2] if len(pts) >= 12 else pts
+    if from_top:
+        sub = pts_c[pts_c[:, 1] <= pts_c[0, 1] + 40.0]
+        if len(sub) < 2:
+            sub = pts_c[:min(max_pts, len(pts_c))]
+        elif len(sub) > max_pts:
+            sub = sub[:max_pts]
+    else:
+        sub = pts_c[pts_c[:, 1] >= pts_c[-1, 1] - 40.0]
+        if len(sub) < 2:
+            sub = pts_c[-min(max_pts, len(pts_c)):]
+        elif len(sub) > max_pts:
+            sub = sub[-max_pts:]
+    yr, xr = sub[:, 1].astype(np.float64), sub[:, 0].astype(np.float64)
+    if float(yr.max() - yr.min()) < 1.5 or len(sub) < 3:
+        return float(np.clip((xr[-1] - xr[0]) / max(0.5, float(yr[-1] - yr[0])), -40.0, 40.0))
+    ym, xm = float(yr.mean()), float(xr.mean())
+    vy = yr - ym
+    return float(np.clip(np.dot(vy, xr - xm) / max(1e-6, float(np.dot(vy, vy))), -40.0, 40.0))
+
+
+def _parts_median_rgb(pts: np.ndarray, image: np.ndarray | None, from_top: bool | None) -> np.ndarray:
+    if image is None or len(pts) == 0:
+        return np.zeros(3, dtype=np.float64)
+    H, W = image.shape[:2]
+    pts_c = pts[2:-2] if len(pts) >= 12 else pts
+    if from_top is True:
+        sel = pts_c[:min(25, len(pts_c))]
+    elif from_top is False:
+        sel = pts_c[-min(25, len(pts_c)):]
+    else:
+        sel = pts_c[::max(1, len(pts_c) // 32)]
+    ys = np.clip(np.rint(sel[:, 1]).astype(np.int32), 0, H - 1)
+    xs = np.clip(np.rint(sel[:, 0]).astype(np.int32), 0, W - 1)
+    return np.median(image[ys, xs].astype(np.float64), axis=0)
+
+
+def _apply_wrap_or_prob_chord(
+    chains_in: list[dict],
+    image: np.ndarray | None,
+    prob_max3_u8: np.ndarray | None = None,
+    has_inzone: bool = False,
+) -> list[dict]:
+    n_ch = len(chains_in)
+    if n_ch < 2:
+        return copy.deepcopy(chains_in)
+    has_img = image is not None
+    has_p3 = prob_max3_u8 is not None
+    if has_p3:
+        H_p, W_p = prob_max3_u8.shape
+        t_samp = np.linspace(0.06, 0.94, 32)
+    meta = []
+    for ch in chains_in:
+        p0, p1 = ch["parts"][0], ch["parts"][-1]
+        meta.append({
+            "tx": float(p0[0, 0]), "ty": float(p0[0, 1]),
+            "bx": float(p1[-1, 0]), "by": float(p1[-1, 1]),
+            "vxt": _ols_end_slope_pts(p0, from_top=True),
+            "vxb": _ols_end_slope_pts(p1, from_top=False),
+            "ct": _parts_median_rgb(p0, image, from_top=True),
+            "cb": _parts_median_rgb(p1, image, from_top=False),
+            "arc": ch["arc"],
+        })
+
+    MAX_W_COST = 32.0
+    C = np.full((n_ch, n_ch), INF, dtype=np.float64)
+    for i in range(n_ch):
+        ci = meta[i]
+        if ci["arc"] < 80.0:
+            continue
+        for j in range(n_ch):
+            if i == j:
+                continue
+            cj = meta[j]
+            if cj["arc"] < 80.0:
+                continue
+            dy = cj["ty"] - ci["by"]
+            dx_signed = cj["tx"] - ci["bx"]
+            abs_dx = abs(dx_signed)
+            cd = float(np.linalg.norm(ci["cb"] - cj["ct"])) if has_img else 0.0
+            best_ij = INF
+
+            if (
+                -3.0 <= dy <= 26.0
+                and 180.0 <= abs_dx <= 2200.0
+                and abs(ci["vxb"]) >= 0.16
+                and abs(cj["vxt"]) >= 0.16
+                and ci["vxb"] * cj["vxt"] > 0.0
+                and dx_signed * ci["vxb"] < 0.0
+                and ((not has_img) or cd <= 48.0)
+            ):
+                cost_a = abs(dy) + 8.0 * abs(math.atan(ci["vxb"]) - math.atan(cj["vxt"])) + (0.15 * cd if has_img else 0.0)
+                if cost_a < MAX_W_COST:
+                    best_ij = cost_a
+
+            if (
+                has_p3
+                and -2.0 <= dy <= 20.0
+                and 80.0 <= abs_dx <= 2200.0
+                and abs_dx >= 4.0 * max(1.0, abs(dy))
+                and ((not has_img) or cd <= 42.0)
+            ):
+                xs = np.clip(np.rint(ci["bx"] + t_samp * dx_signed).astype(np.int32), 0, W_p - 1)
+                ys = np.clip(np.rint(ci["by"] + t_samp * dy).astype(np.int32), 0, H_p - 1)
+                p3 = prob_max3_u8[ys, xs].astype(np.float64) / 255.0
+                if float((p3 >= 0.18).mean()) >= 0.75:
+                    mean_p3 = float(p3.mean())
+                    if mean_p3 >= 0.28:
+                        d_ang = abs(math.atan(ci["vxb"]) - math.atan(cj["vxt"]))
+                        cost_b = 0.6 * abs(dy) + 18.0 * (1.0 - mean_p3) + (0.18 * cd if has_img else 0.0) + 2.0 * min(d_ang, 1.5)
+                        if cost_b < 24.0 and cost_b < best_ij:
+                            best_ij = cost_b
+
+            if best_ij < MAX_W_COST:
+                C[i, j] = best_ij
+
+    slack = np.full((n_ch, n_ch), INF, dtype=np.float64)
+    np.fill_diagonal(slack, MAX_W_COST)
+    ri, ci_idx = linear_sum_assignment(np.hstack([C, slack]))
+    edges = [(float(C[r_i, c_i]), r_i, c_i) for r_i, c_i in zip(ri.tolist(), ci_idx.tolist()) if c_i < n_ch and C[r_i, c_i] < MAX_W_COST]
+    edges.sort()
+    parent = list(range(n_ch))
+    def find_r(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    nxt, prv = {}, {}
+    for _, u, v in edges:
+        ru, rv = find_r(u), find_r(v)
+        if ru != rv and u not in nxt and v not in prv:
+            parent[rv] = ru
+            nxt[u] = v
+            prv[v] = u
+
+    out_chains = []
+    vis = set()
+    for pass_u in (True, False):
+        for i in range(n_ch):
+            if i not in vis and ((i not in prv) if pass_u else True):
+                seq, cur = [], i
+                while cur is not None and cur not in vis:
+                    vis.add(cur)
+                    seq.append(cur)
+                    cur = nxt.get(cur)
+                if len(seq) == 1:
+                    c = chains_in[seq[0]]
+                    out_chains.append({
+                        "parts": [p.copy() for p in c["parts"]],
+                        "part_arcs": list(c["part_arcs"]),
+                        "arc": c["arc"],
+                        "conf_sum": c["conf_sum"],
+                        "iz_sum": c["iz_sum"],
+                        "m2_sum": c["m2_sum"],
+                        "n_px": c["n_px"],
+                        "orig_mean_conf": c["orig_mean_conf"],
+                        "mean_in_zone": c["mean_in_zone"],
+                        "mean_mult2": c["mean_mult2"],
+                        "head_arc": c["head_arc"],
+                        "tail_arc": c["tail_arc"],
+                        "arc_ids": list(c["arc_ids"]),
+                    })
+                else:
+                    merged_parts: list[np.ndarray] = []
+                    merged_pas: list[tuple[int, int]] = []
+                    merged_aids: list[int] = []
+                    tot_arc, tot_conf, tot_iz, tot_m2, tot_npx = 0.0, 0.0, 0.0, 0.0, 0
+                    for idx_s, c_idx in enumerate(seq):
+                        ch_s = chains_in[c_idx]
+                        merged_aids.extend(ch_s["arc_ids"])
+                        tot_arc += ch_s["arc"]
+                        tot_conf += ch_s["conf_sum"]
+                        tot_iz += ch_s["iz_sum"]
+                        tot_m2 += ch_s["m2_sum"]
+                        tot_npx += ch_s["n_px"]
+                        if idx_s == 0:
+                            merged_parts.extend([p.copy() for p in ch_s["parts"]])
+                            merged_pas.extend(list(ch_s["part_arcs"]))
+                        else:
+                            p_end = merged_parts[-1][-1]
+                            p_beg = ch_s["parts"][0][0]
+                            tot_arc += float(np.hypot(p_beg[0] - p_end[0], p_beg[1] - p_end[1]))
+                            merged_parts[-1] = np.vstack([merged_parts[-1], ch_s["parts"][0]])
+                            merged_pas[-1] = (merged_pas[-1][0], ch_s["part_arcs"][0][1])
+                            merged_parts.extend([p.copy() for p in ch_s["parts"][1:]])
+                            merged_pas.extend(list(ch_s["part_arcs"][1:]))
+                    out_chains.append({
+                        "parts": merged_parts,
+                        "part_arcs": merged_pas,
+                        "arc": tot_arc,
+                        "conf_sum": tot_conf,
+                        "iz_sum": tot_iz,
+                        "m2_sum": tot_m2,
+                        "n_px": tot_npx,
+                        "orig_mean_conf": tot_conf / max(1, tot_npx),
+                        "mean_in_zone": (tot_iz / max(1, tot_npx)) if has_inzone else 0.0,
+                        "mean_mult2": tot_m2 / max(1, tot_npx),
+                        "head_arc": chains_in[seq[0]]["head_arc"],
+                        "tail_arc": chains_in[seq[-1]]["tail_arc"],
+                        "arc_ids": merged_aids,
+                    })
+    return out_chains
+
+
+def _build_arc_to_chain(chains: list[dict]) -> dict[int, int]:
+    a2c: dict[int, int] = {}
+    for cid, ch in enumerate(chains):
+        for aid in ch["arc_ids"]:
+            a2c[aid] = cid
+    return a2c
+
+
+def _best_tail_host(ta: int, y_bot: float, self_cid: int, arcs, zone_out, next_arc, cap_used, arc_to_chain, chains, has_img: bool):
+    if ta < 0 or ta in next_arc or ta in cap_used:
+        return None
+    oz = arcs[ta]["out_z"]
+    if oz < 0 or abs(float(arcs[ta]["pts"][-1, 1]) - y_bot) > 2.0:
+        return None
+    best_h, best_c = -1, INF
+    for bh in zone_out.get(oz, []):
+        h = arc_to_chain.get(bh, -1)
+        if h < 0 or h == self_cid or chains[h]["arc"] < 160.0:
+            continue
+        cost = _v7_zone_cost(arcs[ta], arcs[bh], has_img)
+        if cost < best_c:
+            best_c, best_h = cost, h
+    return (best_h, best_c, oz) if (best_h >= 0 and best_c < 3.5) else None
+
+
+def _best_head_host(ha: int, y_top: float, self_cid: int, arcs, zone_in, prev_arc, cap_used, arc_to_chain, chains, has_img: bool):
+    if ha < 0 or ha in prev_arc or ha in cap_used:
+        return None
+    iz = arcs[ha]["in_z"]
+    if iz < 0 or abs(float(arcs[ha]["pts"][0, 1]) - y_top) > 2.0:
+        return None
+    best_h, best_c = -1, INF
+    for ah in zone_in.get(iz, []):
+        h = arc_to_chain.get(ah, -1)
+        if h < 0 or h == self_cid or chains[h]["arc"] < 160.0:
+            continue
+        cost = _v7_zone_cost(arcs[ah], arcs[ha], has_img)
+        if cost < best_c:
+            best_c, best_h = cost, h
+    return (best_h, best_c, iz) if (best_h >= 0 and best_c < 3.5) else None
+
+
+def _find_orphan_host_attachments(state: dict, chains: list[dict], image: np.ndarray | None):
+    arcs = state["arcs"]
+    zone_in = state["zone_in"]
+    zone_out = state["zone_out"]
+    next_arc = state["next_arc"]
+    prev_arc = state["prev_arc"]
+    cap_used = state["cap_used_arcs"]
+    has_img = image is not None
+    arc_to_chain = _build_arc_to_chain(chains)
+
+    orphan_tails: dict[int, tuple[int, float, float, float, int]] = {}
+    orphan_heads: dict[int, tuple[int, float, float, float, int]] = {}
+
+    for c_idx, ch in enumerate(chains):
+        if ch["arc"] < 80.0:
+            continue
+        y_bot = float(ch["parts"][-1][-1, 1])
+        x_bot = float(ch["parts"][-1][-1, 0])
+        th = _best_tail_host(ch["tail_arc"], y_bot, c_idx, arcs, zone_out, next_arc, cap_used, arc_to_chain, chains, has_img)
+        if th is not None:
+            orphan_tails[c_idx] = (th[0], th[1], y_bot, x_bot, th[2])
+
+        y_top = float(ch["parts"][0][0, 1])
+        x_top = float(ch["parts"][0][0, 0])
+        hh = _best_head_host(ch["head_arc"], y_top, c_idx, arcs, zone_in, prev_arc, cap_used, arc_to_chain, chains, has_img)
+        if hh is not None:
+            orphan_heads[c_idx] = (hh[0], hh[1], y_top, x_top, hh[2])
+
+    return orphan_tails, orphan_heads
+
+
+def _apply_s2_host_bridge(state: dict, chains_in: list[dict], image: np.ndarray | None) -> list[dict]:
+    has_img = image is not None
+    has_inzone = bool(state.get("has_inzone", False))
+    arcs = state["arcs"]
+    zone_in = state["zone_in"]
+    zone_out = state["zone_out"]
+    next_arc = state["next_arc"]
+    prev_arc = state["prev_arc"]
+    cap_used = state["cap_used_arcs"]
+    arc_to_chain = _build_arc_to_chain(chains_in)
+
+    chains_work = copy.deepcopy(chains_in)
+    for c_idx, ch in enumerate(chains_work):
+        if len(ch["parts"]) < 2 or ch["arc"] < 80.0:
+            continue
+        new_parts: list[np.ndarray] = [ch["parts"][0]]
+        new_pas: list[tuple[int, int]] = [ch["part_arcs"][0]]
+        for p_k in range(len(ch["parts"]) - 1):
+            p_left = new_parts[-1]
+            p_right = ch["parts"][p_k + 1]
+            pa_left = new_pas[-1]
+            pa_right = ch["part_arcs"][p_k + 1]
+            y_bi = float(p_left[-1, 1])
+            y_tj = float(p_right[0, 1])
+            span_y = y_tj - y_bi
+            bridged = False
+            if 10.0 <= span_y <= 4800.0:
+                th = _best_tail_host(pa_left[1], y_bi, c_idx, arcs, zone_out, next_arc, cap_used, arc_to_chain, chains_in, has_img)
+                hh = _best_head_host(pa_right[0], y_tj, c_idx, arcs, zone_in, prev_arc, cap_used, arc_to_chain, chains_in, has_img)
+                if th is not None and hh is not None and th[0] == hh[0]:
+                    h = th[0]
+                    cd = float(np.linalg.norm(_parts_median_rgb(p_left, image, from_top=False) - _parts_median_rgb(p_right, image, from_top=True))) if has_img else 0.0
+                    if (not has_img) or cd <= 55.0:
+                        bp = _slice_parts_y(chains_in[h]["parts"], y_bi, y_tj)
+                        bp_arc = sum(_arc_length(p) for p in bp)
+                        if bp and bp_arc >= 0.75 * span_y:
+                            new_parts = _join_parts_list(new_parts, bp, dy_join=25.0, dx_join=60.0)
+                            new_parts = _join_parts_list(new_parts, [p_right], dy_join=25.0, dx_join=60.0)
+                            new_pas[-1] = (pa_left[0], pa_right[1])
+                            while len(new_pas) < len(new_parts):
+                                new_pas.append((pa_right[0], pa_right[1]))
+                            ch["arc"] += bp_arc
+                            bridged = True
+            if not bridged:
+                new_parts.append(p_right)
+                new_pas.append(pa_right)
+        ch["parts"] = new_parts
+        ch["part_arcs"] = new_pas
+
+    orphan_tails, orphan_heads = _find_orphan_host_attachments(state, chains_work, image)
+    tail_ids = sorted(orphan_tails.keys())
+    head_ids = sorted(orphan_heads.keys())
+    if not tail_ids or not head_ids:
+        return chains_work
+
+    tail_cols = {i: _parts_median_rgb(chains_work[i]["parts"][-1], image, from_top=False) for i in tail_ids}
+    head_cols = {j: _parts_median_rgb(chains_work[j]["parts"][0], image, from_top=True) for j in head_ids}
+
+    nt, nh = len(tail_ids), len(head_ids)
+    MAX_B_COST = 8.0
+    C = np.full((nt, nh), INF, dtype=np.float64)
+    bridge_cache: dict[tuple[int, int], tuple[list[np.ndarray], float]] = {}
+
+    for ti, i in enumerate(tail_ids):
+        h_i, c_i, y_bi, _, _ = orphan_tails[i]
+        for hj, j in enumerate(head_ids):
+            if i == j:
+                continue
+            h_j, c_j, y_tj, _, _ = orphan_heads[j]
+            if h_i != h_j:
+                continue
+            span_y = y_tj - y_bi
+            if span_y < 10.0 or span_y > 4800.0:
+                continue
+            cd = float(np.linalg.norm(tail_cols[i] - head_cols[j])) if has_img else 0.0
+            if has_img and cd > 55.0:
+                continue
+            bp = _slice_parts_y(chains_work[h_i]["parts"], y_bi, y_tj)
+            bp_arc = sum(_arc_length(p) for p in bp)
+            if bp_arc < 0.75 * span_y or not bp:
+                continue
+            cost = c_i + c_j + 0.0005 * span_y + (0.06 * cd if has_img else 0.0)
+            if cost < MAX_B_COST:
+                C[ti, hj] = cost
+                bridge_cache[(i, j)] = (bp, bp_arc)
+
+    if not bridge_cache:
+        return chains_work
+
+    slack = np.full((nt, nt), INF, dtype=np.float64)
+    np.fill_diagonal(slack, MAX_B_COST)
+    ri, ci_idx = linear_sum_assignment(np.hstack([C, slack]))
+    edges = [(float(C[r_i, c_i]), tail_ids[r_i], head_ids[c_i]) for r_i, c_i in zip(ri.tolist(), ci_idx.tolist()) if c_i < nh and C[r_i, c_i] < MAX_B_COST]
+    edges.sort()
+
+    n_ch = len(chains_work)
+    parent = list(range(n_ch))
+    def find_r(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    nxt, prv = {}, {}
+    for _, u, v in edges:
+        ru, rv = find_r(u), find_r(v)
+        if ru != rv and u not in nxt and v not in prv:
+            parent[rv] = ru
+            nxt[u] = v
+            prv[v] = u
+
+    if not nxt:
+        return chains_work
+
+    out_chains = []
+    vis = set()
+    for pass_u in (True, False):
+        for i in range(n_ch):
+            if i not in vis and ((i not in prv) if pass_u else True):
+                seq, cur = [], i
+                while cur is not None and cur not in vis:
+                    vis.add(cur)
+                    seq.append(cur)
+                    cur = nxt.get(cur)
+                if len(seq) == 1:
+                    c = chains_work[seq[0]]
+                    out_chains.append({
+                        "parts": [p.copy() for p in c["parts"]],
+                        "part_arcs": list(c["part_arcs"]),
+                        "arc": c["arc"],
+                        "conf_sum": c["conf_sum"],
+                        "iz_sum": c["iz_sum"],
+                        "m2_sum": c["m2_sum"],
+                        "n_px": c["n_px"],
+                        "orig_mean_conf": c["orig_mean_conf"],
+                        "mean_in_zone": c["mean_in_zone"],
+                        "mean_mult2": c["mean_mult2"],
+                        "head_arc": c["head_arc"],
+                        "tail_arc": c["tail_arc"],
+                        "arc_ids": list(c["arc_ids"]),
+                    })
+                else:
+                    merged_parts = [p.copy() for p in chains_work[seq[0]]["parts"]]
+                    merged_pas = list(chains_work[seq[0]]["part_arcs"])
+                    merged_aids = list(chains_work[seq[0]]["arc_ids"])
+                    tot_arc = chains_work[seq[0]]["arc"]
+                    tot_conf = chains_work[seq[0]]["conf_sum"]
+                    tot_iz = chains_work[seq[0]]["iz_sum"]
+                    tot_m2 = chains_work[seq[0]]["m2_sum"]
+                    tot_npx = chains_work[seq[0]]["n_px"]
+                    for idx_s in range(len(seq) - 1):
+                        u_id, v_id = seq[idx_s], seq[idx_s + 1]
+                        bp, bp_arc = bridge_cache[(u_id, v_id)]
+                        merged_parts = _join_parts_list(merged_parts, bp, dy_join=25.0, dx_join=60.0)
+                        merged_parts = _join_parts_list(merged_parts, chains_work[v_id]["parts"], dy_join=25.0, dx_join=60.0)
+                        merged_pas = [(merged_pas[0][0], chains_work[v_id]["part_arcs"][-1][1])]
+                        while len(merged_pas) < len(merged_parts):
+                            merged_pas.append(merged_pas[0])
+                        merged_aids.extend(chains_work[v_id]["arc_ids"])
+                        tot_arc += bp_arc + chains_work[v_id]["arc"]
+                        tot_conf += chains_work[v_id]["conf_sum"]
+                        tot_iz += chains_work[v_id]["iz_sum"]
+                        tot_m2 += chains_work[v_id]["m2_sum"]
+                        tot_npx += chains_work[v_id]["n_px"]
+                    out_chains.append({
+                        "parts": merged_parts,
+                        "part_arcs": merged_pas,
+                        "arc": tot_arc,
+                        "conf_sum": tot_conf,
+                        "iz_sum": tot_iz,
+                        "m2_sum": tot_m2,
+                        "n_px": tot_npx,
+                        "orig_mean_conf": tot_conf / max(1, tot_npx),
+                        "mean_in_zone": (tot_iz / max(1, tot_npx)) if has_inzone else 0.0,
+                        "mean_mult2": tot_m2 / max(1, tot_npx),
+                        "head_arc": chains_work[seq[0]]["head_arc"],
+                        "tail_arc": chains_work[seq[-1]]["tail_arc"],
+                        "arc_ids": merged_aids,
+                    })
+    return out_chains
+
+
+def _apply_s3_win_graft(state: dict, chains_in: list[dict], image: np.ndarray | None) -> list[dict]:
+    host_ref = copy.deepcopy(chains_in)
+    orphan_tails, orphan_heads = _find_orphan_host_attachments(state, host_ref, image)
+    out = copy.deepcopy(chains_in)
+
+    best_by_h_oz: dict[tuple[int, int], tuple[float, int, float]] = {}
+    for c_i, (h, cost_i, y_z, _, oz) in orphan_tails.items():
+        if cost_i >= 2.6:
+            continue
+        k_hz = (h, oz)
+        if k_hz not in best_by_h_oz or cost_i < best_by_h_oz[k_hz][0]:
+            best_by_h_oz[k_hz] = (cost_i, c_i, y_z)
+
+    for (h, _), (_, c_i, y_z) in best_by_h_oz.items():
+        k_w = int(math.floor(y_z / float(WINDOW)))
+        yw_lo = k_w * float(WINDOW) + 1.0
+        yw_hi = (k_w + 1) * float(WINDOW) - 1.0
+        if _arc_in_y_band(host_ref[c_i]["parts"], yw_lo, yw_hi) < 80.0 or (yw_hi - y_z) < 45.0:
+            continue
+        graft = _slice_parts_y(host_ref[h]["parts"], y_z + 1.0, yw_hi)
+        g_arc = sum(_arc_length(p) for p in graft)
+        if g_arc >= 40.0:
+            out[c_i]["parts"] = _join_parts_list(out[c_i]["parts"], graft, dy_join=25.0, dx_join=60.0)
+            out[c_i]["arc"] += g_arc
+
+    best_by_h_iz: dict[tuple[int, int], tuple[float, int, float]] = {}
+    for c_j, (h, cost_j, y_z, _, iz) in orphan_heads.items():
+        if cost_j >= 2.6:
+            continue
+        k_hz = (h, iz)
+        if k_hz not in best_by_h_iz or cost_j < best_by_h_iz[k_hz][0]:
+            best_by_h_iz[k_hz] = (cost_j, c_j, y_z)
+
+    for (h, _), (_, c_j, y_z) in best_by_h_iz.items():
+        k_w = int(math.floor(y_z / float(WINDOW)))
+        yw_lo = k_w * float(WINDOW) + 1.0
+        yw_hi = (k_w + 1) * float(WINDOW) - 1.0
+        if _arc_in_y_band(host_ref[c_j]["parts"], yw_lo, yw_hi) < 80.0 or (y_z - yw_lo) < 45.0:
+            continue
+        graft = _slice_parts_y(host_ref[h]["parts"], yw_lo, y_z - 1.0)
+        g_arc = sum(_arc_length(p) for p in graft)
+        if g_arc >= 40.0:
+            out[c_j]["parts"] = _join_parts_list(graft, out[c_j]["parts"], dy_join=25.0, dx_join=60.0)
+            out[c_j]["arc"] += g_arc
+
+    return out
+
+
+def chains_to_scored_tracks(
+    chains: list[dict],
+    min_track_len: float = 120.0,
+    dp_tol: float = 1.0,
+    min_in_zone: float = 0.0,
+    has_inzone: bool = False,
+) -> list[tuple[float, float, list]]:
+    scored: list[tuple[float, float, list]] = []
+    for ch in chains:
+        if ch["arc"] < min_track_len:
+            continue
+        if has_inzone and min_in_zone > 0.0 and float(ch.get("mean_in_zone", 0.0)) < min_in_zone:
+            continue
+        mean_conf = float(ch["orig_mean_conf"])
+        poly: list = []
+        for idx_p, arr in enumerate(ch["parts"]):
+            if idx_p > 0:
+                poly.append(None)
+            poly.extend(np.rint(_simplify_poly(arr, dp_tol)).astype(int).tolist())
+        poly = cap_part_length(poly)
+        if sum(1 for pt in poly if pt is not None) >= 2:
+            scored.append((mean_conf, ch["arc"], poly))
+    return scored
+
+
+def extract_c4b_scored(
+    prob_u8: np.ndarray,
+    image: np.ndarray | None = None,
+    valley_u8: np.ndarray | None = None,
+    in_zone_u8: np.ndarray | None = None,
+    mult2_u8: np.ndarray | None = None,
+    hi_thr: float = SEL_HI,
+    lo_thr: float = SEL_LO,
+    valley_alpha: float = 0.65,
+    min_prom: float = 0.08,
+    min_peak_p: float = 0.48,
+    max_valley_p: float = 0.86,
+    min_in_zone: float = 0.0,
+) -> tuple[list[tuple[float, float, list]], dict]:
+    """Run vectorized `C4b` (`v2` valley carve + sparse bimodal split + DAG guard + C1b + S2 + S3)."""
+    t0 = time.perf_counter()
+    prob_eff = carve_valley_prob_u8(prob_u8, valley_u8, alpha=valley_alpha)
+    fg = hysteresis_mask(prob_eff, hi_thr=hi_thr, lo_thr=lo_thr)
+    st = extract_fast_chain_state(
+        fg,
+        image=image,
+        prob_u8=prob_u8,
+        split_prob_u8=prob_eff,
+        in_zone_u8=in_zone_u8,
+        mult2_u8=mult2_u8,
+        split_valleys=True,
+        min_prom=min_prom,
+        min_peak_p=min_peak_p,
+        max_valley_p=max_valley_p,
+        use_prob_centroid=True,
+        min_chain_arc=80.0,
+    )
+    if st.get("empty", True):
+        return [], {"elapsed_ms": (time.perf_counter() - t0) * 1000.0, "chains": []}
+
+    prob_max3 = cv2.dilate(prob_eff, np.ones((3, 3), dtype=np.uint8))
+    c_1b = _apply_wrap_or_prob_chord(st["chains"], image=image, prob_max3_u8=prob_max3, has_inzone=st["has_inzone"])
+    c_s2 = _apply_s2_host_bridge(st, c_1b, image=image)
+    c_s3 = _apply_s3_win_graft(st, c_s2, image=image)
+    scored = chains_to_scored_tracks(c_s3, min_in_zone=min_in_zone, has_inzone=st["has_inzone"])
+    return scored, {"elapsed_ms": (time.perf_counter() - t0) * 1000.0, "chains": c_s3}
+
+
+def extract_c4b_curves(
+    prob_u8: np.ndarray,
+    image: np.ndarray | None = None,
+    valley_u8: np.ndarray | None = None,
+    in_zone_u8: np.ndarray | None = None,
+    mult2_u8: np.ndarray | None = None,
+    min_conf: float = REF_CONF,
+    hi_thr: float = SEL_HI,
+    lo_thr: float = SEL_LO,
+    valley_alpha: float = 0.65,
+    min_prom: float = 0.08,
+    min_peak_p: float = 0.48,
+    min_in_zone: float = 0.0,
+    enable_slot_pack: bool = True,
+) -> tuple[list, dict]:
+    """Filter `extract_c4b_scored` at `min_conf` and optionally apply `S5` integer slot recycling."""
+    scored, meta = extract_c4b_scored(
+        prob_u8,
+        image=image,
+        valley_u8=valley_u8,
+        in_zone_u8=in_zone_u8,
+        mult2_u8=mult2_u8,
+        hi_thr=hi_thr,
+        lo_thr=lo_thr,
+        valley_alpha=valley_alpha,
+        min_prom=min_prom,
+        min_peak_p=min_peak_p,
+        min_in_zone=min_in_zone,
+    )
+    curves = format_curves_at_conf(scored, min_conf=min_conf, linear_rank=True)
+    if enable_slot_pack and curves:
+        curves, _ = slice_and_pack_window_slots(curves, eps_y=0.6, round_decimals=0)
+    return curves, meta
+
+# --- Phase 4 Linker + MCF + 2-Round Ranker ---
+"""Phase 4: Non-Destructive Reeb Graph -> 5-Fold OOF GBDT Linker -> `SimpleMinCostFlow` (`k=2`) -> 2-Round Window Ranker."""
+
+
+
+
+
+EDGE_FEATURE_NAMES: tuple[str, ...] = (
+    "edge_type_zone",
+    "edge_type_gap",
+    "edge_type_wrap",
+    "dy",
+    "dx_signed",
+    "abs_dx",
+    "chord_dist",
+    "arc_i",
+    "arc_j",
+    "arc_min",
+    "stem_mult_i",
+    "stem_mult_j",
+    "mean_conf_i",
+    "mean_conf_j",
+    "err_clamp_6",
+    "err_full_6",
+    "err_full_20",
+    "err_full_40",
+    "d_ang_6",
+    "d_ang_20",
+    "d_ang_40",
+    "rgb_dist",
+    "lab_de",
+    "d_width",
+    "wrap_slope_prod",
+    "wrap_sign_inv",
+    "bridge_prob_mean",
+    "bridge_prob_min",
+    "bridge_valley_max",
+    "bridge_dark_ink_frac",
+    "u_chord_cos",
+    "rank_out_i",
+    "margin_out_i",
+    "rank_in_j",
+    "margin_in_j",
+)
+
+R1_FEATURE_NAMES: tuple[str, ...] = (
+    "win_arc",
+    "curve_total_arc",
+    "arc_ratio_win",
+    "mean_conf",
+    "mean_in_zone",
+    "has_in_zone",
+    "mean_mult2",
+    "stem_mult_max",
+    "stem_mult_mean",
+    "n_parts_in_win",
+    "y_span",
+    "x_span",
+    "tortuosity",
+    "frac_wrapped",
+    "x_center_norm",
+    "edge_prob_mean",
+    "edge_prob_min",
+    "body_dark_frac",
+)
+
+R2_FEATURE_NAMES: tuple[str, ...] = R1_FEATURE_NAMES + (
+    "r1_score",
+    "rank_in_win",
+    "n_cands_in_win",
+    "r1_gap_to_top",
+    "r1_gap_to_prev",
+    "frac_within_2px_prev",
+    "frac_within_4px_prev",
+    "novel_arc_4px",
+    "prev_best_mult2",
+    "in_zone_diff_from_top",
+)
+
+
+def _try_make_lgbm_classifier(seed: int, n_samples: int = 1000):
+    min_child = min(20, max(2, int(n_samples) // 12))
+    try:
+
+        return LGBMClassifier(
+            n_estimators=260,
+            learning_rate=0.05,
+            num_leaves=31,
+            min_child_samples=min_child,
+            subsample=0.85,
+            subsample_freq=1,
+            colsample_bytree=0.85,
+            random_state=seed,
+            n_jobs=1,
+            verbose=-1,
+        )
+    except Exception:
+        return HistGradientBoostingClassifier(
+            max_iter=240,
+            learning_rate=0.06,
+            max_leaf_nodes=31,
+            min_samples_leaf=min_child,
+            random_state=seed,
+        )
+
+
+def _try_make_lgbm_regressor(seed: int, n_samples: int = 1000):
+    min_child = min(20, max(2, int(n_samples) // 12))
+    try:
+
+        return LGBMRegressor(
+            n_estimators=260,
+            learning_rate=0.05,
+            num_leaves=31,
+            min_child_samples=min_child,
+            subsample=0.85,
+            subsample_freq=1,
+            colsample_bytree=0.85,
+            random_state=seed,
+            n_jobs=1,
+            verbose=-1,
+        )
+    except Exception:
+        return HistGradientBoostingRegressor(
+            max_iter=240,
+            learning_rate=0.06,
+            max_leaf_nodes=31,
+            min_samples_leaf=min_child,
+            random_state=seed,
+        )
+
+
+def _ols_end_slope(pts: np.ndarray, from_top: bool, win_y: float, max_pts: int = 64) -> float:
+    if len(pts) < 2:
+        return 0.0
+    pts_c = pts[2:-2] if len(pts) >= 12 else pts
+    if from_top:
+        sub = pts_c[pts_c[:, 1] <= pts_c[0, 1] + win_y]
+        if len(sub) < 2:
+            sub = pts_c[:min(max_pts, len(pts_c))]
+        elif len(sub) > max_pts:
+            sub = sub[:max_pts]
+    else:
+        sub = pts_c[pts_c[:, 1] >= pts_c[-1, 1] - win_y]
+        if len(sub) < 2:
+            sub = pts_c[-min(max_pts, len(pts_c)):]
+        elif len(sub) > max_pts:
+            sub = sub[-max_pts:]
+    yr, xr = sub[:, 1].astype(np.float64), sub[:, 0].astype(np.float64)
+    if float(yr.max() - yr.min()) < 1.5 or len(sub) < 3:
+        return float(np.clip((xr[-1] - xr[0]) / max(0.5, float(yr[-1] - yr[0])), -40.0, 40.0))
+    ym, xm = float(yr.mean()), float(xr.mean())
+    vy = yr - ym
+    return float(np.clip(np.dot(vy, xr - xm) / max(1e-6, float(np.dot(vy, vy))), -40.0, 40.0))
+
+
+def _rgb_to_lab(rgb: np.ndarray) -> np.ndarray:
+    arr = np.clip(np.rint(rgb), 0, 255).astype(np.uint8).reshape(1, 1, 3)
+    return cv2.cvtColor(arr, cv2.COLOR_RGB2Lab).reshape(3).astype(np.float64)
+
+
+def _sample_v2_chord(pts: np.ndarray, u_dn: np.ndarray | None, from_bot: bool) -> np.ndarray:
+    if u_dn is None or len(pts) == 0:
+        return np.zeros(2, dtype=np.float64)
+    H, W = u_dn.shape[:2]
+    sel = pts[-min(5, len(pts)):] if from_bot else pts[:min(5, len(pts))]
+    ys = np.clip(np.rint(sel[:, 1]).astype(np.int32), 0, H - 1)
+    xs = np.clip(np.rint(sel[:, 0]).astype(np.int32), 0, W - 1)
+    v = np.mean(u_dn[ys, xs].astype(np.float64), axis=0)
+    norm = float(np.hypot(v[0], v[1]))
+    return (v / norm) if norm > 1e-6 else np.zeros(2, dtype=np.float64)
+
+
+def extract_atomic_reeb_graph(
+    fg: np.ndarray,
+    image: np.ndarray | None = None,
+    prob_u8: np.ndarray | None = None,
+    split_prob_u8: np.ndarray | None = None,
+    valley_u8: np.ndarray | None = None,
+    in_zone_u8: np.ndarray | None = None,
+    mult2_u8: np.ndarray | None = None,
+    u_left_dn: np.ndarray | None = None,
+    u_right_dn: np.ndarray | None = None,
+    min_prom: float = 0.08,
+    min_peak_p: float = 0.48,
+    max_valley_p: float = 0.86,
+    min_arc_len: float = 12.0,
+) -> dict[str, Any]:
+    """Extract non-destructive atomic Reeb arcs with shared-stem multiplicity & rich geometry."""
+    run_y, run_x0, run_x1, row_ptr, y_min, H_sub = _extract_runs(fg)
+    if len(run_y) < 4:
+        return {"empty": True, "arcs": [], "image_hw": fg.shape[:2]}
+
+    split_side, valley_x = None, None
+    p_split_src = split_prob_u8 if split_prob_u8 is not None else prob_u8
+    if p_split_src is not None:
+        run_y, run_x0, run_x1, row_ptr, split_side, valley_x = split_bimodal_runs_fast(
+            run_y,
+            run_x0,
+            run_x1,
+            row_ptr,
+            y_min,
+            H_sub,
+            p_split_src,
+            min_prom=min_prom,
+            min_peak_p=min_peak_p,
+            max_valley_p=max_valley_p,
+        )
+
+    n_runs = len(run_y)
+    if n_runs < 4:
+        return {"empty": True, "arcs": [], "image_hw": fg.shape[:2]}
+
+    run_xc, sample_x = _compute_all_run_centroids(run_y, run_x0, run_x1, prob_u8, use_prob_centroid=True)
+    run_conf = prob_u8[run_y, sample_x].astype(np.float64) / 255.0 if prob_u8 is not None else np.ones(n_runs, dtype=np.float64)
+    run_iz = in_zone_u8[run_y, sample_x].astype(np.float64) / 255.0 if in_zone_u8 is not None else None
+    run_m2 = mult2_u8[run_y, sample_x].astype(np.float64) / 255.0 if mult2_u8 is not None else None
+    run_val = valley_u8[run_y, sample_x].astype(np.float64) / 255.0 if valley_u8 is not None else None
+
+    in_edges, out_edges, in_deg, out_deg, eu_arr, ev_arr = _build_overlap_dag_guarded(
+        run_x0, run_x1, row_ptr, H_sub, split_side=split_side, valley_x=valley_x, valley_guard_dx=3.0
+    )
+    is_junc = (in_deg > 1) | (out_deg > 1)
+    visited_init = np.zeros(n_runs, dtype=bool)
+    for r0 in range(n_runs):
+        if is_junc[r0] or visited_init[r0] or (in_deg[r0] == 1 and not is_junc[in_edges[r0][0]]):
+            continue
+        chain, cur = [], r0
+        while True:
+            visited_init[cur] = True
+            chain.append(cur)
+            if out_deg[cur] != 1:
+                break
+            nxt = out_edges[cur][0]
+            if is_junc[nxt] or visited_init[nxt]:
+                break
+            cur = nxt
+        top_junc = (in_deg[chain[0]] == 1) and is_junc[in_edges[chain[0]][0]]
+        bot_junc = (out_deg[chain[-1]] == 1) and is_junc[out_edges[chain[-1]][0]]
+        if top_junc and bot_junc and len(chain) <= 6:
+            is_junc[chain] = True
+        elif (top_junc or bot_junc) and (in_deg[chain[0]] == 0 or out_deg[chain[-1]] == 0) and len(chain) <= 3:
+            is_junc[chain] = True
+
+    j_nodes, zone_of, n_zones, chains_runs, c_in_z, c_out_z, z_in, z_out = _build_zones_and_chains(
+        is_junc, n_runs, in_edges, out_edges, in_deg, out_deg, eu_arr, ev_arr
+    )
+
+    # IMPORTANT: Compute topological multiplicity WITHOUT dissolving shared stems into `is_junc`.
+    topo_mult = [1] * len(chains_runs)
+    if n_zones > 1:
+        z_ymin = np.full(n_zones, 1 << 30, dtype=np.int32)
+        z_ymax = np.full(n_zones, -1, dtype=np.int32)
+        for r_id in j_nodes.tolist():
+            z, y_val = int(zone_of[r_id]), int(run_y[r_id])
+            if y_val < z_ymin[z]:
+                z_ymin[z] = y_val
+            if y_val > z_ymax[z]:
+                z_ymax[z] = y_val
+        f_in = [len(z_in[z]) for z in range(n_zones)]
+        f_out = [len(z_out[z]) for z in range(n_zones)]
+        for z_src in sorted(range(n_zones), key=lambda z: int(z_ymin[z])):
+            while f_in[z_src] > f_out[z_src]:
+                q, best_path, visited_z = deque([(z_src, 0, [])]), None, {z_src}
+                while q:
+                    z_cur, hops, path = q.popleft()
+                    if hops >= 8:
+                        continue
+                    for cid in z_out[z_cur]:
+                        if topo_mult[cid] >= 4 or len(chains_runs[cid]) > 1400:
+                            continue
+                        z_nxt = c_out_z[cid]
+                        if z_nxt < 0 or z_nxt in visited_z or int(z_ymax[z_nxt]) - int(z_ymin[z_src]) > 1800:
+                            continue
+                        new_path = path + [cid]
+                        if f_out[z_nxt] > f_in[z_nxt]:
+                            best_path = (z_nxt, new_path)
+                            break
+                        visited_z.add(z_nxt)
+                        q.append((z_nxt, hops + 1, new_path))
+                    if best_path is not None:
+                        break
+                if best_path is None:
+                    break
+                z_dst, path_cids = best_path
+                for cid in path_cids:
+                    topo_mult[cid] += 1
+                f_out[z_src] += 1
+                f_in[z_dst] += 1
+
+    zone_row_runs: list[dict[int, list[int]]] = [{} for _ in range(n_zones)]
+    for r_id in j_nodes.tolist():
+        zone_row_runs[int(zone_of[r_id])].setdefault(int(run_y[r_id]), []).append(r_id)
+
+    has_img = image is not None
+    has_iz = in_zone_u8 is not None
+    vert_w_max = 8.0 if prob_u8 is not None else 6.0
+    arcs: list[dict[str, Any]] = []
+    cid_to_aid: dict[int, int] = {}
+
+    for cid, runs in enumerate(chains_runs):
+        L = len(runs)
+        ry = run_y[runs].astype(np.float64)
+        rx0 = run_x0[runs].astype(np.float64)
+        rx1 = run_x1[runs].astype(np.float64)
+        rxm = run_xc[runs]
+        rw = rx1 - rx0
+
+        if bool((rw <= vert_w_max).all()):
+            pts = np.column_stack([rxm, ry])
+        else:
+            pts_list = []
+            for k in range(L):
+                xm_prev = rxm[k - 1] if k > 0 else rxm[0]
+                xm_next = rxm[k + 1] if k + 1 < L else rxm[-1]
+                if rw[k] <= vert_w_max or (rw[k] <= 18.0 and abs(xm_next - xm_prev) <= 4.0):
+                    pts_list.append([rxm[k], ry[k]])
+                elif xm_prev <= xm_next:
+                    pts_list.extend([[rx0[k], ry[k]], [rx1[k], ry[k]]])
+                else:
+                    pts_list.extend([[rx1[k], ry[k]], [rx0[k], ry[k]]])
+            pts = np.asarray(pts_list, dtype=np.float64)
+
+        arc_len = _arc_length(pts)
+        if arc_len < min_arc_len:
+            continue
+
+        in_z, out_z = c_in_z[cid], c_out_z[cid]
+        if has_img:
+            col_top = _parts_median_rgb(pts, image, from_top=True)
+            col_bot = _parts_median_rgb(pts, image, from_top=False)
+            col_all = _parts_median_rgb(pts, image, from_top=None)
+            lab_top = _rgb_to_lab(col_top)
+            lab_bot = _rgb_to_lab(col_bot)
+            H_i, W_i = image.shape[:2]
+            sel_s = pts[::max(1, len(pts) // 24)]
+            ys_s = np.clip(np.rint(sel_s[:, 1]).astype(np.int32), 0, H_i - 1)
+            xs_s = np.clip(np.rint(sel_s[:, 0]).astype(np.int32), 0, W_i - 1)
+            dark_frac = float((image[ys_s, xs_s].min(axis=1) < 200).mean())
+        else:
+            col_top = np.zeros(3, dtype=np.float64)
+            col_bot = col_top.copy()
+            col_all = col_top.copy()
+            lab_top = col_top.copy()
+            lab_bot = col_top.copy()
+            dark_frac = 1.0
+
+        conf_sum = float(run_conf[runs].sum())
+        iz_sum = float(run_iz[runs].sum()) if run_iz is not None else float(L)
+        m2_sum = float(run_m2[runs].sum()) if run_m2 is not None else 0.0
+        val_sum = float(run_val[runs].sum()) if run_val is not None else 0.0
+        mean_m2 = m2_sum / max(1, L)
+        t_mult = int(topo_mult[cid])
+        s_mult = max(t_mult, 2 if mean_m2 >= 0.30 else 1)
+
+        a_id = len(arcs)
+        cid_to_aid[cid] = a_id
+        arcs.append({
+            "arc_id": a_id,
+            "pts": pts,
+            "arc": arc_len,
+            "y_top": float(pts[0, 1]),
+            "y_bot": float(pts[-1, 1]),
+            "y_mid": 0.5 * float(pts[0, 1] + pts[-1, 1]),
+            "x_top": float(pts[0, 0]),
+            "x_bot": float(pts[-1, 0]),
+            "x_mid": float(np.median(pts[:, 0])),
+            "vx_top_6": _ols_end_slope(pts, from_top=True, win_y=6.0),
+            "vx_top_20": _ols_end_slope(pts, from_top=True, win_y=20.0),
+            "vx_top_40": _ols_end_slope(pts, from_top=True, win_y=40.0),
+            "vx_bot_6": _ols_end_slope(pts, from_top=False, win_y=6.0),
+            "vx_bot_20": _ols_end_slope(pts, from_top=False, win_y=20.0),
+            "vx_bot_40": _ols_end_slope(pts, from_top=False, win_y=40.0),
+            "col_top": col_top,
+            "col_bot": col_bot,
+            "col_all": col_all,
+            "lab_top": lab_top,
+            "lab_bot": lab_bot,
+            "med_w": float(np.median(rw) + 1.0),
+            "conf_sum": conf_sum,
+            "iz_sum": iz_sum,
+            "m2_sum": m2_sum,
+            "n_px": L,
+            "mean_conf": conf_sum / max(1, L),
+            "mean_in_zone": (iz_sum / max(1, L)) if has_iz else 1.0,
+            "has_in_zone": has_iz,
+            "mean_mult2": mean_m2,
+            "mean_valley": val_sum / max(1, L),
+            "dark_frac": dark_frac,
+            "topo_mult": t_mult,
+            "stem_mult": s_mult,
+            "in_z": in_z,
+            "out_z": out_z,
+            "u_top": _sample_v2_chord(pts, u_left_dn, from_bot=False),
+            "u_bot": _sample_v2_chord(pts, u_right_dn, from_bot=True),
+        })
+
+    if not arcs:
+        return {"empty": True, "arcs": [], "image_hw": fg.shape[:2]}
+
+    topo_order = sorted(
+        range(len(arcs)),
+        key=lambda i: (arcs[i]["y_mid"], arcs[i]["y_top"], arcs[i]["x_mid"], i),
+    )
+    topo_rank = [0] * len(arcs)
+    for r, aid in enumerate(topo_order):
+        topo_rank[aid] = r
+
+    return {
+        "empty": False,
+        "arcs": arcs,
+        "topo_order": topo_order,
+        "topo_rank": topo_rank,
+        "n_zones": n_zones,
+        "zone_row_runs": zone_row_runs,
+        "run_x0": run_x0,
+        "run_x1": run_x1,
+        "has_inzone": has_iz,
+        "has_img": has_img,
+        "image_hw": fg.shape[:2],
+    }
+
+
+def _pair_heuristic_cost(ai: dict, aj: dict, etype: int, has_img: bool) -> float:
+    dy = aj["y_top"] - ai["y_bot"]
+    dx_signed = aj["x_top"] - ai["x_bot"]
+    abs_dx = abs(dx_signed)
+    cd = float(np.linalg.norm(ai["col_bot"] - aj["col_top"])) if has_img else 0.0
+    if etype == 0:
+        dy_e = max(1.0, dy)
+        err_f = min(abs(aj["x_top"] - (ai["x_bot"] + ai["vx_bot_20"] * dy_e)), abs_dx)
+        err_b = min(abs(ai["x_bot"] - (aj["x_top"] - aj["vx_top_20"] * dy_e)), abs_dx)
+        pos_e = 0.5 * (err_f + err_b) / max(8.0, dy_e)
+        d_ang = abs(math.atan(ai["vx_bot_20"]) - math.atan(aj["vx_top_20"]))
+        return 1.2 * d_ang + 0.55 * min(pos_e, 8.0) + (5.0 * cd / 255.0 if has_img else 0.0)
+    if etype == 2:
+        d_ang = abs(math.atan(ai["vx_bot_20"]) - math.atan(aj["vx_top_20"]))
+        sign_pen = 6.0 if (ai["vx_bot_20"] * aj["vx_top_20"] <= 0.0 or dx_signed * ai["vx_bot_20"] >= 0.0) else 0.0
+        return 0.4 * abs(dy) + 5.0 * d_ang + sign_pen + (0.08 * cd if has_img else 0.0)
+    dy_e = max(1.0, dy)
+    err_f = min(abs(aj["x_top"] - (ai["x_bot"] + ai["vx_bot_20"] * dy_e)), abs_dx)
+    err_b = min(abs(ai["x_bot"] - (aj["x_top"] - aj["vx_top_20"] * dy_e)), abs_dx)
+    pos_e = 0.5 * (err_f + err_b) / max(12.0, dy_e)
+    d_ang = abs(math.atan(ai["vx_bot_20"]) - math.atan(aj["vx_top_20"]))
+    return 0.015 * dy_e + 0.05 * abs_dx + 1.5 * d_ang + 0.8 * min(pos_e, 8.0) + (0.08 * cd if has_img else 0.0)
+
+
+def enumerate_candidate_edges(
+    graph: dict[str, Any],
+    image: np.ndarray | None = None,
+    prob_u8: np.ndarray | None = None,
+    valley_u8: np.ndarray | None = None,
+    max_gap_cands: int = 6,
+    max_wrap_cands: int = 4,
+) -> tuple[list[tuple[int, int, int]], np.ndarray]:
+    """Generate strict-DAG candidate edges `(i, j, edge_type)` and `(E, F)` float32 features."""
+    arcs = graph.get("arcs", [])
+    n_arcs = len(arcs)
+    if graph.get("empty", True) or n_arcs < 2:
+        return [], np.zeros((0, len(EDGE_FEATURE_NAMES)), dtype=np.float32)
+
+    topo_rank = graph["topo_rank"]
+    has_img = image is not None
+    y_tops = np.array([a["y_top"] for a in arcs], dtype=np.float64)
+    x_tops = np.array([a["x_top"] for a in arcs], dtype=np.float64)
+
+    cand_edges: list[tuple[int, int, int]] = []
+    seen_pairs: set[tuple[int, int]] = set()
+    base_costs: list[float] = []
+
+    zone_in_map: dict[int, list[int]] = {}
+    for j, aj in enumerate(arcs):
+        if aj["in_z"] >= 0:
+            zone_in_map.setdefault(aj["in_z"], []).append(j)
+
+    for i, ai in enumerate(arcs):
+        oz = ai["out_z"]
+        if oz >= 0:
+            for j in zone_in_map.get(oz, ()):
+                if i == j or topo_rank[i] >= topo_rank[j]:
+                    continue
+                aj = arcs[j]
+                dy = aj["y_top"] - ai["y_bot"]
+                if dy < -2.0 or abs(aj["x_top"] - ai["x_bot"]) > max(220.0, 38.0 * max(1.0, dy)):
+                    continue
+                seen_pairs.add((i, j))
+                cand_edges.append((i, j, 0))
+                base_costs.append(_pair_heuristic_cost(ai, aj, 0, has_img))
+
+        by_i, bx_i = ai["y_bot"], ai["x_bot"]
+        gap_cands = []
+        wrap_cands = []
+        dy_all = y_tops - by_i
+        dx_all = np.abs(x_tops - bx_i)
+
+        gap_mask = (dy_all >= 0.0) & (dy_all <= 1600.0) & (dx_all <= 28.0 + 0.12 * dy_all)
+        for j in np.flatnonzero(gap_mask).tolist():
+            if i == j or topo_rank[i] >= topo_rank[j] or (i, j) in seen_pairs:
+                continue
+            c = _pair_heuristic_cost(ai, arcs[j], 1, has_img)
+            if c < 40.0:
+                gap_cands.append((c, j))
+        gap_cands.sort()
+        for c, j in gap_cands[:max_gap_cands]:
+            seen_pairs.add((i, j))
+            cand_edges.append((i, j, 1))
+            base_costs.append(c)
+
+        wrap_mask = (dy_all >= -4.0) & (dy_all <= 30.0) & (dx_all >= 140.0) & (dx_all <= 2400.0)
+        for j in np.flatnonzero(wrap_mask).tolist():
+            if i == j or topo_rank[i] >= topo_rank[j] or (i, j) in seen_pairs:
+                continue
+            c = _pair_heuristic_cost(ai, arcs[j], 2, has_img)
+            if c < 45.0:
+                wrap_cands.append((c, j))
+        wrap_cands.sort()
+        for c, j in wrap_cands[:max_wrap_cands]:
+            seen_pairs.add((i, j))
+            cand_edges.append((i, j, 2))
+            base_costs.append(c)
+
+    n_e = len(cand_edges)
+    if n_e == 0:
+        return [], np.zeros((0, len(EDGE_FEATURE_NAMES)), dtype=np.float32)
+
+    out_lists: list[list[int]] = [[] for _ in range(n_arcs)]
+    in_lists: list[list[int]] = [[] for _ in range(n_arcs)]
+    for e_idx, (u, v, _) in enumerate(cand_edges):
+        out_lists[u].append(e_idx)
+        in_lists[v].append(e_idx)
+
+    rank_out = np.zeros(n_e, dtype=np.float32)
+    margin_out = np.zeros(n_e, dtype=np.float32)
+    rank_in = np.zeros(n_e, dtype=np.float32)
+    margin_in = np.zeros(n_e, dtype=np.float32)
+
+    for grp, r_arr, m_arr in ((out_lists, rank_out, margin_out), (in_lists, rank_in, margin_in)):
+        for lst in grp:
+            if not lst:
+                continue
+            lst_s = sorted(lst, key=lambda idx: base_costs[idx])
+            best_c = base_costs[lst_s[0]]
+            sec_c = base_costs[lst_s[1]] if len(lst_s) > 1 else best_c + 20.0
+            for rk, idx in enumerate(lst_s):
+                r_arr[idx] = float(rk)
+                m_arr[idx] = float((sec_c - base_costs[idx]) if rk == 0 else (best_c - base_costs[idx]))
+
+    t_samp = np.linspace(0.06, 0.94, 16)
+    H_i, W_i = graph["image_hw"]
+    X = np.zeros((n_e, len(EDGE_FEATURE_NAMES)), dtype=np.float32)
+
+    for e_idx, (i, j, etype) in enumerate(cand_edges):
+        ai, aj = arcs[i], arcs[j]
+        dy = aj["y_top"] - ai["y_bot"]
+        dy_e = max(1.0, dy)
+        dx_signed = aj["x_top"] - ai["x_bot"]
+        abs_dx = abs(dx_signed)
+        chord_dist = math.hypot(dx_signed, dy)
+
+        dy_c6 = min(dy_e, 6.0)
+        ef_c6 = min(abs(aj["x_top"] - (ai["x_bot"] + ai["vx_bot_6"] * dy_c6)), abs_dx)
+        eb_c6 = min(abs(ai["x_bot"] - (aj["x_top"] - aj["vx_top_6"] * dy_c6)), abs_dx)
+        err_c6 = 0.5 * (ef_c6 + eb_c6) / max(8.0, dy_e)
+
+        ef_6 = min(abs(aj["x_top"] - (ai["x_bot"] + ai["vx_bot_6"] * dy_e)), max(100.0, 2.0 * abs_dx))
+        eb_6 = min(abs(ai["x_bot"] - (aj["x_top"] - aj["vx_top_6"] * dy_e)), max(100.0, 2.0 * abs_dx))
+        ef_20 = min(abs(aj["x_top"] - (ai["x_bot"] + ai["vx_bot_20"] * dy_e)), max(100.0, 2.0 * abs_dx))
+        eb_20 = min(abs(ai["x_bot"] - (aj["x_top"] - aj["vx_top_20"] * dy_e)), max(100.0, 2.0 * abs_dx))
+        ef_40 = min(abs(aj["x_top"] - (ai["x_bot"] + ai["vx_bot_40"] * dy_e)), max(100.0, 2.0 * abs_dx))
+        eb_40 = min(abs(ai["x_bot"] - (aj["x_top"] - aj["vx_top_40"] * dy_e)), max(100.0, 2.0 * abs_dx))
+
+        rgb_dist = float(np.linalg.norm(ai["col_bot"] - aj["col_top"])) if has_img else 0.0
+        lab_de = float(np.linalg.norm(ai["lab_bot"] - aj["lab_top"])) if has_img else 0.0
+
+        xs = np.clip(np.rint(ai["x_bot"] + t_samp * dx_signed).astype(np.int32), 0, max(0, W_i - 1))
+        ys = np.clip(np.rint(ai["y_bot"] + t_samp * dy).astype(np.int32), 0, max(0, H_i - 1))
+        if prob_u8 is not None:
+            p_b = prob_u8[ys, xs].astype(np.float32) / 255.0
+            b_pmean, b_pmin = float(p_b.mean()), float(p_b.min())
+        else:
+            b_pmean, b_pmin = 0.0, 0.0
+        b_vmax = float(valley_u8[ys, xs].max()) / 255.0 if valley_u8 is not None else 0.0
+        b_ink = float((image[ys, xs].min(axis=1) < 190).mean()) if has_img else 0.0
+
+        u_cos = 0.0
+        if chord_dist > 1e-3:
+            ux, uy = dx_signed / chord_dist, dy / chord_dist
+            if np.any(ai["u_bot"] != 0.0):
+                u_cos += float(ai["u_bot"][0] * ux + ai["u_bot"][1] * uy)
+            if np.any(aj["u_top"] != 0.0):
+                u_cos += float(-(aj["u_top"][0] * ux + aj["u_top"][1] * uy))
+
+        X[e_idx] = (
+            1.0 if etype == 0 else 0.0,
+            1.0 if etype == 1 else 0.0,
+            1.0 if etype == 2 else 0.0,
+            float(dy),
+            float(dx_signed),
+            float(abs_dx),
+            float(chord_dist),
+            float(ai["arc"]),
+            float(aj["arc"]),
+            float(min(ai["arc"], aj["arc"])),
+            float(ai["stem_mult"]),
+            float(aj["stem_mult"]),
+            float(ai["mean_conf"]),
+            float(aj["mean_conf"]),
+            float(err_c6),
+            float(0.5 * (ef_6 + eb_6) / max(8.0, dy_e)),
+            float(0.5 * (ef_20 + eb_20) / max(8.0, dy_e)),
+            float(0.5 * (ef_40 + eb_40) / max(8.0, dy_e)),
+            float(abs(math.atan(ai["vx_bot_6"]) - math.atan(aj["vx_top_6"]))),
+            float(abs(math.atan(ai["vx_bot_20"]) - math.atan(aj["vx_top_20"]))),
+            float(abs(math.atan(ai["vx_bot_40"]) - math.atan(aj["vx_top_40"]))),
+            float(rgb_dist),
+            float(lab_de),
+            float(abs(ai["med_w"] - aj["med_w"])),
+            float(ai["vx_bot_20"] * aj["vx_top_20"]),
+            float(-dx_signed * ai["vx_bot_20"]),
+            b_pmean,
+            b_pmin,
+            b_vmax,
+            b_ink,
+            u_cos,
+            float(rank_out[e_idx]),
+            float(margin_out[e_idx]),
+            float(rank_in[e_idx]),
+            float(margin_in[e_idx]),
+        )
+
+    return cand_edges, X
+
+
+def _normalize_parsed_gt(gt_curves_raw: Any) -> list[list[np.ndarray]]:
+    if not gt_curves_raw:
+        return []
+    if isinstance(gt_curves_raw, str):
+        return _parse_curves(gt_curves_raw, ValueError, "gt")
+    first = gt_curves_raw[0]
+    if isinstance(first, np.ndarray):
+        return [[np.asarray(c, dtype=np.float64)] for c in gt_curves_raw if len(c) >= 2]
+    if isinstance(first, list) and first and isinstance(first[0], np.ndarray):
+        return gt_curves_raw
+    return _parse_curves(gt_curves_raw, ValueError, "gt")
+
+
+def label_candidate_edges_gt(
+    graph: dict[str, Any],
+    cand_edges: list[tuple[int, int, int]],
+    gt_curves_raw: Any,
+    cov_thr: float = 0.65,
+    interm_min_arc: float = 25.0,
+) -> np.ndarray:
+    """Label edge `(i -> j)` = 1 iff same GT covers both >=65% with 0 intermediate GT arcs in DAG order."""
+    n_e = len(cand_edges)
+    gt_parsed = _normalize_parsed_gt(gt_curves_raw)
+    if n_e == 0 or not gt_parsed:
+        return np.zeros(n_e, dtype=np.int32)
+
+    arcs = graph["arcs"]
+    n_arcs = len(arcs)
+    topo_rank = graph["topo_rank"]
+
+    gt_trees = []
+    for arrays in gt_parsed:
+        pts_g, _ = _sample_curve(arrays)
+        if len(pts_g) >= 2:
+            gt_trees.append(cKDTree(pts_g, balanced_tree=False, compact_nodes=False))
+    n_gt = len(gt_trees)
+    if n_gt == 0:
+        return np.zeros(n_e, dtype=np.int32)
+
+    arc_sampled = [_sample_curve([a["pts"]])[0] for a in arcs]
+    cov_mat = np.zeros((n_arcs, n_gt), dtype=np.float32)
+    for g_idx, gt_tree in enumerate(gt_trees):
+        for a_idx, pts_a in enumerate(arc_sampled):
+            dists, _ = gt_tree.query(pts_a, distance_upper_bound=TAU + 1e-6)
+            cov_mat[a_idx, g_idx] = float(np.isfinite(dists).mean())
+
+    covered = cov_mat >= float(cov_thr)
+    gt_ranks: list[list[int]] = []
+    for g_idx in range(n_gt):
+        ranks = sorted(
+            topo_rank[a_idx]
+            for a_idx in np.flatnonzero(covered[:, g_idx]).tolist()
+            if arcs[a_idx]["arc"] >= interm_min_arc
+        )
+        gt_ranks.append(ranks)
+
+    y = np.zeros(n_e, dtype=np.int32)
+    for e_idx, (i, j, _) in enumerate(cand_edges):
+        ri, rj = topo_rank[i], topo_rank[j]
+        both = np.flatnonzero(covered[i] & covered[j])
+        if len(both) == 0:
+            continue
+        is_pos = False
+        for g_idx in both.tolist():
+            r_list = gt_ranks[g_idx]
+            lo = int(np.searchsorted(r_list, ri, side="right"))
+            has_mid = lo < len(r_list) and r_list[lo] < rj
+            if not has_mid:
+                is_pos = True
+                break
+        if is_pos:
+            y[e_idx] = 1
+    return y
+
+
+class EdgeLinkerGBDT:
+    """5-fold well-grouped LightGBM / HistGBDT candidate edge classifier."""
+
+    def __init__(self, seed: int = 2026):
+        self.seed = int(seed)
+        self.models: list[Any] = []
+
+    @staticmethod
+    def _predict_pos_proba(model: Any, X: np.ndarray) -> np.ndarray:
+        if model is None:
+            return np.full(len(X), 0.5, dtype=np.float32)
+        if isinstance(model, tuple) and model[0] == "const":
+            return np.full(len(X), float(model[1]), dtype=np.float32)
+        probs = model.predict_proba(X)
+        if probs.shape[1] == 1:
+            cls0 = int(model.classes_[0])
+            return np.full(len(X), float(cls0), dtype=np.float32)
+        pos_col = int(np.argmax(model.classes_))
+        return probs[:, pos_col].astype(np.float32)
+
+    def fit_oof(self, X: np.ndarray, y: np.ndarray, groups: np.ndarray, n_splits: int = 5) -> np.ndarray:
+        n = len(y)
+        self.models = []
+        if n == 0:
+            return np.zeros(0, dtype=np.float32)
+        uniq = np.unique(groups)
+        k = min(int(n_splits), len(uniq))
+        if k < 2 or len(np.unique(y)) < 2:
+            if len(np.unique(y)) < 2:
+                const_m = ("const", float(y[0]))
+                self.models.append(const_m)
+                return np.full(n, float(y[0]), dtype=np.float32)
+            m = _try_make_lgbm_classifier(self.seed, n_samples=len(y))
+            m.fit(X, y)
+            self.models.append(m)
+            return self._predict_pos_proba(m, X)
+
+        oof = np.zeros(n, dtype=np.float32)
+        gkf = GroupKFold(n_splits=k)
+        for fold, (tr_idx, va_idx) in enumerate(gkf.split(X, y, groups)):
+            y_tr = y[tr_idx]
+            if len(np.unique(y_tr)) < 2:
+                m: Any = ("const", float(y_tr[0]))
+            else:
+                m = _try_make_lgbm_classifier(self.seed + fold, n_samples=len(y_tr))
+                m.fit(X[tr_idx], y_tr)
+            self.models.append(m)
+            oof[va_idx] = self._predict_pos_proba(m, X[va_idx])
+        return oof
+
+    def predict_proba(self, X: np.ndarray) -> np.ndarray:
+        if len(X) == 0:
+            return np.zeros(0, dtype=np.float32)
+        if not self.models:
+            return np.zeros(len(X), dtype=np.float32)
+        preds = np.mean([self._predict_pos_proba(m, X) for m in self.models], axis=0)
+        return np.clip(preds, 0.0, 1.0).astype(np.float32)
+
+
+def _solve_mcf_ortools(n_nodes: int, edges: list[tuple[int, int, int, int]], supplies: list[int]) -> list[int]:
+
+    smcf = min_cost_flow.SimpleMinCostFlow()
+    starts = np.array([e[0] for e in edges], dtype=np.int32)
+    ends = np.array([e[1] for e in edges], dtype=np.int32)
+    caps = np.array([e[2] for e in edges], dtype=np.int64)
+    costs = np.array([e[3] for e in edges], dtype=np.int64)
+    arcs = smcf.add_arcs_with_capacity_and_unit_cost(starts, ends, caps, costs)
+    smcf.set_nodes_supplies(np.arange(n_nodes, dtype=np.int32), np.asarray(supplies, dtype=np.int64))
+    status = smcf.solve()
+    if status != smcf.OPTIMAL:
+        raise RuntimeError(f"OR-Tools SimpleMinCostFlow failed with status={status}")
+    return [int(smcf.flow(int(a))) for a in arcs]
+
+
+def _solve_mcf_ssp(n_nodes: int, edges: list[tuple[int, int, int, int]], src: int, snk: int, total_flow: int) -> list[int]:
+    """Exact Successive Shortest Path min-cost flow using SPFA (handles negative DAG costs directly)."""
+    adj: list[list[list[int]]] = [[] for _ in range(n_nodes)]
+    fwd_refs: list[tuple[int, int]] = []
+    for u, v, cap, cost in edges:
+        fwd_idx = len(adj[u])
+        rev_idx = len(adj[v])
+        adj[u].append([v, int(cap), int(cost), rev_idx, 0])
+        adj[v].append([u, 0, -int(cost), fwd_idx, 0])
+        fwd_refs.append((u, fwd_idx))
+
+    pushed = 0
+    while pushed < total_flow:
+        dist = [10 ** 18] * n_nodes
+        par_u = [-1] * n_nodes
+        par_e = [-1] * n_nodes
+        in_q = [False] * n_nodes
+        dist[src] = 0
+        q: deque[int] = deque([src])
+        in_q[src] = True
+        while q:
+            u = q.popleft()
+            in_q[u] = False
+            du = dist[u]
+            for ei, (v, cap, cost, _, _) in enumerate(adj[u]):
+                if cap > 0 and du + cost < dist[v]:
+                    dist[v] = du + cost
+                    par_u[v] = u
+                    par_e[v] = ei
+                    if not in_q[v]:
+                        q.append(v)
+                        in_q[v] = True
+        if par_u[snk] < 0 or dist[snk] > 0:
+            break
+        add = total_flow - pushed
+        v = snk
+        while v != src:
+            u = par_u[v]
+            ei = par_e[v]
+            add = min(add, adj[u][ei][1])
+            v = u
+        v = snk
+        while v != src:
+            u = par_u[v]
+            ei = par_e[v]
+            rev = adj[u][ei][3]
+            adj[u][ei][1] -= add
+            adj[u][ei][4] += add
+            adj[v][rev][1] += add
+            adj[v][rev][4] -= add
+            v = u
+        pushed += add
+    return [adj[u][ei][4] for u, ei in fwd_refs]
+
+
+def _zone_bridge_from_graph(graph: dict[str, Any], zid: int, p_start: np.ndarray, p_end: np.ndarray) -> np.ndarray | None:
+    zone_row_runs = graph.get("zone_row_runs", [])
+    if zid < 0 or zid >= len(zone_row_runs):
+        return None
+    y_a, y_b = int(np.rint(p_start[1])), int(np.rint(p_end[1]))
+    if y_b <= y_a + 1:
+        return None
+    row_dict = zone_row_runs[zid]
+    run_x0, run_x1 = graph["run_x0"], graph["run_x1"]
+    out_p, span = [], float(y_b - y_a)
+    for yr in range(y_a + 1, y_b):
+        t = float(yr - y_a) / span
+        x_lin = float(p_start[0]) * (1.0 - t) + float(p_end[0]) * t
+        cands = row_dict.get(yr)
+        if cands:
+            best_x, best_d = x_lin, 1e18
+            for r_id in cands:
+                x0_r, x1_r = float(run_x0[r_id]), float(run_x1[r_id])
+                xc = 0.5 * (x0_r + x1_r) if (len(cands) == 1 and x1_r - x0_r <= 6.0) else min(max(x_lin, x0_r), x1_r)
+                d = abs(xc - x_lin)
+                if d < best_d:
+                    best_d, best_x = d, xc
+            out_p.append([best_x, float(yr)])
+        else:
+            out_p.append([x_lin, float(yr)])
+    return np.asarray(out_p, dtype=np.float64) if out_p else None
+
+
+def solve_dag_mcf_tracks(
+    graph: dict[str, Any],
+    cand_edges: list[tuple[int, int, int]],
+    edge_probs: np.ndarray,
+    tau_edge: float = 0.50,
+    beta_birth: float = 2.0,
+    enable_k2: bool = True,
+    backend: str = "auto",
+    min_track_len: float = 100.0,
+    dp_tol: float = 1.0,
+) -> list[dict[str, Any]]:
+    """Solve global DAG min-cost flow (`SimpleMinCostFlow` + `k=2` clone) and trace stitched curves."""
+    arcs = graph.get("arcs", [])
+    n_arcs = len(arcs)
+    if graph.get("empty", True) or n_arcs == 0:
+        return []
+
+    src = 2 * n_arcs
+    snk = 2 * n_arcs + 1
+    n_nodes = 2 * n_arcs + 2
+    total_supply = 2 * n_arcs
+    half_beta_m = int(round(0.5 * float(beta_birth) * 1000.0))
+    clone_pen_m = int(round(0.10 * float(beta_birth) * 1000.0))
+
+    mcf_edges: list[tuple[int, int, int, int]] = []
+    # Index ranges to read back flows cleanly
+    bypass_idx = len(mcf_edges)
+    mcf_edges.append((src, snk, total_supply, 0))
+
+    birth_idxs: list[int] = []
+    death_idxs: list[int] = []
+    prim_idxs: list[int] = []
+    clone_idxs: list[int | None] = []
+
+    for i, a in enumerate(arcs):
+        u_in, u_out = 2 * i, 2 * i + 1
+        allow_k2 = bool(enable_k2 and int(a["stem_mult"]) >= 2)
+        cap_end = 2 if allow_k2 else 1
+
+        birth_idxs.append(len(mcf_edges))
+        mcf_edges.append((src, u_in, cap_end, half_beta_m))
+
+        death_idxs.append(len(mcf_edges))
+        mcf_edges.append((u_out, snk, cap_end, half_beta_m))
+
+        rew = float(beta_birth) + min(12.0, max(0.5, a["arc"] / 35.0)) * (0.35 + 0.65 * a["mean_conf"])
+        prim_idxs.append(len(mcf_edges))
+        mcf_edges.append((u_in, u_out, 1, -int(round(rew * 1000.0))))
+
+        if allow_k2:
+            clone_idxs.append(len(mcf_edges))
+            mcf_edges.append((u_in, u_out, 1, clone_pen_m))
+        else:
+            clone_idxs.append(None)
+
+    trans_items: list[tuple[int, int, int, int, float]] = []
+    for e_idx, (i, j, etype) in enumerate(cand_edges):
+        p = float(edge_probs[e_idx]) if e_idx < len(edge_probs) else 0.0
+        if etype != 0 and p < 0.25 * float(tau_edge):
+            continue
+        if p < 0.10 * float(tau_edge):
+            continue
+        c_f = float(beta_birth) * (1.0 - p / max(1e-4, float(tau_edge)))
+        c_f = max(-0.95 * float(beta_birth), c_f)
+        mcf_idx = len(mcf_edges)
+        mcf_edges.append((2 * i + 1, 2 * j, 1, int(round(c_f * 1000.0))))
+        trans_items.append((mcf_idx, i, j, etype, p))
+
+    supplies = [0] * n_nodes
+    supplies[src] = total_supply
+    supplies[snk] = -total_supply
+
+    use_ortools = False
+    if backend == "ortools":
+        use_ortools = True
+    elif backend == "auto":
+        try:
+
+            use_ortools = True
+        except Exception:
+            use_ortools = False
+
+    if use_ortools:
+        flows = _solve_mcf_ortools(n_nodes, mcf_edges, supplies)
+    else:
+        flows = _solve_mcf_ssp(n_nodes, mcf_edges, src, snk, total_supply)
+
+    # Extract active transitions
+    in_links: list[list[tuple[int, int, float]]] = [[] for _ in range(n_arcs)]
+    out_links: list[list[tuple[int, int, float]]] = [[] for _ in range(n_arcs)]
+    active_edge_map: dict[tuple[int, int], tuple[int, float]] = {}
+    for mcf_idx, i, j, etype, p in trans_items:
+        fl = flows[mcf_idx]
+        if fl > 0:
+            out_links[i].append((j, etype, p))
+            in_links[j].append((i, etype, p))
+            active_edge_map[(i, j)] = (etype, p)
+
+    arc_rem_flow = []
+    for i in range(n_arcs):
+        f_tot = flows[prim_idxs[i]] + (flows[clone_idxs[i]] if clone_idxs[i] is not None else 0)
+        arc_rem_flow.append(f_tot)
+
+    # Pair (in_arc -> stem_i -> out_arc) when stem_i has multiplicity 2 via minimal continuity cost.
+    paired_next: dict[tuple[int, int], tuple[int, int, float]] = {}  # (prev_or_-1, i) -> (j, etype, p)
+    has_paired_in: set[tuple[int, int]] = set()
+    topo_order = graph["topo_order"]
+
+    for i in topo_order:
+        ins = list(in_links[i])
+        outs = list(out_links[i])
+        if not outs:
+            continue
+        if len(ins) == 0:
+            for rk, (j, etype, p) in enumerate(outs):
+                paired_next[(-1 - rk, i)] = (j, etype, p)
+            continue
+        if len(ins) == 1 and len(outs) == 1:
+            u, _, _ = ins[0]
+            j, etype, p = outs[0]
+            paired_next[(u, i)] = (j, etype, p)
+            has_paired_in.add((u, i))
+            continue
+
+        # Multi-in / multi-out pairing using geometry+color between in-branch and out-branch
+        C = np.zeros((len(ins), len(outs)), dtype=np.float64)
+        for ii, (u, _, _) in enumerate(ins):
+            for jj, (v, _, _) in enumerate(outs):
+                d_ang = abs(math.atan(arcs[u]["vx_bot_20"]) - math.atan(arcs[v]["vx_top_20"]))
+                cd = float(np.linalg.norm(arcs[u]["col_bot"] - arcs[v]["col_top"])) if graph["has_img"] else 0.0
+                dx_span = abs(arcs[v]["x_top"] - arcs[u]["x_bot"]) / max(10.0, abs(arcs[v]["y_top"] - arcs[u]["y_bot"]))
+                C[ii, jj] = d_ang + 0.02 * cd + 0.25 * min(dx_span, 5.0)
+        ri, ci_idx = linear_sum_assignment(C)
+        used_ins, used_outs = set(), set()
+        for r_i, c_i in zip(ri.tolist(), ci_idx.tolist()):
+            u = ins[r_i][0]
+            j, etype, p = outs[c_i]
+            paired_next[(u, i)] = (j, etype, p)
+            has_paired_in.add((u, i))
+            used_ins.add(r_i)
+            used_outs.add(c_i)
+        extra_rk = 0
+        for c_i in range(len(outs)):
+            if c_i not in used_outs:
+                j, etype, p = outs[c_i]
+                paired_next[(-1 - extra_rk, i)] = (j, etype, p)
+                extra_rk += 1
+
+    # Decompose flow into ordered sequences of `(arc_id, edge_to_next_or_None)`
+    # Track exact remaining traversals on each arc & edge.
+    tracks_seq: list[list[tuple[int, int, float]]] = []  # list of [(aid, etype_next, p_next)]
+    rem_arc = list(arc_rem_flow)
+    used_edge_count: dict[tuple[int, int], int] = {k: 1 for k in active_edge_map}
+
+    # Build start handles (arcs with unused births / unpaired starts)
+    for start_pass in (0, 1):
+        for i in topo_order:
+            while rem_arc[i] > 0:
+                if start_pass == 0 and flows[birth_idxs[i]] <= 0 and len(in_links[i]) > 0:
+                    break
+                seq: list[tuple[int, int, float]] = []
+                cur = i
+                prev = -1
+                visited_in_path: set[int] = set()
+                while cur is not None and rem_arc[cur] > 0 and cur not in visited_in_path:
+                    visited_in_path.add(cur)
+                    rem_arc[cur] -= 1
+                    nxt_info = None
+                    # Try paired transition matching `(prev, cur)` first, else any available out_link
+                    if prev >= 0 and (prev, cur) in paired_next:
+                        cand = paired_next[(prev, cur)]
+                        if used_edge_count.get((cur, cand[0]), 0) > 0 and rem_arc[cand[0]] > 0:
+                            nxt_info = cand
+                    if nxt_info is None:
+                        for cand_k in sorted(paired_next.keys()):
+                            if cand_k[1] == cur and cand_k[0] < 0:
+                                cand = paired_next[cand_k]
+                                if used_edge_count.get((cur, cand[0]), 0) > 0 and rem_arc[cand[0]] > 0:
+                                    nxt_info = cand
+                                    break
+                    if nxt_info is None:
+                        for j, etype, p in out_links[cur]:
+                            if used_edge_count.get((cur, j), 0) > 0 and rem_arc[j] > 0:
+                                nxt_info = (j, etype, p)
+                                break
+                    if nxt_info is not None:
+                        j, etype, p = nxt_info
+                        used_edge_count[(cur, j)] -= 1
+                        seq.append((cur, etype, p))
+                        prev, cur = cur, j
+                    else:
+                        seq.append((cur, -1, 1.0))
+                        break
+                if seq:
+                    tracks_seq.append(seq)
+                if start_pass == 0 and flows[birth_idxs[i]] > 0:
+                    flows[birth_idxs[i]] -= 1
+
+    # Convert sequences into rich candidate track dicts
+    tracks_out: list[dict[str, Any]] = []
+    for seq in tracks_seq:
+        parts: list[np.ndarray] = [arcs[seq[0][0]]["pts"].copy()]
+        wrapped_frac_num = 0.0
+        edge_ps: list[float] = []
+        tot_arc = arcs[seq[0][0]]["arc"]
+        conf_sum = arcs[seq[0][0]]["conf_sum"]
+        iz_sum = arcs[seq[0][0]]["iz_sum"]
+        m2_sum = arcs[seq[0][0]]["m2_sum"]
+        n_px = arcs[seq[0][0]]["n_px"]
+        dark_w = arcs[seq[0][0]]["dark_frac"] * arcs[seq[0][0]]["arc"]
+        stem_mults = [arcs[seq[0][0]]["stem_mult"]]
+        aids = [seq[0][0]]
+
+        for k_s in range(len(seq) - 1):
+            u, etype, p = seq[k_s]
+            v = seq[k_s + 1][0]
+            edge_ps.append(p)
+            au, av = arcs[u], arcs[v]
+            tot_arc += av["arc"]
+            conf_sum += av["conf_sum"]
+            iz_sum += av["iz_sum"]
+            m2_sum += av["m2_sum"]
+            n_px += av["n_px"]
+            dark_w += av["dark_frac"] * av["arc"]
+            stem_mults.append(av["stem_mult"])
+            aids.append(v)
+
+            if etype == 0:
+                bp = _zone_bridge_from_graph(graph, au["out_z"], parts[-1][-1], av["pts"][0])
+                blocks = [parts[-1]] + ([bp] if bp is not None else []) + [av["pts"]]
+                parts[-1] = np.concatenate(blocks, axis=0)
+            elif etype == 2:
+                wrapped_frac_num += abs(float(av["pts"][0, 0] - parts[-1][-1, 0]))
+                tot_arc += math.hypot(av["pts"][0, 0] - parts[-1][-1, 0], av["pts"][0, 1] - parts[-1][-1, 1])
+                parts[-1] = np.vstack([parts[-1], av["pts"]])
+            else:
+                dy = float(av["pts"][0, 1] - parts[-1][-1, 1])
+                dx = abs(float(av["pts"][0, 0] - parts[-1][-1, 0]))
+                if -2.0 <= dy <= 25.0 and dx <= 35.0:
+                    tot_arc += math.hypot(dx, dy)
+                    parts[-1] = np.vstack([parts[-1], av["pts"]])
+                else:
+                    parts.append(av["pts"].copy())
+
+        if tot_arc < min_track_len:
+            continue
+        simp_parts = [_simplify_poly(p, dp_tol) for p in parts if len(p) >= 2]
+        if not simp_parts:
+            continue
+        poly: list = []
+        for idx_p, arr in enumerate(simp_parts):
+            if idx_p > 0:
+                poly.append(None)
+            poly.extend(arr.tolist())
+        tracks_out.append({
+            "parts": simp_parts,
+            "poly": poly,
+            "arc": float(tot_arc),
+            "mean_conf": conf_sum / max(1, n_px),
+            "mean_in_zone": (iz_sum / max(1, n_px)) if graph["has_inzone"] else 1.0,
+            "has_in_zone": bool(graph["has_inzone"]),
+            "mean_mult2": m2_sum / max(1, n_px),
+            "stem_mult_max": int(max(stem_mults)),
+            "stem_mult_mean": float(np.mean(stem_mults)),
+            "frac_wrapped": min(1.0, wrapped_frac_num / max(1.0, tot_arc)),
+            "edge_prob_mean": float(np.mean(edge_ps)) if edge_ps else 1.0,
+            "edge_prob_min": float(np.min(edge_ps)) if edge_ps else 1.0,
+            "body_dark_frac": dark_w / max(1.0, tot_arc),
+            "arc_ids": aids,
+        })
+    return tracks_out
+
+
+def _window_piece_base_features(
+    pcs: list[np.ndarray],
+    tr: dict[str, Any],
+    img_w: int,
+) -> np.ndarray:
+    win_arc = sum(_arc_length(p) for p in pcs)
+    all_pts = np.concatenate(pcs, axis=0)
+    y_span = max(1.0, float(all_pts[:, 1].max() - all_pts[:, 1].min()))
+    x_span = float(all_pts[:, 0].max() - all_pts[:, 0].min())
+    chord = math.hypot(x_span, y_span)
+    tort = float(win_arc / max(1.0, chord))
+    xc_norm = float(np.median(all_pts[:, 0]) / max(1, img_w))
+    return np.array([
+        float(win_arc),
+        float(tr["arc"]),
+        float(win_arc / max(1.0, tr["arc"])),
+        float(tr["mean_conf"]),
+        float(tr["mean_in_zone"]),
+        1.0 if tr["has_in_zone"] else 0.0,
+        float(tr["mean_mult2"]),
+        float(tr["stem_mult_max"]),
+        float(tr["stem_mult_mean"]),
+        float(len(pcs)),
+        float(y_span),
+        float(x_span),
+        min(tort, 20.0),
+        float(tr["frac_wrapped"]),
+        xc_norm,
+        float(tr["edge_prob_mean"]),
+        float(tr["edge_prob_min"]),
+        float(tr["body_dark_frac"]),
+    ], dtype=np.float32)
+
+
+def _greedy_best_match_score(F_sub: np.ndarray) -> float:
+    if F_sub.size == 0:
+        return 0.0
+    r, c = linear_sum_assignment(-F_sub.astype(np.float64))
+    vals = F_sub[r, c]
+    return float(vals[vals >= PAIR_F_MIN].sum())
+
+
+def extract_window_candidates(
+    tracks: list[dict[str, Any]],
+    img_w: int,
+    min_win_arc: float = 50.0,
+) -> dict[int, list[dict[str, Any]]]:
+    """Slice MCF tracks by `y=1600*k` and return window-level candidate dicts with R1 features."""
+    win_cands: dict[int, list[dict[str, Any]]] = {}
+    for tr_idx, tr in enumerate(tracks):
+        sliced = slice_curves_by_window([tr["poly"]], window_h=float(WINDOW), eps_y=0.6)
+        for k, piece_list in sliced.items():
+            for pcs in piece_list:
+                w_arc = sum(_arc_length(p) for p in pcs)
+                if w_arc < min_win_arc:
+                    continue
+                pts_w, _ = _sample_curve(pcs)
+                if len(pts_w) < 2:
+                    continue
+                win_cands.setdefault(k, []).append({
+                    "track_idx": tr_idx,
+                    "parts": pcs,
+                    "pts_sampled": pts_w,
+                    "tree": cKDTree(pts_w, balanced_tree=False, compact_nodes=False),
+                    "mean_mult2": float(tr["mean_mult2"]),
+                    "mean_in_zone": float(tr["mean_in_zone"]),
+                    "feat_r1": _window_piece_base_features(pcs, tr, img_w),
+                })
+    return win_cands
+
+
+def build_window_training_data_for_well(
+    tracks: list[dict[str, Any]],
+    img_w: int,
+    gt_curves_raw: list,
+    zone_raw: Any,
+    well_id: str,
+) -> tuple[np.ndarray, np.ndarray, list[dict[str, Any]]]:
+    """Compute Round-1 features & exact zone-clipped GT targets inside GT-active windows."""
+    win_cands = extract_window_candidates(tracks, img_w=img_w)
+    if not win_cands:
+        return np.zeros((0, len(R1_FEATURE_NAMES)), dtype=np.float32), np.zeros(0, dtype=np.float32), []
+
+    gt_parsed = _parse_curves(gt_curves_raw, ValueError, "gt") if gt_curves_raw else []
+    gt_parts = _Parts(gt_parsed)
+    zone_arr = _parse_zone(zone_raw)
+
+    X_rows: list[np.ndarray] = []
+    y_r1: list[float] = []
+    win_records: list[dict[str, Any]] = []
+
+    for k in sorted(win_cands.keys()):
+        ya, yb = k * WINDOW, (k + 1) * WINDOW
+        zc = zone_arr[(zone_arr[:, 3] >= ya) & (zone_arr[:, 1] <= yb)].copy()
+        if len(zc) == 0:
+            continue
+        zc[:, 1] = np.maximum(zc[:, 1], ya)
+        zc[:, 3] = np.minimum(zc[:, 3], yb)
+        zc = zc[zc[:, 3] > zc[:, 1]]
+        if len(zc) == 0:
+            continue
+        gt_win = gt_parts.window(zc)
+        if not gt_win:
+            continue
+
+        cands_k = win_cands[k]
+        valid_cands = []
+        F_rows = []
+        for cand in cands_k:
+            sp = _Sampled(cand["pts_sampled"])
+            clipped = _prepare_sampled([sp], zc)
+            if clipped is None:
+                continue
+            f_vec = np.array([_pair_f(clipped, g) for g in gt_win], dtype=np.float64)
+            best_f = float(f_vec.max()) if len(f_vec) else 0.0
+            cand_copy = dict(cand)
+            cand_copy["f_vec"] = f_vec
+            cand_copy["y_r1"] = best_f if best_f >= PAIR_F_MIN else 0.0
+            valid_cands.append(cand_copy)
+            F_rows.append(f_vec)
+            X_rows.append(cand["feat_r1"])
+            y_r1.append(cand_copy["y_r1"])
+
+        if valid_cands:
+            win_records.append({
+                "well_id": well_id,
+                "k": k,
+                "n_gt": len(gt_win),
+                "cands": valid_cands,
+            })
+
+    if not X_rows:
+        return np.zeros((0, len(R1_FEATURE_NAMES)), dtype=np.float32), np.zeros(0, dtype=np.float32), []
+    return np.vstack(X_rows).astype(np.float32), np.asarray(y_r1, dtype=np.float32), win_records
+
+
+def _build_r2_features_for_window(cands_ordered: list[dict[str, Any]], r1_scores: np.ndarray) -> np.ndarray:
+    """Compute Round-2 competition features for descending R1-sorted candidates in one window."""
+    m = len(cands_ordered)
+    X_r2 = np.zeros((m, len(R2_FEATURE_NAMES)), dtype=np.float32)
+    if m == 0:
+        return X_r2
+    n_r1 = len(R1_FEATURE_NAMES)
+    top_r1 = float(r1_scores[0])
+    top_iz = float(cands_ordered[0]["mean_in_zone"])
+    prev_pts: list[np.ndarray] = []
+    prev_tree: cKDTree | None = None
+    best_prev_m2 = 0.0
+
+    for rank, cand in enumerate(cands_ordered):
+        s_r1 = float(r1_scores[rank])
+        gap_prev = 0.0 if rank == 0 else float(r1_scores[rank - 1] - s_r1)
+        if prev_tree is None:
+            f2, f4, novel_arc = 0.0, 0.0, float(cand["feat_r1"][0])
+        else:
+            dists, _ = prev_tree.query(cand["pts_sampled"], distance_upper_bound=TAU + 1e-6)
+            f2 = float((dists <= 2.0).mean())
+            f4 = float(np.isfinite(dists).mean())
+            novel_arc = float(cand["feat_r1"][0]) * (1.0 - f4)
+        X_r2[rank, :n_r1] = cand["feat_r1"]
+        X_r2[rank, n_r1:] = np.array([
+            s_r1,
+            float(rank),
+            float(m),
+            top_r1 - s_r1,
+            gap_prev,
+            f2,
+            f4,
+            novel_arc,
+            best_prev_m2,
+            top_iz - float(cand["mean_in_zone"]),
+        ], dtype=np.float32)
+        prev_pts.append(cand["pts_sampled"])
+        prev_tree = cKDTree(np.concatenate(prev_pts, axis=0), balanced_tree=False, compact_nodes=False)
+        best_prev_m2 = max(best_prev_m2, float(cand["mean_mult2"]))
+    return X_r2
+
+
+class WindowRanker2Round:
+    """2-Round `(curve, window k)` LightGBM/HistGBDT ranker predicting marginal Hungarian gain."""
+
+    def __init__(self, seed: int = 2026, accept_train_delta: float = 0.38):
+        self.seed = int(seed)
+        self.accept_train_delta = float(accept_train_delta)
+        self.r1_models: list[Any] = []
+        self.r2_models: list[Any] = []
+
+    @staticmethod
+    def _predict_reg(model: Any, X: np.ndarray) -> np.ndarray:
+        if len(X) == 0:
+            return np.zeros(0, dtype=np.float32)
+        if isinstance(model, tuple) and model[0] == "const":
+            return np.full(len(X), float(model[1]), dtype=np.float32)
+        return np.clip(model.predict(X), 0.0, 1.0).astype(np.float32)
+
+    def fit_oof(self, well_win_records: list[dict[str, Any]], n_splits: int = 5) -> np.ndarray:
+        """Fit 5-fold OOF Round-1 & Round-2 regressors and return OOF Round-2 scores aligned to records."""
+        if not well_win_records:
+            return np.zeros(0, dtype=np.float32)
+
+        X1_list = [cand["feat_r1"] for wr in well_win_records for cand in wr["cands"]]
+        y1_list = [cand["y_r1"] for wr in well_win_records for cand in wr["cands"]]
+        g1_list = [wr["well_id"] for wr in well_win_records for _ in wr["cands"]]
+        if not X1_list:
+            return np.zeros(0, dtype=np.float32)
+
+        X1 = np.vstack(X1_list).astype(np.float32)
+        y1 = np.asarray(y1_list, dtype=np.float32)
+        g1 = np.asarray(g1_list)
+
+        uniq_w = np.unique(g1)
+        k = min(int(n_splits), len(uniq_w))
+        self.r1_models = []
+        oof_r1 = np.zeros(len(X1), dtype=np.float32)
+
+        if k < 2:
+            if float(np.std(y1)) < 1e-8:
+                m1: Any = ("const", float(y1.mean()))
+                self.r1_models.append(m1)
+                oof_r1[:] = float(y1.mean())
+            else:
+                m1 = _try_make_lgbm_regressor(self.seed, n_samples=len(y1))
+                m1.fit(X1, y1)
+                self.r1_models.append(m1)
+                oof_r1 = self._predict_reg(m1, X1)
+        else:
+            gkf = GroupKFold(n_splits=k)
+            for fold, (tr_idx, va_idx) in enumerate(gkf.split(X1, y1, g1)):
+                if float(np.std(y1[tr_idx])) < 1e-8:
+                    m1 = ("const", float(y1[tr_idx].mean()))
+                else:
+                    m1 = _try_make_lgbm_regressor(self.seed + fold, n_samples=len(tr_idx))
+                    m1.fit(X1[tr_idx], y1[tr_idx])
+                self.r1_models.append(m1)
+                oof_r1[va_idx] = self._predict_reg(m1, X1[va_idx])
+
+        # Assemble Round-2 dataset using OOF Round-1 ordering & exact marginal Hungarian gain ΔM
+        offset = 0
+        X2_blocks: list[np.ndarray] = []
+        y2_list: list[float] = []
+        g2_list: list[str] = []
+
+        for wr in well_win_records:
+            m = len(wr["cands"])
+            scores_w = oof_r1[offset:offset + m]
+            offset += m
+            order = sorted(range(m), key=lambda idx: -float(scores_w[idx]))
+            cands_ord = [wr["cands"][idx] for idx in order]
+            scores_ord = scores_w[order]
+            wr["_ord_cands"] = cands_ord
+            X2_w = _build_r2_features_for_window(cands_ord, scores_ord)
+            X2_blocks.append(X2_w)
+
+            acc_rows: list[np.ndarray] = []
+            cur_m = 0.0
+            for cand in cands_ord:
+                trial = np.vstack(acc_rows + [cand["f_vec"]])
+                new_m = _greedy_best_match_score(trial)
+                dm = max(0.0, new_m - cur_m)
+                y2_list.append(dm)
+                g2_list.append(wr["well_id"])
+                cand["y_r2"] = dm
+                if dm >= self.accept_train_delta:
+                    acc_rows.append(cand["f_vec"])
+                    cur_m = new_m
+
+        X2 = np.vstack(X2_blocks).astype(np.float32)
+        y2 = np.asarray(y2_list, dtype=np.float32)
+        g2 = np.asarray(g2_list)
+
+        self.r2_models = []
+        oof_r2 = np.zeros(len(X2), dtype=np.float32)
+        if k < 2:
+            if float(np.std(y2)) < 1e-8:
+                m2: Any = ("const", float(y2.mean()))
+                self.r2_models.append(m2)
+                oof_r2[:] = float(y2.mean())
+            else:
+                m2 = _try_make_lgbm_regressor(self.seed + 100, n_samples=len(y2))
+                m2.fit(X2, y2)
+                self.r2_models.append(m2)
+                oof_r2 = self._predict_reg(m2, X2)
+        else:
+            gkf2 = GroupKFold(n_splits=k)
+            for fold, (tr_idx, va_idx) in enumerate(gkf2.split(X2, y2, g2)):
+                if float(np.std(y2[tr_idx])) < 1e-8:
+                    m2 = ("const", float(y2[tr_idx].mean()))
+                else:
+                    m2 = _try_make_lgbm_regressor(self.seed + 100 + fold, n_samples=len(tr_idx))
+                    m2.fit(X2[tr_idx], y2[tr_idx])
+                self.r2_models.append(m2)
+                oof_r2[va_idx] = self._predict_reg(m2, X2[va_idx])
+        return oof_r2
+
+    def predict_and_pack_curves(
+        self,
+        tracks: list[dict[str, Any]],
+        img_w: int,
+        tau_win: float = 0.40,
+        round_decimals: int | None = 0,
+    ) -> list:
+        win_cands = extract_window_candidates(tracks, img_w=img_w)
+        if not win_cands:
+            return []
+
+        kept_by_win: dict[int, list[list[np.ndarray]]] = {}
+        for k in sorted(win_cands.keys()):
+            cands = win_cands[k]
+            X1 = np.vstack([c["feat_r1"] for c in cands]).astype(np.float32)
+            r1_scores = (
+                np.mean([self._predict_reg(m, X1) for m in self.r1_models], axis=0)
+                if self.r1_models
+                else np.ones(len(cands), dtype=np.float32)
+            )
+            order = sorted(range(len(cands)), key=lambda idx: -float(r1_scores[idx]))
+            cands_ord = [cands[idx] for idx in order]
+            X2 = _build_r2_features_for_window(cands_ord, r1_scores[order])
+            r2_scores = (
+                np.mean([self._predict_reg(m, X2) for m in self.r2_models], axis=0)
+                if self.r2_models
+                else np.ones(len(cands_ord), dtype=np.float32)
+            )
+            sel_pcs = [cands_ord[i]["parts"] for i in range(len(cands_ord)) if float(r2_scores[i]) >= float(tau_win)]
+            if sel_pcs:
+                kept_by_win[k] = sel_pcs
+
+        if not kept_by_win:
+            return []
+        curves, _ = pack_window_pieces_to_slots(kept_by_win, round_decimals=round_decimals)
+        return curves
+
+
+
+def find(name: str, root: str = "/kaggle/input") -> str:
+    for dp, dns, fns in os.walk(root):
+        if name in dns or name in fns:
+            return os.path.join(dp, name)
+    raise FileNotFoundError(f"{name} not found under {root}")
+
+
+def _prepare_metric_dir() -> str:
+    src_metric = Path(find("metric.py"))
+    dst_dir = Path("/tmp/rogii_metric_p4a")
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src_metric, dst_dir / "metric.py")
+    src_rs = src_metric.parent / "metric_native.rs"
+    if not src_rs.is_file():
+        try:
+            src_rs = Path(find("metric_native.rs"))
+        except FileNotFoundError:
+            src_rs = None
+    rustc = shutil.which("rustc")
+    if src_rs is not None and src_rs.is_file() and rustc:
+        so_path = dst_dir / "libmetric_native.so"
+        res = subprocess.run([rustc, "--crate-type", "cdylib", "-C", "opt-level=3", str(src_rs), "-o", str(so_path)], check=False)
+        if res.returncode == 0 and so_path.is_file():
+            print(f"Compiled native Rust metric -> {so_path}", flush=True)
+    return str(dst_dir)
+
+
+def _format_curves_json(curves: list) -> str:
+    capped = [cap_part_length(c) for c in curves][:MAX_CURVES]
+    return json.dumps(capped, separators=(",", ":"))
+
+
+def _pack_oof_rank2_predictions(well_win_recs: list[dict[str, Any]], tau_win: float, target_wids: list[str]) -> dict[str, str]:
+    by_wid_win: dict[str, dict[int, list[list[np.ndarray]]]] = {w: {} for w in target_wids}
+    for wr in well_win_recs:
+        wid = wr["well_id"]
+        k = int(wr["k"])
+        kept = [c["parts"] for c in wr.get("_ord_cands", []) if float(c.get("oof_r2", 0.0)) >= float(tau_win)]
+        if kept:
+            by_wid_win.setdefault(wid, {})[k] = kept
+    out = {}
+    for w in target_wids:
+        pcs = by_wid_win.get(w, {})
+        if not pcs:
+            out[w] = "[]"
+        else:
+            curves, _ = pack_window_pieces_to_slots(pcs, round_decimals=0)
+            out[w] = _format_curves_json(curves)
+    return out
+
+
+def _b11_extract_worker(item: tuple) -> dict:
+    wid, img_p, mask_p, gt_json, zone_json = item
+    m_png = np.asarray(Image.open(mask_p), dtype=np.uint8)
+    img_rgb = np.asarray(Image.open(img_p).convert("RGB"), dtype=np.uint8)
+    fg = m_png > 0
+    del m_png
+    graph = extract_atomic_reeb_graph(fg, image=img_rgb, min_arc_len=12.0)
+    cand_edges, X_edge = enumerate_candidate_edges(graph, image=img_rgb)
+    y_edge = label_candidate_edges_gt(graph, cand_edges, gt_json)
+    del fg, img_rgb
+    gc.collect()
+    return {
+        "wid": wid,
+        "img_w": int(graph["image_hw"][1]),
+        "graph": graph,
+        "cand_edges": cand_edges,
+        "X_edge": X_edge,
+        "y_edge": y_edge,
+        "gt_json": gt_json,
+        "zone_json": zone_json,
+    }
+
+
+def _mcf_track_worker(item: tuple) -> dict:
+    wid, img_w, graph, cand_edges, ep, tau_edge, enable_k2, gt_json, zone_json = item
+    tracks = solve_dag_mcf_tracks(
+        graph, cand_edges, ep, tau_edge=tau_edge, enable_k2=enable_k2, backend="auto", min_track_len=100.0, dp_tol=1.0
+    )
+    if gt_json is not None:
+        _, _, win_recs = build_window_training_data_for_well(tracks, img_w, gt_json, zone_json, wid)
+    else:
+        win_recs = []
+    return {"wid": wid, "tracks": tracks, "win_recs": win_recs}
+
+
+def _s5_ref_curves_png(fg: np.ndarray, image: np.ndarray) -> tuple[list, float]:
+    t0 = time.perf_counter()
+    st = extract_fast_chain_state(
+        fg, image=image, prob_u8=None, split_valleys=False, use_prob_centroid=False, min_chain_arc=80.0
+    )
+    if st.get("empty", True):
+        return [], (time.perf_counter() - t0) * 1000.0
+    c1 = _apply_wrap_or_prob_chord(st["chains"], image=image, prob_max3_u8=None, has_inzone=False)
+    c2 = _apply_s2_host_bridge(st, c1, image=image)
+    c3 = _apply_s3_win_graft(st, c2, image=image)
+    scored = chains_to_scored_tracks(c3, min_track_len=120.0, dp_tol=1.0)
+    curves = format_curves_at_conf(scored, min_conf=0.0, linear_rank=False)
+    curves, _ = slice_and_pack_window_slots(curves, eps_y=0.6, round_decimals=0)
+    return curves, (time.perf_counter() - t0) * 1000.0
+
+
+def _eval_b12_worker(item: tuple) -> dict:
+    wid, img_p, mask_p, linker, ranker, tau_edge, tau_win = item
+    m_png = np.asarray(Image.open(mask_p), dtype=np.uint8)
+    img_rgb = np.asarray(Image.open(img_p).convert("RGB"), dtype=np.uint8)
+    fg = m_png > 0
+    W = int(fg.shape[1])
+    del m_png
+
+    stages: dict[str, list] = {}
+    timings_ms: dict[str, float] = {}
+
+    c_s5, dt_s5 = _s5_ref_curves_png(fg, img_rgb)
+    stages["P4_0_s5_ref"] = c_s5
+    timings_ms["P4_0_s5_ref"] = dt_s5
+
+    t_p4 = time.perf_counter()
+    graph = extract_atomic_reeb_graph(fg, image=img_rgb, min_arc_len=12.0)
+    cand_edges, X_edge = enumerate_candidate_edges(graph, image=img_rgb)
+    ep = linker.predict_proba(X_edge)
+    dt_feat_ms = (time.perf_counter() - t_p4) * 1000.0
+
+    t1 = time.perf_counter()
+    tr_k1 = solve_dag_mcf_tracks(graph, cand_edges, ep, tau_edge=tau_edge, enable_k2=False, backend="auto", min_track_len=100.0, dp_tol=1.0)
+    c_k1, _ = slice_and_pack_window_slots([t["poly"] for t in tr_k1], eps_y=0.6, round_decimals=0) if tr_k1 else ([], 0)
+    stages["P4_1_mcf_k1"] = c_k1
+    timings_ms["P4_1_mcf_k1"] = dt_feat_ms + (time.perf_counter() - t1) * 1000.0
+
+    t2 = time.perf_counter()
+    tr_k2 = solve_dag_mcf_tracks(graph, cand_edges, ep, tau_edge=tau_edge, enable_k2=True, backend="auto", min_track_len=100.0, dp_tol=1.0)
+    c_k2, _ = slice_and_pack_window_slots([t["poly"] for t in tr_k2], eps_y=0.6, round_decimals=0) if tr_k2 else ([], 0)
+    stages["P4_2_mcf_k2"] = c_k2
+    timings_ms["P4_2_mcf_k2"] = dt_feat_ms + (time.perf_counter() - t2) * 1000.0
+
+    t3 = time.perf_counter()
+    c_r2 = ranker.predict_and_pack_curves(tr_k2, img_w=W, tau_win=tau_win, round_decimals=0)
+    stages["P4_3_mcf_k2_rank2r"] = c_r2
+    timings_ms["P4_3_mcf_k2_rank2r"] = timings_ms["P4_2_mcf_k2"] + (time.perf_counter() - t3) * 1000.0
+
+    del fg, img_rgb, graph
+    gc.collect()
+
+    pred_json = {k: _format_curves_json(v) for k, v in stages.items()}
+    n_curves = {k: len(v) for k, v in stages.items()}
+    return {"wid": wid, "pred_json": pred_json, "timings_ms": timings_ms, "n_curves": n_curves}
+
+
+def main():
+    t0 = time.time()
+    try:
+        import lightgbm  # noqa: F401
+        lgb_backend = "lightgbm"
+    except Exception:
+        lgb_backend = "sklearn.HistGradientBoosting"
+    try:
+        from ortools.graph.python import min_cost_flow as _  # noqa: F401
+        mcf_backend = "ortools.SimpleMinCostFlow"
+    except Exception:
+        mcf_backend = "ssp_fallback"
+    print(f"Backends: GBDT={lgb_backend} | MCF={mcf_backend}", flush=True)
+
+    metric_dir = _prepare_metric_dir()
+    if metric_dir not in sys.path:
+        sys.path.insert(0, metric_dir)
+    import metric
+
+    b11_csv = find("train_curves_b11.csv")
+    b11_masks = find("train_masks_b11")
+    b11_imgs = find("train_images_b11")
+    b11_full = pd.read_csv(b11_csv, dtype={"id": str})
+    b11_full["Usage"] = "Public"
+    b11_sub = b11_full.sample(min(N_B11_TRAIN, len(b11_full)), random_state=SEED).reset_index(drop=True)
+
+    b12_csv = find("train_curves_b12.csv")
+    b12_masks = find("train_masks_b12")
+    b12_imgs = find("train_images_b12")
+    sol_full = pd.read_csv(b12_csv, dtype={"id": str})
+    sol_full["Usage"] = "Public"
+    assert set(b11_sub["id"].astype(str)).isdisjoint(set(sol_full["id"].astype(str))), "b11/b12 overlap!"
+
+    n_workers = min(4, max(2, os.cpu_count() or 2))
+    print(f"Step 1/4: Extracting b11 ({len(b11_sub)} wells) atomic Reeb graphs & edge features ({n_workers} workers)...", flush=True)
+    b11_tasks = [
+        (str(r.id), os.path.join(b11_imgs, f"{r.id}.tif"), os.path.join(b11_masks, f"{r.id}.png"), r.curves, r.zone)
+        for r in b11_sub.itertuples(index=False)
+    ]
+    b11_items = []
+    with mp.get_context("spawn").Pool(processes=n_workers, maxtasksperchild=6) as pool:
+        for idx, res in enumerate(pool.imap(_b11_extract_worker, b11_tasks), 1):
+            b11_items.append(res)
+            if idx == 1 or idx % 40 == 0 or idx == len(b11_tasks):
+                print(f"  b11 extracted {idx}/{len(b11_tasks)} ({(time.time()-t0)/60:.1f} min)", flush=True)
+            if (time.time() - t0) > MAX_B11_EXTRACT_S and idx >= 80:
+                print(f"  b11 runtime guard reached at {idx} wells; stopping extraction cleanly.", flush=True)
+                break
+
+    used_wids = {it["wid"] for it in b11_items}
+    b11_used_df = b11_sub[b11_sub["id"].astype(str).isin(used_wids)].reset_index(drop=True)
+
+    X_blocks = [it["X_edge"] for it in b11_items if len(it["X_edge"]) > 0]
+    y_blocks = [it["y_edge"] for it in b11_items if len(it["y_edge"]) > 0]
+    g_blocks = [np.full(len(it["y_edge"]), it["wid"]) for it in b11_items if len(it["y_edge"]) > 0]
+    X_all = np.vstack(X_blocks).astype(np.float32)
+    y_all = np.concatenate(y_blocks)
+    g_all = np.concatenate(g_blocks)
+
+    print(f"Step 2/4: Training 5-fold GroupKFold EdgeLinkerGBDT on b11 (edges={len(y_all)}, pos={int(y_all.sum())})...", flush=True)
+    linker = EdgeLinkerGBDT(seed=SEED)
+    oof_edge_p = linker.fit_oof(X_all, y_all, g_all, n_splits=5)
+    oof_auc = float(roc_auc_score(y_all, oof_edge_p)) if len(np.unique(y_all)) > 1 else 0.5
+    print(f"  EdgeLinker b11 OOF ROC-AUC = {oof_auc:.4f}", flush=True)
+
+    ep_by_wid: dict[str, np.ndarray] = {}
+    off = 0
+    for it in b11_items:
+        m = len(it["X_edge"])
+        ep_by_wid[it["wid"]] = oof_edge_p[off:off + m]
+        off += m
+
+    sweep_df = b11_used_df.head(min(48, len(b11_used_df))).copy()
+    sweep_map = {it["wid"]: it for it in b11_items if it["wid"] in set(sweep_df["id"].astype(str))}
+    best_tau_edge, best_te_pq = 0.45, -1.0
+    print("  Sweeping tau_edge strictly on b11 OOF (48 wells)...", flush=True)
+    for tau_e in (0.35, 0.45, 0.55):
+        preds_sw = []
+        for w in sweep_df["id"].astype(str):
+            it = sweep_map[w]
+            trs = solve_dag_mcf_tracks(it["graph"], it["cand_edges"], ep_by_wid[w], tau_edge=tau_e, enable_k2=True, backend="auto")
+            cs, _ = slice_and_pack_window_slots([t["poly"] for t in trs], eps_y=0.6, round_decimals=0) if trs else ([], 0)
+            preds_sw.append(_format_curves_json(cs))
+        sub_sw = pd.DataFrame({"id": sweep_df["id"], "curves": preds_sw})
+        det_sw = metric.score_per_well(sweep_df, sub_sw, "id", details=True, n_jobs=2)
+        pq_sw = float(np.mean([v[0] for v in det_sw.values() if v is not None]))
+        print(f"    tau_edge={tau_e:.2f} -> b11_oof_48 PQ = {pq_sw:.4f}", flush=True)
+        if pq_sw > best_te_pq:
+            best_te_pq, best_tau_edge = pq_sw, float(tau_e)
+    print(f"  Selected tau_edge = {best_tau_edge:.2f} (on b11 OOF)", flush=True)
+
+    print(f"Step 3/4: Solving b11 OOF MCF (k=2) & fitting 2-Round WindowRanker ({len(b11_items)} wells)...", flush=True)
+    mcf_tasks = [
+        (it["wid"], it["img_w"], it["graph"], it["cand_edges"], ep_by_wid[it["wid"]], best_tau_edge, True, it["gt_json"], it["zone_json"])
+        for it in b11_items
+    ]
+    win_recs: list[dict[str, Any]] = []
+    with mp.get_context("spawn").Pool(processes=n_workers, maxtasksperchild=12) as pool:
+        for res in pool.imap(_mcf_track_worker, mcf_tasks):
+            win_recs.extend(res["win_recs"])
+
+    del b11_items, X_all, y_all, g_all
+    gc.collect()
+
+    ranker = WindowRanker2Round(seed=SEED, accept_train_delta=0.38)
+    oof_r2 = ranker.fit_oof(win_recs, n_splits=5)
+    off_r2 = 0
+    for wr in win_recs:
+        for c in wr.get("_ord_cands", []):
+            c["oof_r2"] = float(oof_r2[off_r2])
+            off_r2 += 1
+
+    best_tau_win, best_tw_pq = 0.36, -1.0
+    b11_wids = [str(w) for w in b11_used_df["id"]]
+    print("  Sweeping tau_win strictly on b11 OOF (all extracted b11 wells)...", flush=True)
+    for tau_w in (0.28, 0.35, 0.42, 0.48):
+        pred_map_w = _pack_oof_rank2_predictions(win_recs, tau_w, b11_wids)
+        sub_w = pd.DataFrame({"id": b11_wids, "curves": [pred_map_w[w] for w in b11_wids]})
+        det_w = metric.score_per_well(b11_used_df, sub_w, "id", details=True, n_jobs=2)
+        pq_w = float(np.mean([v[0] for v in det_w.values() if v is not None]))
+        print(f"    tau_win={tau_w:.2f} -> b11_oof PQ = {pq_w:.4f}", flush=True)
+        if pq_w > best_tw_pq:
+            best_tw_pq, best_tau_win = pq_w, float(tau_w)
+    print(f"  Selected tau_win = {best_tau_win:.2f} (on b11 OOF)", flush=True)
+    del win_recs
+    gc.collect()
+
+    dev60 = sol_full.sample(min(60, len(sol_full)), random_state=0).reset_index(drop=True)
+    dev60_ids = set(dev60["id"].astype(str))
+    unseen355 = sol_full[~sol_full["id"].astype(str).isin(dev60_ids)].reset_index(drop=True)
+    unseen150 = unseen355.sample(min(150, len(unseen355)), random_state=SEED).reset_index(drop=True)
+    cohorts = [("dev60", "[b12-oracle]", dev60), ("unseen150", "[b12-oracle-unseen150]", unseen150)]
+    eval_df = pd.concat([dev60, unseen150], ignore_index=True)
+
+    print(f"Step 4/4: Evaluating strictly [nested] on b12 dev60+unseen150 ({len(eval_df)} wells)...", flush=True)
+    b12_tasks = [
+        (str(r.id), os.path.join(b12_imgs, f"{r.id}.tif"), os.path.join(b12_masks, f"{r.id}.png"), linker, ranker, best_tau_edge, best_tau_win)
+        for r in eval_df.itertuples(index=False)
+    ]
+    results = []
+    with mp.get_context("spawn").Pool(processes=n_workers, maxtasksperchild=6) as pool:
+        for idx, res in enumerate(pool.imap(_eval_b12_worker, b12_tasks), 1):
+            results.append(res)
+            if idx == 1 or idx % 30 == 0 or idx == len(b12_tasks):
+                print(f"  Evaluated b12 {idx}/{len(b12_tasks)} ({(time.time()-t0)/60:.1f} min)", flush=True)
+
+    by_wid = {r["wid"]: r for r in results}
+    rng = np.random.default_rng(SEED)
+
+    def _boot(vals):
+        arr = np.asarray(vals, dtype=np.float64)
+        bm = arr[rng.integers(0, len(arr), size=(10_000, len(arr)))].mean(axis=1)
+        lo, hi = np.percentile(bm, [2.5, 97.5])
+        return float(arr.mean()), float(bm.std(ddof=1)), float(lo), float(hi)
+
+    def _paired(ref_map, cand_map, wids):
+        keys = [w for w in wids if ref_map.get(w) is not None and cand_map.get(w) is not None]
+        diffs = np.array([cand_map[w] - ref_map[w] for w in keys], dtype=np.float64)
+        bd = diffs[rng.integers(0, len(keys), size=(10_000, len(keys)))].mean(axis=1)
+        lo, hi = np.percentile(bd, [2.5, 97.5])
+        return len(keys), float(np.mean([ref_map[w] for w in keys])), float(np.mean([cand_map[w] for w in keys])), float(diffs.mean()), float(bd.std(ddof=1)), float(lo), float(hi), float((bd > 0).mean())
+
+    STAGE_ORDER = ["P4_0_s5_ref", "P4_1_mcf_k1", "P4_2_mcf_k2", "P4_3_mcf_k2_rank2r"]
+    lines: list[str] = []
+    summary: dict[str, Any] = {
+        "gbdt_backend": lgb_backend,
+        "mcf_backend": mcf_backend,
+        "n_b11_train": len(b11_used_df),
+        "edge_oof_auc": oof_auc,
+        "tau_edge_oof": best_tau_edge,
+        "tau_win_oof": best_tau_win,
+        "cohorts": {},
+    }
+
+    def emit(s: str = ""):
+        print(s, flush=True)
+        lines.append(s)
+
+    emit(f"=== PHASE 4A (`b11` n={len(b11_used_df)} OOF GBDT={lgb_backend} + MCF={mcf_backend}) | tau_edge={best_tau_edge:.2f} | tau_win={best_tau_win:.2f} ===")
+    for coh_name, coh_tag, coh_df in cohorts:
+        wids_c = [str(w) for w in coh_df["id"]]
+        emit(f"\n=== PNG `Phase 4a` ON `{coh_name}` ({coh_tag}, `train_curves_b12.csv` / `curve_pq`, n={len(wids_c)}) ===")
+        emit("stage               | tag                    | curve_pq | boot_se | 95%_CI           | pairs/w | missed/w | spur/w | med_ms | p95_ms | med_nc")
+        emit("-" * 136)
+        pw_scores = {}
+        coh_sum = {}
+        for sk in STAGE_ORDER:
+            sub = pd.DataFrame({"id": wids_c, "curves": [by_wid[w]["pred_json"][sk] for w in wids_c]})
+            det = metric.score_per_well(coh_df, sub, "id", details=True, n_jobs=2)
+            pw = {w: (det[w][0] if det.get(w) is not None else None) for w in wids_c}
+            pw_scores[sk] = pw
+            arr = np.array([det[w] for w in wids_c if det.get(w) is not None], dtype=np.float64)
+            m, se, lo, hi = _boot(arr[:, 0])
+            ts = np.array([by_wid[w]["timings_ms"][sk] for w in wids_c], dtype=np.float64)
+            ncs = np.array([by_wid[w]["n_curves"][sk] for w in wids_c], dtype=np.float64)
+            coh_sum[sk] = {"pq": m, "se": se, "ci": [lo, hi], "pairs": float(arr[:,1].mean()), "missed": float(arr[:,2].mean()), "spur": float(arr[:,3].mean()), "med_ms": float(np.median(ts)), "med_nc": float(np.median(ncs))}
+            emit(
+                f"{sk:19s} | {coh_tag:22s} | {m:8.4f} | {se:7.4f} | [{lo:.4f}, {hi:.4f}] | "
+                f"{arr[:,1].mean():7.2f} | {arr[:,2].mean():8.2f} | {arr[:,3].mean():6.2f} | "
+                f"{float(np.median(ts)):6.1f} | {float(np.percentile(ts, 95)):6.1f} | {float(np.median(ncs)):6.1f}"
+            )
+        emit(f"  Paired bootstrap deltas on `{coh_name}` vs `P4_0_s5_ref`:")
+        for sk in STAGE_ORDER[1:]:
+            _, rm, cm, d, se, lo, hi, pval = _paired(pw_scores["P4_0_s5_ref"], pw_scores[sk], wids_c)
+            coh_sum[sk]["delta_vs_s5"] = {"delta": d, "se": se, "ci": [lo, hi], "p": pval}
+            emit(f"    {sk:19s} vs S5: {rm:.4f} -> {cm:.4f} | delta={d:+.4f} (SE={se:.4f}, CI=[{lo:+.4f}, {hi:+.4f}], P={pval:.4f})")
+        emit(f"  Sequential step deltas on `{coh_name}`:")
+        for a_k, b_k in (("P4_0_s5_ref", "P4_1_mcf_k1"), ("P4_1_mcf_k1", "P4_2_mcf_k2"), ("P4_2_mcf_k2", "P4_3_mcf_k2_rank2r")):
+            _, rm, cm, d, se, lo, hi, pval = _paired(pw_scores[a_k], pw_scores[b_k], wids_c)
+            emit(f"    {b_k:19s} vs {a_k:17s}: {rm:.4f} -> {cm:.4f} | delta={d:+.4f} (SE={se:.4f}, CI=[{lo:+.4f}, {hi:+.4f}], P={pval:.4f})")
+        summary["cohorts"][coh_name] = coh_sum
+
+    out_rep = Path("/kaggle/working/phase4a_b11_lgbm_mcf_png_report.txt")
+    out_rep.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    out_sum = Path("/kaggle/working/phase4a_b11_lgbm_mcf_png_summary.json")
+    out_sum.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(f"\nDONE in {(time.time()-t0)/60:.1f} min -> {out_rep}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

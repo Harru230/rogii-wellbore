@@ -1,0 +1,171 @@
+from __future__ import annotations
+
+import numpy as np
+
+from src.curve_pq import _parse_curves, _parse_zone, score_well
+from src.phase4_linker_ranker import (
+    EdgeLinkerGBDT,
+    WindowRanker2Round,
+    build_window_training_data_for_well,
+    enumerate_candidate_edges,
+    extract_atomic_reeb_graph,
+    label_candidate_edges_gt,
+    solve_dag_mcf_tracks,
+)
+
+
+def _draw_poly(canvas: np.ndarray, pts: np.ndarray, val: int = 255, thick: int = 2) -> None:
+    arr = np.rint(pts).astype(np.int32)
+    for i in range(len(arr) - 1):
+        p0 = (int(arr[i, 0]), int(arr[i, 1]))
+        p1 = (int(arr[i + 1, 0]), int(arr[i + 1, 1]))
+        # Draw simple 8-connected line
+        steps = max(2, int(max(abs(p1[0] - p0[0]), abs(p1[1] - p0[1])) * 2))
+        xs = np.rint(np.linspace(p0[0], p1[0], steps)).astype(np.int32)
+        ys = np.rint(np.linspace(p0[1], p1[1], steps)).astype(np.int32)
+        for dy in range(-thick // 2, thick // 2 + 1):
+            for dx in range(-thick // 2, thick // 2 + 1):
+                yy = np.clip(ys + dy, 0, canvas.shape[0] - 1)
+                xx = np.clip(xs + dx, 0, canvas.shape[1] - 1)
+                canvas[yy, xx] = val
+
+
+def _make_x_crossing_well(H: int = 500, W: int = 400):
+    """Build a synthetic 2->1->2 shared-stem crossing where two curves share a 90px stem."""
+    ys_top = np.linspace(30.0, 179.0, 150)
+    ys_stem = np.linspace(180.0, 270.0, 91)
+    ys_bot = np.linspace(271.0, 420.0, 150)
+
+    c1_pts = np.vstack([
+        np.column_stack([120.0 + (200.0 - 120.0) * (ys_top - 30.0) / 149.0, ys_top]),
+        np.column_stack([np.full(len(ys_stem), 200.0), ys_stem]),
+        np.column_stack([200.0 + (280.0 - 200.0) * (ys_bot - 271.0) / 149.0, ys_bot]),
+    ])
+    c2_pts = np.vstack([
+        np.column_stack([280.0 - (280.0 - 200.0) * (ys_top - 30.0) / 149.0, ys_top]),
+        np.column_stack([np.full(len(ys_stem), 200.0), ys_stem]),
+        np.column_stack([200.0 - (200.0 - 120.0) * (ys_bot - 271.0) / 149.0, ys_bot]),
+    ])
+
+    fg = np.zeros((H, W), dtype=bool)
+    tmp = np.zeros((H, W), dtype=np.uint8)
+    _draw_poly(tmp, c1_pts, val=255, thick=2)
+    _draw_poly(tmp, c2_pts, val=255, thick=2)
+    fg = tmp > 0
+
+    img = np.full((H, W, 3), 255, dtype=np.uint8)
+    # Give curve 1 a blue-ish tint on arms & curve 2 a red-ish tint on arms
+    _draw_poly(img[:, :, 0], c1_pts[:150], val=20, thick=2)
+    _draw_poly(img[:, :, 2], c1_pts[:150], val=200, thick=2)
+    _draw_poly(img[:, :, 0], c1_pts[-150:], val=20, thick=2)
+    _draw_poly(img[:, :, 2], c1_pts[-150:], val=200, thick=2)
+    _draw_poly(img[:, :, 0], c2_pts[:150], val=200, thick=2)
+    _draw_poly(img[:, :, 2], c2_pts[:150], val=20, thick=2)
+    _draw_poly(img[:, :, 0], c2_pts[-150:], val=200, thick=2)
+    _draw_poly(img[:, :, 2], c2_pts[-150:], val=20, thick=2)
+
+    gt = [c1_pts.tolist(), c2_pts.tolist()]
+    zone = [[0.0, 0.0, float(W), float(H)]]
+    return fg, img, gt, zone
+
+
+def test_strict_dag_and_ortools_ssp_equivalence():
+    fg, img, _, _ = _make_x_crossing_well()
+    graph = extract_atomic_reeb_graph(fg, image=img, min_arc_len=15.0)
+    assert not graph["empty"]
+    assert len(graph["arcs"]) >= 5  # 4 arms + shared stem
+
+    cand_edges, X = enumerate_candidate_edges(graph, image=img)
+    assert len(cand_edges) > 0
+    assert X.shape == (len(cand_edges), 35)
+    topo_rank = graph["topo_rank"]
+    for i, j, _ in cand_edges:
+        assert topo_rank[i] < topo_rank[j]
+
+    rng = np.random.default_rng(7)
+    edge_probs = rng.uniform(0.15, 0.98, size=len(cand_edges)).astype(np.float32)
+
+    t_or = solve_dag_mcf_tracks(graph, cand_edges, edge_probs, tau_edge=0.50, enable_k2=True, backend="ortools")
+    t_ssp = solve_dag_mcf_tracks(graph, cand_edges, edge_probs, tau_edge=0.50, enable_k2=True, backend="ssp")
+    assert len(t_or) == len(t_ssp)
+    assert [round(t["arc"], 2) for t in t_or] == [round(t["arc"], 2) for t in t_ssp]
+
+
+def test_shared_stem_k2_recovers_both_curves():
+    fg, img, gt, zone = _make_x_crossing_well()
+    graph = extract_atomic_reeb_graph(fg, image=img, min_arc_len=15.0)
+    cand_edges, X = enumerate_candidate_edges(graph, image=img)
+    labels = label_candidate_edges_gt(graph, cand_edges, [np.asarray(gt[0]), np.asarray(gt[1])])
+    assert labels.sum() >= 4  # both top->stem and stem->bot edges
+
+    edge_probs = np.where(labels > 0, 0.95, 0.02).astype(np.float32)
+    tracks_k1 = solve_dag_mcf_tracks(graph, cand_edges, edge_probs, tau_edge=0.50, enable_k2=False, backend="ortools")
+    tracks_k2 = solve_dag_mcf_tracks(graph, cand_edges, edge_probs, tau_edge=0.50, enable_k2=True, backend="ortools")
+
+    pq_k1 = float(score_well(_parse_curves(gt, ValueError, "gt"), _parse_curves([t["poly"] for t in tracks_k1], ValueError, "p1"), _parse_zone(zone)))
+    pq_k2 = float(score_well(_parse_curves(gt, ValueError, "gt"), _parse_curves([t["poly"] for t in tracks_k2], ValueError, "p2"), _parse_zone(zone)))
+    assert pq_k2 > 0.95
+    assert pq_k2 > pq_k1 + 0.15
+
+
+def test_end_to_end_linker_and_2round_window_ranker():
+    # Build 6 synthetic wells so 5-fold GroupKFold has multiple wells & trains both OOF models
+    edge_Xs, edge_ys, edge_gs = [], [], []
+    well_data = []
+    for wid_idx in range(6):
+        fg, img, gt, zone = _make_x_crossing_well()
+        # Add an unannotated spurious vertical noise line in well
+        noise_pts = np.column_stack([np.full(140, 60.0 + 3 * wid_idx), np.linspace(50.0, 220.0, 140)])
+        tmp = (fg.astype(np.uint8) * 255)
+        _draw_poly(tmp, noise_pts, val=255, thick=2)
+        fg_n = tmp > 0
+
+        graph = extract_atomic_reeb_graph(fg_n, image=img, min_arc_len=15.0)
+        cand_edges, X = enumerate_candidate_edges(graph, image=img)
+        y = label_candidate_edges_gt(graph, cand_edges, [np.asarray(gt[0]), np.asarray(gt[1])])
+        wid = f"w{wid_idx}"
+        edge_Xs.append(X)
+        edge_ys.append(y)
+        edge_gs.extend([wid] * len(y))
+        well_data.append((wid, img, gt, zone, graph, cand_edges, X))
+
+    X_e = np.vstack(edge_Xs)
+    y_e = np.concatenate(edge_ys)
+    g_e = np.asarray(edge_gs)
+
+    linker = EdgeLinkerGBDT(seed=2026)
+    oof_p = linker.fit_oof(X_e, y_e, g_e, n_splits=5)
+    assert len(oof_p) == len(y_e)
+    assert float(oof_p[y_e == 1].mean()) > float(oof_p[y_e == 0].mean()) + 0.3
+
+    win_recs = []
+    offset = 0
+    for wid, img, gt, zone, graph, cand_edges, X in well_data:
+        m = len(X)
+        ep = oof_p[offset:offset + m]
+        offset += m
+        tracks = solve_dag_mcf_tracks(graph, cand_edges, ep, tau_edge=0.50, enable_k2=True, backend="ortools")
+        # Inject an exact duplicate of track 0 into well 0..5 to verify 2-Round Ranker gives delta_M == 0
+        dup_tr = dict(tracks[0])
+        dup_tr["mean_conf"] = tracks[0]["mean_conf"] * 0.85
+        tracks_with_dup = tracks + [dup_tr]
+        _, _, recs_w = build_window_training_data_for_well(tracks_with_dup, img.shape[1], gt, zone, wid)
+        win_recs.extend(recs_w)
+
+    ranker = WindowRanker2Round(seed=2026)
+    oof_r2 = ranker.fit_oof(win_recs, n_splits=5)
+    assert len(oof_r2) >= 12
+    # Check duplicate in Round-2 received target ~0.0 whereas real stem-sharing second curve received high target
+    y_r2_all = np.array([c["y_r2"] for wr in win_recs for c in wr["_ord_cands"]], dtype=np.float64)
+    assert float((y_r2_all > 0.75).sum()) >= 10
+    assert float((y_r2_all < 0.05).sum()) >= 6
+
+    # Predict & pack final integer slot curves and verify official metric parser accepts them
+    _, img0, gt0, zone0, graph0, _, X0 = well_data[0]
+    ep0 = linker.predict_proba(X0)
+    tracks0 = solve_dag_mcf_tracks(graph0, well_data[0][5], ep0, tau_edge=0.50, enable_k2=True, backend="ortools")
+    final_curves = ranker.predict_and_pack_curves(tracks0, img_w=img0.shape[1], tau_win=0.38, round_decimals=0)
+    parsed = _parse_curves(final_curves, ValueError, "pred")
+    assert len(parsed) == 2
+    pq_final = float(score_well(_parse_curves(gt0, ValueError, "gt"), parsed, _parse_zone(zone0)))
+    assert pq_final > 0.90
