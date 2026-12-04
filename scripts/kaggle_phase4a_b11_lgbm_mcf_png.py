@@ -2137,6 +2137,9 @@ EDGE_FEATURE_NAMES: tuple[str, ...] = (
     "rank_in_j",
     "margin_in_j",
     "v7_cost",
+    "mean_ens_i",
+    "mean_ens_j",
+    "abs_d_conf",
 )
 
 R1_FEATURE_NAMES: tuple[str, ...] = (
@@ -2159,6 +2162,12 @@ R1_FEATURE_NAMES: tuple[str, ...] = (
     "edge_prob_min",
     "body_dark_frac",
     "source_is_s5",
+    "win_mean_conf",
+    "win_mean_ens",
+    "win_p90_ens",
+    "win_mean_iz",
+    "win_mean_m2",
+    "source_is_ens",
 )
 
 R2_FEATURE_NAMES: tuple[str, ...] = R1_FEATURE_NAMES + (
@@ -2272,6 +2281,30 @@ def _sample_v2_chord(pts: np.ndarray, u_dn: np.ndarray | None, from_bot: bool) -
     return (v / norm) if norm > 1e-6 else np.zeros(2, dtype=np.float64)
 
 
+def _sample_neural_vals_u8(
+    pts: np.ndarray,
+    prob_u8: np.ndarray | None,
+    ens_prob_u8: np.ndarray | None,
+    in_zone_u8: np.ndarray | None,
+    mult2_u8: np.ndarray | None,
+    hw: tuple[int, int],
+) -> np.ndarray:
+    """Sample `(N, 4)` uint8 `[c10, ens, iz, m2]` neural values along polyline points."""
+    n = len(pts)
+    if n == 0:
+        return np.zeros((0, 4), dtype=np.uint8)
+    H, W = int(hw[0]), int(hw[1])
+    ys = np.clip(np.rint(pts[:, 1]).astype(np.int32), 0, max(0, H - 1))
+    xs = np.clip(np.rint(pts[:, 0]).astype(np.int32), 0, max(0, W - 1))
+    out = np.empty((n, 4), dtype=np.uint8)
+    c0 = prob_u8[ys, xs] if prob_u8 is not None else np.full(n, 255, dtype=np.uint8)
+    out[:, 0] = c0
+    out[:, 1] = ens_prob_u8[ys, xs] if ens_prob_u8 is not None else c0
+    out[:, 2] = in_zone_u8[ys, xs] if in_zone_u8 is not None else 255
+    out[:, 3] = mult2_u8[ys, xs] if mult2_u8 is not None else 0
+    return out
+
+
 def extract_atomic_reeb_graph(
     fg: np.ndarray,
     image: np.ndarray | None = None,
@@ -2282,6 +2315,7 @@ def extract_atomic_reeb_graph(
     mult2_u8: np.ndarray | None = None,
     u_left_dn: np.ndarray | None = None,
     u_right_dn: np.ndarray | None = None,
+    ens_prob_u8: np.ndarray | None = None,
     min_prom: float = 0.08,
     min_peak_p: float = 0.48,
     max_valley_p: float = 0.86,
@@ -2314,6 +2348,7 @@ def extract_atomic_reeb_graph(
 
     run_xc, sample_x = _compute_all_run_centroids(run_y, run_x0, run_x1, prob_u8, use_prob_centroid=True)
     run_conf = prob_u8[run_y, sample_x].astype(np.float64) / 255.0 if prob_u8 is not None else np.ones(n_runs, dtype=np.float64)
+    run_ens = ens_prob_u8[run_y, sample_x].astype(np.float64) / 255.0 if ens_prob_u8 is not None else run_conf
     run_iz = in_zone_u8[run_y, sample_x].astype(np.float64) / 255.0 if in_zone_u8 is not None else None
     run_m2 = mult2_u8[run_y, sample_x].astype(np.float64) / 255.0 if mult2_u8 is not None else None
     run_val = valley_u8[run_y, sample_x].astype(np.float64) / 255.0 if valley_u8 is not None else None
@@ -2490,18 +2525,21 @@ def extract_atomic_reeb_graph(
             vx_bot_8 = float(np.clip((pts[-1, 0] - pts[0, 0]) / max(0.5, float(pts[-1, 1] - pts[0, 1])), -40.0, 40.0))
 
         conf_sum = float(run_conf[runs].sum())
+        ens_mean = float(run_ens[runs].mean())
         iz_sum = float(run_iz[runs].sum()) if run_iz is not None else float(L)
         m2_sum = float(run_m2[runs].sum()) if run_m2 is not None else 0.0
         val_sum = float(run_val[runs].sum()) if run_val is not None else 0.0
         mean_m2 = m2_sum / max(1, L)
         t_mult = int(topo_mult[cid])
         s_mult = max(t_mult, 2 if mean_m2 >= 0.30 else 1)
+        pts_neural_u8 = _sample_neural_vals_u8(pts, prob_u8, ens_prob_u8, in_zone_u8, mult2_u8, fg.shape[:2])
 
         a_id = len(arcs)
         cid_to_aid[cid] = a_id
         arcs.append({
             "arc_id": a_id,
             "pts": pts,
+            "pts_neural_u8": pts_neural_u8,
             "arc": arc_len,
             "y_top": float(pts[0, 1]),
             "y_bot": float(pts[-1, 1]),
@@ -2530,6 +2568,7 @@ def extract_atomic_reeb_graph(
             "m2_sum": m2_sum,
             "n_px": L,
             "mean_conf": conf_sum / max(1, L),
+            "mean_ens": ens_mean,
             "mean_in_zone": (iz_sum / max(1, L)) if has_iz else 1.0,
             "has_in_zone": has_iz,
             "mean_mult2": mean_m2,
@@ -2816,6 +2855,9 @@ def enumerate_candidate_edges(
             float(rank_in[e_idx]),
             float(margin_in[e_idx]),
             float(base_costs[e_idx]),
+            float(ai.get("mean_ens", ai["mean_conf"])),
+            float(aj.get("mean_ens", aj["mean_conf"])),
+            float(abs(ai["mean_conf"] - aj["mean_conf"])),
         )
 
     return cand_edges, X
@@ -3090,6 +3132,9 @@ def _apply_same_side_caps_to_track_items(raw_tracks: list[dict[str, Any]], graph
         t0["edge_ps"].extend(t1["edge_ps"])
         t0["stem_mults"].extend(t1["stem_mults"])
         t0["aids"].extend(t1["aids"])
+        if "neural_y_parts" in t0 and "neural_y_parts" in t1:
+            t0["neural_y_parts"].extend(t1["neural_y_parts"])
+            t0["neural_v_parts"].extend(t1["neural_v_parts"])
         t0["head_arc"] = new_head
         t0["tail_arc"] = new_tail
         alive[s1] = False
@@ -3304,17 +3349,20 @@ def solve_dag_mcf_tracks(
     # Convert sequences into rich candidate track dicts + stitch U-turn same-side caps before filtering length
     raw_tracks: list[dict[str, Any]] = []
     for seq in tracks_seq:
-        parts: list[np.ndarray] = [arcs[seq[0][0]]["pts"].copy()]
+        arc0 = arcs[seq[0][0]]
+        parts: list[np.ndarray] = [arc0["pts"].copy()]
         wrapped_frac_num = 0.0
         edge_ps: list[float] = []
-        tot_arc = arcs[seq[0][0]]["arc"]
-        conf_sum = arcs[seq[0][0]]["conf_sum"]
-        iz_sum = arcs[seq[0][0]]["iz_sum"]
-        m2_sum = arcs[seq[0][0]]["m2_sum"]
-        n_px = arcs[seq[0][0]]["n_px"]
-        dark_w = arcs[seq[0][0]]["dark_frac"] * arcs[seq[0][0]]["arc"]
-        stem_mults = [arcs[seq[0][0]]["stem_mult"]]
+        tot_arc = arc0["arc"]
+        conf_sum = arc0["conf_sum"]
+        iz_sum = arc0["iz_sum"]
+        m2_sum = arc0["m2_sum"]
+        n_px = arc0["n_px"]
+        dark_w = arc0["dark_frac"] * arc0["arc"]
+        stem_mults = [arc0["stem_mult"]]
         aids = [seq[0][0]]
+        ny_parts: list[np.ndarray] = [arc0["pts"][::2, 1].astype(np.float32)]
+        nv_parts: list[np.ndarray] = [arc0["pts_neural_u8"][::2]] if "pts_neural_u8" in arc0 else []
 
         for k_s in range(len(seq) - 1):
             u, etype, p = seq[k_s]
@@ -3329,6 +3377,9 @@ def solve_dag_mcf_tracks(
             dark_w += av["dark_frac"] * av["arc"]
             stem_mults.append(av["stem_mult"])
             aids.append(v)
+            if "pts_neural_u8" in av:
+                ny_parts.append(av["pts"][::2, 1].astype(np.float32))
+                nv_parts.append(av["pts_neural_u8"][::2])
 
             if etype == 0:
                 bp = _zone_bridge_from_graph(graph, au["out_z"], parts[-1][-1], av["pts"][0])
@@ -3361,6 +3412,8 @@ def solve_dag_mcf_tracks(
             "aids": aids,
             "head_arc": seq[0][0],
             "tail_arc": seq[-1][0],
+            "neural_y_parts": ny_parts,
+            "neural_v_parts": nv_parts,
         })
 
     raw_tracks = _apply_same_side_caps_to_track_items(raw_tracks, graph)
@@ -3380,11 +3433,22 @@ def solve_dag_mcf_tracks(
             poly.extend(arr.tolist())
         n_px = max(1, int(raw_t["n_px"]))
         edge_ps = raw_t["edge_ps"]
+        mean_conf_t = raw_t["conf_sum"] / n_px
+        nv_list = raw_t.get("neural_v_parts", [])
+        if nv_list:
+            ny_arr = np.concatenate(raw_t["neural_y_parts"]).astype(np.float32)
+            nv_arr = np.concatenate(nv_list, axis=0)
+            mean_ens_t = float(nv_arr[:, 1].mean()) / 255.0 if len(nv_arr) > 0 else float(mean_conf_t)
+        else:
+            ny_arr = None
+            nv_arr = None
+            mean_ens_t = float(mean_conf_t)
         tracks_out.append({
             "parts": simp_parts,
             "poly": poly,
             "arc": float(tot_arc),
-            "mean_conf": raw_t["conf_sum"] / n_px,
+            "mean_conf": mean_conf_t,
+            "mean_ens": mean_ens_t,
             "mean_in_zone": (raw_t["iz_sum"] / n_px) if graph["has_inzone"] else 1.0,
             "has_in_zone": bool(graph["has_inzone"]),
             "mean_mult2": raw_t["m2_sum"] / n_px,
@@ -3395,7 +3459,10 @@ def solve_dag_mcf_tracks(
             "edge_prob_min": float(np.min(edge_ps)) if edge_ps else 1.0,
             "body_dark_frac": raw_t["dark_w"] / max(1.0, tot_arc),
             "arc_ids": raw_t["aids"],
+            "neural_y": ny_arr,
+            "neural_vals_u8": nv_arr,
             "source_is_s5": 0.0,
+            "source_is_ens": 0.0,
         })
     return tracks_out
 
@@ -3403,15 +3470,26 @@ def solve_dag_mcf_tracks(
 def s5_chains_to_candidate_tracks(
     chains: list[dict],
     image: np.ndarray | None = None,
+    prob_u8: np.ndarray | None = None,
+    ens_prob_u8: np.ndarray | None = None,
+    in_zone_u8: np.ndarray | None = None,
+    mult2_u8: np.ndarray | None = None,
     has_inzone: bool = False,
     min_track_len: float = 80.0,
     dp_tol: float = 1.0,
+    source_tag: str = "s5",
 ) -> list[dict[str, Any]]:
-    """Convert Reeb v9 `S5` chain dicts into `WindowRanker2Round` candidate tracks."""
+    """Convert Reeb v9 `S5` / `C4b` chain dicts into `WindowRanker2Round` candidate tracks."""
     tracks_out: list[dict[str, Any]] = []
     has_img = image is not None
+    ref_map = next((m for m in (prob_u8, ens_prob_u8, in_zone_u8, mult2_u8, image) if m is not None), None)
+    hw = ref_map.shape[:2] if ref_map is not None else (1, 1)
+    has_neural = any(m is not None for m in (prob_u8, ens_prob_u8, in_zone_u8, mult2_u8))
     if has_img:
         H_i, W_i = image.shape[:2]
+    src_s5 = 1.0 if source_tag in ("s5", "c4b_c10") else 0.0
+    src_ens = 1.0 if source_tag == "c4b_ens" else 0.0
+
     for ch in chains:
         raw_parts = [np.asarray(p, dtype=np.float64) for p in ch.get("parts", []) if len(p) >= 2]
         if not raw_parts:
@@ -3446,11 +3524,23 @@ def s5_chains_to_candidate_tracks(
                 poly.append(None)
             poly.extend(arr.tolist())
 
+        mean_conf_c = float(ch.get("orig_mean_conf", 1.0))
+        if has_neural:
+            sub_pts = np.concatenate([p[::2] for p in raw_parts], axis=0)
+            nv_arr = _sample_neural_vals_u8(sub_pts, prob_u8, ens_prob_u8, in_zone_u8, mult2_u8, hw)
+            ny_arr = sub_pts[:, 1].astype(np.float32)
+            mean_ens_c = float(nv_arr[:, 1].mean()) / 255.0 if len(nv_arr) > 0 else mean_conf_c
+        else:
+            ny_arr = None
+            nv_arr = None
+            mean_ens_c = mean_conf_c
+
         tracks_out.append({
             "parts": simp_parts,
             "poly": poly,
             "arc": float(tot_arc),
-            "mean_conf": float(ch.get("orig_mean_conf", 1.0)),
+            "mean_conf": mean_conf_c,
+            "mean_ens": mean_ens_c,
             "mean_in_zone": float(ch.get("mean_in_zone", 1.0)) if has_inzone else 1.0,
             "has_in_zone": bool(has_inzone),
             "mean_mult2": float(ch.get("mean_mult2", 0.0)),
@@ -3461,7 +3551,10 @@ def s5_chains_to_candidate_tracks(
             "edge_prob_min": 0.70,
             "body_dark_frac": dark_frac,
             "arc_ids": list(ch.get("arc_ids", [])),
-            "source_is_s5": 1.0,
+            "neural_y": ny_arr,
+            "neural_vals_u8": nv_arr,
+            "source_is_s5": src_s5,
+            "source_is_ens": src_ens,
         })
     return tracks_out
 
@@ -3470,6 +3563,7 @@ def _window_piece_base_features(
     pcs: list[np.ndarray],
     tr: dict[str, Any],
     img_w: int,
+    k_win: int | None = None,
 ) -> np.ndarray:
     win_arc = sum(_arc_length(p) for p in pcs)
     all_pts = np.concatenate(pcs, axis=0)
@@ -3478,6 +3572,26 @@ def _window_piece_base_features(
     chord = math.hypot(x_span, y_span)
     tort = float(win_arc / max(1.0, chord))
     xc_norm = float(np.median(all_pts[:, 0]) / max(1, img_w))
+
+    win_c10 = float(tr["mean_conf"])
+    win_ens = float(tr.get("mean_ens", tr["mean_conf"]))
+    win_p90_ens = win_ens
+    win_iz = float(tr["mean_in_zone"])
+    win_m2 = float(tr["mean_mult2"])
+    ny = tr.get("neural_y")
+    nv = tr.get("neural_vals_u8")
+    if k_win is not None and ny is not None and nv is not None and len(ny) > 0:
+        ya = float(k_win) * float(WINDOW) - 1.0
+        yb = float(k_win + 1) * float(WINDOW) + 1.0
+        mask = (ny >= ya) & (ny <= yb)
+        if mask.any():
+            sub = nv[mask].astype(np.float32) / 255.0
+            win_c10 = float(sub[:, 0].mean())
+            win_ens = float(sub[:, 1].mean())
+            win_p90_ens = float(np.percentile(sub[:, 1], 90))
+            win_iz = float(sub[:, 2].mean()) if tr["has_in_zone"] else float(tr["mean_in_zone"])
+            win_m2 = float(sub[:, 3].mean())
+
     return np.array([
         float(win_arc),
         float(tr["arc"]),
@@ -3498,6 +3612,12 @@ def _window_piece_base_features(
         float(tr["edge_prob_min"]),
         float(tr["body_dark_frac"]),
         float(tr.get("source_is_s5", 0.0)),
+        win_c10,
+        win_ens,
+        win_p90_ens,
+        win_iz,
+        win_m2,
+        float(tr.get("source_is_ens", 0.0)),
     ], dtype=np.float32)
 
 
@@ -3514,7 +3634,7 @@ def extract_window_candidates(
     img_w: int,
     min_win_arc: float = 50.0,
 ) -> dict[int, list[dict[str, Any]]]:
-    """Slice MCF tracks by `y=1600*k` and return window-level candidate dicts with R1 features."""
+    """Slice MCF/C4b tracks by `y=1600*k` and return window-level candidate dicts with R1 features."""
     win_cands: dict[int, list[dict[str, Any]]] = {}
     for tr_idx, tr in enumerate(tracks):
         sliced = slice_curves_by_window([tr["poly"]], window_h=float(WINDOW), eps_y=0.6)
@@ -3526,6 +3646,7 @@ def extract_window_candidates(
                 pts_w, _ = _sample_curve(pcs)
                 if len(pts_w) < 2:
                     continue
+                feat_r1 = _window_piece_base_features(pcs, tr, img_w, k_win=k)
                 win_cands.setdefault(k, []).append({
                     "track_idx": tr_idx,
                     "parts": pcs,
@@ -3533,7 +3654,9 @@ def extract_window_candidates(
                     "tree": cKDTree(pts_w, balanced_tree=False, compact_nodes=False),
                     "mean_mult2": float(tr["mean_mult2"]),
                     "mean_in_zone": float(tr["mean_in_zone"]),
-                    "feat_r1": _window_piece_base_features(pcs, tr, img_w),
+                    "win_mean_iz": float(feat_r1[-3]),
+                    "win_mean_m2": float(feat_r1[-2]),
+                    "feat_r1": feat_r1,
                 })
     return win_cands
 
@@ -3611,7 +3734,7 @@ def _build_r2_features_for_window(cands_ordered: list[dict[str, Any]], r1_scores
         return X_r2
     n_r1 = len(R1_FEATURE_NAMES)
     top_r1 = float(r1_scores[0])
-    top_iz = float(cands_ordered[0]["mean_in_zone"])
+    top_iz = float(cands_ordered[0].get("win_mean_iz", cands_ordered[0]["mean_in_zone"]))
     prev_pts: list[np.ndarray] = []
     prev_tree: cKDTree | None = None
     best_prev_m2 = 0.0
@@ -3626,6 +3749,8 @@ def _build_r2_features_for_window(cands_ordered: list[dict[str, Any]], r1_scores
             f2 = float((dists <= 2.0).mean())
             f4 = float(np.isfinite(dists).mean())
             novel_arc = float(cand["feat_r1"][0]) * (1.0 - f4)
+        cand_iz = float(cand.get("win_mean_iz", cand["mean_in_zone"]))
+        cand_m2 = float(cand.get("win_mean_m2", cand["mean_mult2"]))
         X_r2[rank, :n_r1] = cand["feat_r1"]
         X_r2[rank, n_r1:] = np.array([
             s_r1,
@@ -3637,12 +3762,12 @@ def _build_r2_features_for_window(cands_ordered: list[dict[str, Any]], r1_scores
             f4,
             novel_arc,
             best_prev_m2,
-            top_iz - float(cand["mean_in_zone"]),
+            top_iz - cand_iz,
         ], dtype=np.float32)
         if rank == 0 or (s_r1 >= 0.30 and (f4 < 0.78 or best_prev_m2 >= 0.35)):
             prev_pts.append(cand["pts_sampled"])
             prev_tree = cKDTree(np.concatenate(prev_pts, axis=0), balanced_tree=False, compact_nodes=False)
-            best_prev_m2 = max(best_prev_m2, float(cand["mean_mult2"]))
+            best_prev_m2 = max(best_prev_m2, cand_m2)
     return X_r2
 
 

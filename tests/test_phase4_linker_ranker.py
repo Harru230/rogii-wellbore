@@ -5,11 +5,14 @@ import numpy as np
 from src.curve_pq import _parse_curves, _parse_zone, score_well
 from src.phase4_linker_ranker import (
     EDGE_FEATURE_NAMES,
+    R1_FEATURE_NAMES,
+    R2_FEATURE_NAMES,
     EdgeLinkerGBDT,
     WindowRanker2Round,
     build_window_training_data_for_well,
     enumerate_candidate_edges,
     extract_atomic_reeb_graph,
+    extract_window_candidates,
     label_candidate_edges_gt,
     s5_chains_to_candidate_tracks,
     solve_dag_mcf_tracks,
@@ -86,7 +89,8 @@ def test_strict_dag_and_ortools_ssp_equivalence():
     cand_edges, X = enumerate_candidate_edges(graph, image=img)
     assert len(cand_edges) > 0
     assert X.shape == (len(cand_edges), len(EDGE_FEATURE_NAMES))
-    assert X.shape[1] == 36
+    assert X.shape[1] == 39
+    assert len(R1_FEATURE_NAMES) == 25 and len(R2_FEATURE_NAMES) == 35
     topo_rank = graph["topo_rank"]
     for i, j, _ in cand_edges:
         assert topo_rank[i] < topo_rank[j]
@@ -254,3 +258,59 @@ def test_union_s5_and_mcf_deduplicated_by_window_ranker():
     parsed = _parse_curves(curves, ValueError, "pred")
     assert len(parsed) == 2
     assert float(score_well(_parse_curves(gt0, ValueError, "gt"), parsed, _parse_zone(zone0))) > 0.90
+
+
+def test_prob2x_window_local_neural_features_and_dual_source():
+    H, W = 3200, 300
+    tmp = np.zeros((H, W), dtype=np.uint8)
+    pts = np.column_stack([np.full(3000, 150.0), np.linspace(50.0, 3049.0, 3000)])
+    _draw_poly(tmp, pts, val=255, thick=2)
+    fg = tmp > 0
+    img = np.full((H, W, 3), 255, dtype=np.uint8)
+    _draw_poly(img[:, :, 0], pts, val=30, thick=2)
+
+    v2_c10 = np.where(fg, 220, 0).astype(np.uint8)
+    ens_mix = np.where(fg, 200, 0).astype(np.uint8)
+    in_zone_u8 = np.zeros((H, W), dtype=np.uint8)
+    in_zone_u8[:1600, :] = 235
+    in_zone_u8[1600:, :] = 25
+    mult2_u8 = np.zeros((H, W), dtype=np.uint8)
+    mult2_u8[:1600, :] = 225
+    mult2_u8[1600:, :] = 15
+
+    graph = extract_atomic_reeb_graph(
+        fg, image=img, prob_u8=v2_c10, ens_prob_u8=ens_mix, in_zone_u8=in_zone_u8, mult2_u8=mult2_u8, min_arc_len=12.0
+    )
+    assert not graph["empty"]
+    assert "pts_neural_u8" in graph["arcs"][0] and "mean_ens" in graph["arcs"][0]
+
+    # Add a small second curve so enumerate_candidate_edges has pairs
+    pts2 = np.column_stack([np.full(200, 150.0), np.linspace(3065.0, 3180.0, 200)])
+    _draw_poly(tmp, pts2, val=255, thick=2)
+    fg2 = tmp > 0
+    v2_c10 = np.where(fg2, 220, 0).astype(np.uint8)
+    ens_mix = np.where(fg2, 200, 0).astype(np.uint8)
+    g2 = extract_atomic_reeb_graph(
+        fg2, image=img, prob_u8=v2_c10, ens_prob_u8=ens_mix, in_zone_u8=in_zone_u8, mult2_u8=mult2_u8, min_arc_len=12.0
+    )
+    ce, X = enumerate_candidate_edges(g2, image=img, prob_u8=ens_mix)
+    assert len(ce) >= 1 and X.shape == (len(ce), 39)
+
+    mcf_tr = solve_dag_mcf_tracks(g2, ce, np.ones(len(ce), dtype=np.float32) * 0.9, tau_edge=0.35, enable_k2=True, backend="ortools")
+    win_cands = extract_window_candidates(mcf_tr, img_w=W)
+    assert 0 in win_cands and 1 in win_cands
+    c0, c1 = win_cands[0][0], win_cands[1][0]
+    assert c0["feat_r1"].shape == (25,)
+    assert c0["win_mean_iz"] > 0.75 and c1["win_mean_iz"] < 0.20
+    assert c0["win_mean_m2"] > 0.70 and c1["win_mean_m2"] < 0.15
+
+    ens_tracks = s5_chains_to_candidate_tracks(
+        [{"parts": [pts], "arc": 2999.0, "orig_mean_conf": 0.85, "mean_in_zone": 0.5, "mean_mult2": 0.5}],
+        image=img, prob_u8=v2_c10, ens_prob_u8=ens_mix, in_zone_u8=in_zone_u8, mult2_u8=mult2_u8,
+        has_inzone=True, source_tag="c4b_ens",
+    )
+    assert len(ens_tracks) == 1
+    assert ens_tracks[0]["source_is_s5"] == 0.0 and ens_tracks[0]["source_is_ens"] == 1.0
+    wc_ens = extract_window_candidates(ens_tracks, img_w=W)
+    assert wc_ens[0][0]["win_mean_iz"] > 0.75 and wc_ens[1][0]["win_mean_iz"] < 0.20
+    assert wc_ens[0][0]["feat_r1"][-1] == 1.0
