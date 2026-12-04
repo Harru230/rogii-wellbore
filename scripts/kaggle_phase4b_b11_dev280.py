@@ -95,7 +95,7 @@ CROP_H, CROP_W = 768, 1792
 OVERLAP = 64
 CORE_H, CORE_W = CROP_H - 2 * OVERLAP, CROP_W - 2 * OVERLAP  # 640, 1664
 RAMP_PX = 2 * OVERLAP  # 128
-TILE_BATCH = 6
+TILE_BATCH = 3
 N_B11_TRAIN = 180
 SEEN80_LIMIT = 80
 FRESH200_LIMIT = 200
@@ -4589,7 +4589,7 @@ def predict_well_5maps(
         return acc.finish()
 
     probs = None
-    bs_cands = sorted({max(1, int(batch_sz)), max(1, int(batch_sz) // 2), 1}, reverse=True)
+    bs_cands = [1] if dev_s == "cpu" else sorted({max(1, int(batch_sz)), max(1, int(batch_sz) // 2), 1}, reverse=True)
     for cur_bs in bs_cands:
         try:
             probs = _run_pass(cur_bs)
