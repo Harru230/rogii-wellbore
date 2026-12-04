@@ -25,12 +25,12 @@
 
 ## 3. Aktuálně připravený běh — `Phase 4b` (`prob2x` `v2` 10-ch + `v1` + Linker + `MCF k=2` + 2-Round Ranker)
 - **Colab Notebook (`L4 High-RAM`):** `/Users/adampipal/rogii/notebooks/rogii_l4_colab_phase4b.ipynb`
-  - Automaticky mountne Drive (`/content/drive/MyDrive/rogii`), stáhne `adamppal/rogii-phase4b-code` (`sha256` prefix `32659461`), spustí `run-all`, uloží vše na Drive, nahraje reporty + `.pkl` do privátního datasetu `adamppal/rogii-phase4b-results` a v `finally:` zavolá `runtime.unassign()`.
-  - **Pozor:** Neměnit notebook ani `adamppal/rogii-phase4b-code`, pokud nechceme přepočítávat `sha256[:8] = 32659461` v buňce 1.
+  - Automaticky mountne Drive (`/content/drive/MyDrive/rogii`), stáhne `adamppal/rogii-phase4b-code` (`sha256` prefix `187470d9`), spustí `run-all`, uloží vše na Drive, nahraje reporty + `.pkl` do privátního datasetu `adamppal/rogii-phase4b-results` a v `finally:` zavolá `runtime.unassign()`.
+  - **Pozor:** Neměnit notebook ani `adamppal/rogii-phase4b-code`, pokud nechceme přepočítávat `sha256[:8] = 187470d9` v buňce 1.
 - **Orchestrátor:** `/Users/adampipal/rogii/scripts/colab_run_phase4b_eval_and_submit.py`
-  1. **Step 1 (`kaggle_phase4b_b11_dev280.py`):** 5-fold `b11` OOF (`160` vrtů) trénink `EdgeLinkerGBDT` + `MCF (k=2)` + 3 `WindowRanker2Round` ensembly (`C10_Rank2R`, `Dual_Rank2R`, `Union_Rank2R`) -> `phase4b_trained_models.pkl` + `[b12-dev280-nested]` evaluace `P4B_0_d2_c10_ref`..`P4B_5_full_union_rank2r`.
-  2. **Step 2 (`kaggle_sub_phase4b.py`):** Automaticky vybere vítěze z `CAND_SUB_STAGES = ("P4B_5_full_union_rank2r", "P4B_4_c4b_dual_rank2r", "P4B_3_c10_rank2r", "P4B_2_mcf_k2", "P4B_1_d4_ens_ref")` při splnění gate `nested_pq >= 0.7280`, spočítá `1,000` test vrtů (LPT řazení, checkpoint `/content/drive/MyDrive/rogii/runs/phase4b/test_preds_ckpt.jsonl` s `fsync` každých 20 vrtů), zvaliduje všechny řádky přes `metric._parse_curves`, odevzdá `submission.csv.zip` na Kaggle, vyčte Public LB do `PUBLIC_LB_RESULT.txt` a nahraje reporty do `adamppal/rogii-phase4b-results`.
-- **Jádro knihovny:** `/Users/adampipal/rogii/src/phase4_linker_ranker.py` (`EDGE_FEATURE_NAMES=39`, `R1_FEATURE_NAMES=25`, `R2_FEATURE_NAMES=35`, window-local neuronové kalibrační features + dual-source tagy `c4b_c10` / `c4b_ens` / `mcf`; `pytest`: `98 passed, 1 skipped`).
+  1. **Step 1 (`kaggle_phase4b_b11_dev280.py`):** 5-fold `b11` OOF (`160–180` vrtů) trénink `EdgeLinkerGBDT` + `MCF (k=2)` + 3 `WindowRanker2Round` ensembly (`C10_Rank2R`, `Dual_Rank2R`, `Union_Rank2R`) -> `phase4b_trained_models.pkl` + `[b12-dev280-nested]` evaluace `P4B_0..P4B_5` (vč. párových delt vůči `D4` a diagnostiky oken s wrap-around skoky).
+  2. **Step 2 (`kaggle_sub_phase4b.py`):** Vybere kandidátní stage z `CAND_SUB_STAGES = ("P4B_5_full_union_rank2r", "P4B_4_c4b_dual_rank2r", "P4B_3_c10_rank2r", "P4B_2_mcf_k2")` **striktně podle `b11` OOF PQ** (nulový `dev280` winner's curse) a odešle max 1 submisi pouze při splnění relativního gate vůči `D4` (`delta_vs_d4 >= +0.0020` a `P > 0.95` v párovém bootstrapu); uloží `git_commit`, verze balíčků (`SEED=2026`) a SHA-256 hashe do `SUBMISSION_MANIFEST.json`.
+- **Jádro knihovny:** `/Users/adampipal/rogii/src/phase4_linker_ranker.py` (`EDGE_FEATURE_NAMES=39`, `R1_FEATURE_NAMES=26`, `R2_FEATURE_NAMES=40`, sekvenční per-curve `cov_cnt` + `overlap_m2_mean` + `is_mcf_k2_sibling` + `cap_avail_frac` pro odlišení `k=2` klonů sdílených kmenů od duplikátů; `pytest`: `99 passed, 1 skipped`). See `REPRODUCE.md`.
 
 ---
 
@@ -57,12 +57,11 @@ ls -la /Users/adampipal/rogii/work/colab_phase4b_results
   - `adamppal/rogii-v1-weights` (`resnet34d_b01_b10_ema.pt`, `sha256=87af2f3f...`, také na Drive `/content/drive/MyDrive/rogii/runs/resnet34d_b01_b10_full/`).
   - `adamppal/rogii-v2-weights` (`convnext_tiny_v2_b01_b10_ema.pt`, `sha256=c4987bd4...`, také na Drive `/content/drive/MyDrive/rogii/runs/convnext_tiny_v2_b01_b10/`).
   - `adamppal/rogii-p4b-wheels` (13 offline `manylinux x86_64` wheel balíčků).
-  - `adamppal/rogii-phase4b-code` (`rogii_phase4b_repo.tgz.bin`, `sha256=32659461...`).
+  - `adamppal/rogii-phase4b-code` (`rogii_phase4b_repo.tgz.bin`, `sha256=187470d9...`).
   - `adamppal/rogii-phase4b-results` (cílový dataset pro výstupy z Colabu).
 
 ---
 
-## 6. Roadmapa po `Phase 4b` (`5. 12. – 18. 12.` -> cíl `0.85–0.90+`)
-- **Phase 5 (`5.–9. 12.`):** Trénink 3. diverzitního high-res backbonu **`v3`** (`convnext_small.fb_in22k_ft_in1k_384` nebo `eva02`/`swin` U-Net++ s plným `1x` rozlišením + explicitní vektorové hlavy pokračování křížení `(dx_up, dy_up, dx_dn, dy_dn)` + grid-removal augmentace) na `b01..b10` (Colab `L4/A100` + resetovaná `30h` Kaggle GPU kvóta).
-- **Phase 6 (`10.–14. 12.`):** 3-architektonický kalibrovaný ensemble `v1 + v2 + v3` + přetrénování 5-fold `b11` OOF `EdgeLinkerGBDT` (využívající `v3` crossing vektory) + `HiGHS MCF (k=2)` + `WindowRanker2Round` + sub-pixel doostření střednic v rámci `TAU=4 px`.
-- **Phase 7 (`15.–18. 12.`):** Napojování "jumping lines" (wrap-around přes okraje tracku) + finální kalibrace + jediné před-freeze vyhodnocení na zamčeném `b12 holdout135` (`18. 12.`) + výběr 2 finálních submisí před `2026-12-18 20:00 CET`.
+## 6. Roadmapa po `Phase 4b` (řízeno změřenými daty)
+- **Než se rozjede další neuronový trénink:** Vyhodnotit `Phase 4b` na `dev280` (realistický cíl **`+0.01 až +0.03`** oproti `D4 = 0.7300`), změřit realizaci oproti oraclům, a analyzovat zbývající `chimera_or_merged` (`42%`) + `jump_window` ztráty.
+- **Další kroky jen po jednom (čisté `in1k` MIT/Apache-2.0 licence podle `LICENSES.md`):** případně ostrý `convnext_small.fb_in1k` (MIT) / multiplikační nebo binovaně-směrová hlava křížení na **A6000** (žádná spojitá `(dx, dy)` regrese, žádné `*.in22k*`, jedna změna v ablaci najednou), následně finální validace na zamčeném `b12 holdout135` před `2026-12-18 20:00 CET`.
