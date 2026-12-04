@@ -9,6 +9,7 @@ from src.phase4_linker_ranker import (
     R2_FEATURE_NAMES,
     EdgeLinkerGBDT,
     WindowRanker2Round,
+    _compute_r2_row_against_kept,
     build_window_training_data_for_well,
     enumerate_candidate_edges,
     extract_atomic_reeb_graph,
@@ -90,7 +91,7 @@ def test_strict_dag_and_ortools_ssp_equivalence():
     assert len(cand_edges) > 0
     assert X.shape == (len(cand_edges), len(EDGE_FEATURE_NAMES))
     assert X.shape[1] == 39
-    assert len(R1_FEATURE_NAMES) == 25 and len(R2_FEATURE_NAMES) == 35
+    assert len(R1_FEATURE_NAMES) == 26 and len(R2_FEATURE_NAMES) == 40
     topo_rank = graph["topo_rank"]
     for i, j, _ in cand_edges:
         assert topo_rank[i] < topo_rank[j]
@@ -300,7 +301,7 @@ def test_prob2x_window_local_neural_features_and_dual_source():
     win_cands = extract_window_candidates(mcf_tr, img_w=W)
     assert 0 in win_cands and 1 in win_cands
     c0, c1 = win_cands[0][0], win_cands[1][0]
-    assert c0["feat_r1"].shape == (25,)
+    assert c0["feat_r1"].shape == (26,)
     assert c0["win_mean_iz"] > 0.75 and c1["win_mean_iz"] < 0.20
     assert c0["win_mean_m2"] > 0.70 and c1["win_mean_m2"] < 0.15
 
@@ -314,3 +315,105 @@ def test_prob2x_window_local_neural_features_and_dual_source():
     wc_ens = extract_window_candidates(ens_tracks, img_w=W)
     assert wc_ens[0][0]["win_mean_iz"] > 0.75 and wc_ens[1][0]["win_mean_iz"] < 0.20
     assert wc_ens[0][0]["feat_r1"][-1] == 1.0
+
+
+def test_k2_clone_vs_spurious_duplicate_features_and_selection():
+    """Verify R2 distinguishes intentional k=2 shared-stem siblings from 3rd copies and k=1 duplicates."""
+    H, W = 520, 440
+    ys_top = np.linspace(30.0, 179.0, 150)
+    ys_stem = np.linspace(180.0, 270.0, 91)
+    ys_bot = np.linspace(271.0, 420.0, 150)
+    c1_pts = np.vstack([
+        np.column_stack([120.0 + (200.0 - 120.0) * (ys_top - 30.0) / 149.0, ys_top]),
+        np.column_stack([np.full(len(ys_stem), 200.0), ys_stem]),
+        np.column_stack([200.0 + (280.0 - 200.0) * (ys_bot - 271.0) / 149.0, ys_bot]),
+    ])
+    c2_pts = np.vstack([
+        np.column_stack([280.0 - (280.0 - 200.0) * (ys_top - 30.0) / 149.0, ys_top]),
+        np.column_stack([np.full(len(ys_stem), 200.0), ys_stem]),
+        np.column_stack([200.0 - (200.0 - 120.0) * (ys_bot - 271.0) / 149.0, ys_bot]),
+    ])
+    c3_pts = np.column_stack([np.full(391, 360.0), np.linspace(30.0, 420.0, 391)])
+
+    tmp = np.zeros((H, W), dtype=np.uint8)
+    for arr in (c1_pts, c2_pts, c3_pts):
+        _draw_poly(tmp, arr, val=255, thick=2)
+    fg = tmp > 0
+    img = np.full((H, W, 3), 255, dtype=np.uint8)
+    _draw_poly(img[:, :, 0], c1_pts, val=30, thick=2)
+    _draw_poly(img[:, :, 2], c2_pts, val=30, thick=2)
+    _draw_poly(img[:, :, 1], c3_pts, val=30, thick=2)
+
+    mult2_u8 = np.full((H, W), 10, dtype=np.uint8)
+    mult2_u8[175:276, 192:209] = 235
+    prob_u8 = np.where(fg, 220, 0).astype(np.uint8)
+    iz_u8 = np.full((H, W), 240, dtype=np.uint8)
+
+    graph = extract_atomic_reeb_graph(
+        fg, image=img, prob_u8=prob_u8, ens_prob_u8=prob_u8, in_zone_u8=iz_u8, mult2_u8=mult2_u8, min_arc_len=15.0
+    )
+    cand_edges, _ = enumerate_candidate_edges(graph, image=img, prob_u8=prob_u8)
+    gt_list = [c1_pts, c2_pts, c3_pts]
+    labels = label_candidate_edges_gt(graph, cand_edges, gt_list)
+    ep = np.where(labels > 0, 0.95, 0.02).astype(np.float32)
+    mcf_tracks = solve_dag_mcf_tracks(graph, cand_edges, ep, tau_edge=0.45, enable_k2=True, backend="ortools", min_track_len=80.0)
+    assert len(mcf_tracks) == 3
+
+    stem_pair = sorted([t for t in mcf_tracks if t["cloned_arc_frac"] > 0.05], key=lambda t: -t["cloned_arc_frac"])
+    iso_tr = [t for t in mcf_tracks if t["cloned_arc_frac"] <= 0.05][0]
+    assert len(stem_pair) == 2
+
+    stem_copy3 = dict(stem_pair[0])
+    stem_copy3["mean_conf"] = 0.72
+    stem_copy3["source_is_s5"] = 1.0
+    stem_copy3["cloned_arc_frac"] = 0.0
+    stem_copy3["flow2_arc_ids"] = frozenset()
+    stem_copy3["all_arc_ids"] = frozenset()
+
+    iso_dup = dict(iso_tr)
+    iso_dup["mean_conf"] = 0.75
+    iso_dup["source_is_s5"] = 1.0
+    iso_dup["flow2_arc_ids"] = frozenset()
+    iso_dup["all_arc_ids"] = frozenset()
+
+    all_tracks = stem_pair + [iso_tr, stem_copy3, iso_dup]
+    cands0 = extract_window_candidates(all_tracks, img_w=W)[0]
+    scores0 = np.array([0.95, 0.92, 0.90, 0.78, 0.75], dtype=np.float32)
+    top_iz = float(cands0[0]["win_mean_iz"])
+    n_r1 = len(R1_FEATURE_NAMES)
+    idx_f4_ge2 = R2_FEATURE_NAMES.index("frac_cov_ge2_prev")
+    idx_ov_m2 = R2_FEATURE_NAMES.index("overlap_m2_mean")
+    idx_cap_av = R2_FEATURE_NAMES.index("cap_avail_frac")
+    idx_sib = R2_FEATURE_NAMES.index("is_mcf_k2_sibling")
+
+    # 2nd k=2 sibling sees 1st sibling (0 prior >=2 cov, sibling=1.0, full k=2 capacity available)
+    row_sib = _compute_r2_row_against_kept(cands0[1], 1, 5, scores0, top_iz, [cands0[0]])
+    assert row_sib[idx_sib] == 1.0
+    assert row_sib[idx_f4_ge2] == 0.0
+    assert row_sib[idx_cap_av] > 0.90
+
+    # 3rd copy on shared stem sees >=2 kept coverage on the stem & reduced capacity
+    row_copy3 = _compute_r2_row_against_kept(cands0[3], 3, 5, scores0, top_iz, [cands0[0], cands0[1], cands0[2]])
+    assert row_copy3[idx_f4_ge2] > 0.20
+    assert row_copy3[idx_cap_av] < 0.85
+
+    # 2nd copy on isolated k=1 curve sees low mult2 on overlap & low capacity available
+    row_isodup = _compute_r2_row_against_kept(cands0[4], 4, 5, scores0, top_iz, [cands0[0], cands0[1], cands0[2]])
+    assert row_isodup[idx_sib] == 0.0
+    assert row_isodup[idx_ov_m2] < 0.15
+    assert row_isodup[idx_cap_av] < 0.15
+    assert n_r1 == 26
+
+    gt_json = [c1_pts.tolist(), c2_pts.tolist(), c3_pts.tolist()]
+    zone_json = [[0.0, 0.0, float(W), float(H)]]
+    win_recs = []
+    for wi in range(6):
+        _, _, recs_w = build_window_training_data_for_well(all_tracks, W, gt_json, zone_json, f"wk2_{wi}")
+        win_recs.extend(recs_w)
+    ranker = WindowRanker2Round(seed=2026)
+    ranker.fit_oof(win_recs, n_splits=5)
+    final_curves = ranker.predict_and_pack_curves(all_tracks, img_w=W, tau_win=0.35, tau_first=0.22, alpha_pq=0.35, round_decimals=0)
+    parsed = _parse_curves(final_curves, ValueError, "pred")
+    assert len(parsed) == 3
+    pq = float(score_well(_parse_curves(gt_json, ValueError, "gt"), parsed, _parse_zone(zone_json)))
+    assert pq > 0.92

@@ -40,7 +40,6 @@ CAND_SUB_STAGES = (
     "P4B_4_c4b_dual_rank2r",
     "P4B_3_c10_rank2r",
     "P4B_2_mcf_k2",
-    "P4B_1_d4_ens_ref",
 )
 
 
@@ -285,24 +284,57 @@ def _upload_small_reports_to_kaggle() -> None:
 
 
 def select_winning_p4b_stage(summary: dict, enforce_gates: bool = True) -> dict:
-    """Select the winning Phase 4b submission stage strictly from `[b12-dev280-nested]` metrics."""
+    """Select candidate strictly on `b11` OOF and gate submission on paired bootstrap vs `D4` (`P4B_1_d4_ens_ref`)."""
     dev280 = summary["cohorts"]["dev280"]
     d2_pq = float(dev280["P4B_0_d2_c10_ref"]["pq"])
+    d4_pq = float(dev280["P4B_1_d4_ens_ref"]["pq"])
     if enforce_gates:
-        assert 0.7200 <= d2_pq <= 0.7400, f"P4B_0_d2_c10_ref drifted out of [0.7200, 0.7400]: {d2_pq:.4f}"
+        assert 0.7200 <= d2_pq <= 0.7450, f"P4B_0_d2_c10_ref drifted out of [0.7200, 0.7450]: {d2_pq:.4f}"
+        assert 0.7150 <= d4_pq <= 0.7450, f"P4B_1_d4_ens_ref drifted out of [0.7150, 0.7450]: {d4_pq:.4f}"
 
-    best_stage = max(
+    oof_pqs = summary.get("oof_pqs", {})
+    has_oof = any(sk in oof_pqs for sk in CAND_SUB_STAGES)
+    if has_oof:
+        best_stage = max(
+            CAND_SUB_STAGES,
+            key=lambda sk: (round(float(oof_pqs.get(sk, -1.0)), 6), round(float(dev280[sk]["pq"]), 6), -round(float(dev280[sk]["spur"]), 6)),
+        )
+    else:
+        best_stage = max(
+            CAND_SUB_STAGES,
+            key=lambda sk: (round(float(dev280[sk]["pq"]), 6), -round(float(dev280[sk]["spur"]), 6)),
+        )
+    dev280_max_stage = max(
         CAND_SUB_STAGES,
         key=lambda sk: (round(float(dev280[sk]["pq"]), 6), -round(float(dev280[sk]["spur"]), 6)),
     )
     best_pq = float(dev280[best_stage]["pq"])
-    should_submit = (not enforce_gates) or (best_pq >= 0.7280)
+    d4_cmp = dev280[best_stage].get("delta_vs_d4")
+    if isinstance(d4_cmp, dict):
+        delta_d4 = float(d4_cmp.get("delta", best_pq - d4_pq))
+        p_d4 = float(d4_cmp.get("p", 0.0))
+        se_d4 = float(d4_cmp.get("se", 0.0))
+        ci_d4 = list(d4_cmp.get("ci", [delta_d4, delta_d4]))
+    else:
+        delta_d4 = best_pq - d4_pq
+        p_d4 = 0.0
+        se_d4 = 0.0
+        ci_d4 = [delta_d4, delta_d4]
+    should_submit = (not enforce_gates) or (delta_d4 >= 0.0020 and p_d4 > 0.95)
     return {
         "best_stage": best_stage,
+        "selected_by": "b11_oof_pq" if has_oof else "dev280_fallback",
+        "b11_oof_pq": float(oof_pqs.get(best_stage, -1.0)),
+        "dev280_max_stage": dev280_max_stage,
         "nested_pq": best_pq,
         "spur": float(dev280[best_stage]["spur"]),
         "d2_ref_pq": d2_pq,
+        "d4_ref_pq": d4_pq,
         "delta_vs_d2": best_pq - d2_pq,
+        "delta_vs_d4": delta_d4,
+        "se_vs_d4": se_d4,
+        "ci_vs_d4": ci_d4,
+        "p_vs_d4": p_d4,
         "should_submit": should_submit,
     }
 
@@ -459,7 +491,11 @@ def stage_run_all(force_eval: bool = False, force_sub: bool = False, auto_submit
     os.sync()
     print(f"Selected winning Phase 4b config -> {json.dumps(win)}", flush=True)
     if not win["should_submit"]:
-        print(f"Winning stage {win['best_stage']} did not clear submission gate ({win['nested_pq']:.4f} < 0.7280). Stopping.", flush=True)
+        print(
+            f"Winning stage {win['best_stage']} did not clear D4 bootstrap gate "
+            f"(delta_vs_d4={win['delta_vs_d4']:+.4f} < +0.0020 or P={win['p_vs_d4']:.4f} <= 0.95). Stopping.",
+            flush=True,
+        )
         _upload_small_reports_to_kaggle()
         return
 
@@ -487,10 +523,20 @@ def stage_run_all(force_eval: bool = False, force_sub: bool = False, auto_submit
     else:
         print(f"Found existing submission zip -> {sub_zip}", flush=True)
 
+    repro = summary.get("repro", {})
+    git_commit = str(repro.get("git_commit", "unknown"))
+    info_p = REPO_DIR / "REPO_INFO.json"
+    if (not git_commit or git_commit == "unknown") and info_p.is_file():
+        try:
+            git_commit = str(json.loads(info_p.read_text(encoding="utf-8")).get("git_commit", "unknown"))
+        except Exception:
+            pass
     assert sub_zip.is_file() and sub_zip.stat().st_size > 0
     manifest = {
         "utc_completed": datetime.now(timezone.utc).isoformat(),
         "platform": platform.platform(),
+        "git_commit": git_commit,
+        "repro": repro,
         "v1_weights": str(v1_path),
         "v1_sha256": _sha256_file(v1_path),
         "v2_weights": str(v2_path),
@@ -507,7 +553,8 @@ def stage_run_all(force_eval: bool = False, force_sub: bool = False, auto_submit
     if auto_submit and not lb_p.is_file():
         msg = (
             f"Phase 4b {win['best_stage']} | v2 10ch+v1 prob2x+MCF(k=2)+Rank2R "
-            f"(b12-dev280-nested={win['nested_pq']:.4f}, spur={win['spur']:.2f})"
+            f"(dev280={win['nested_pq']:.4f}, d4={win['delta_vs_d4']:+.4f} P={win['p_vs_d4']:.4f}, "
+            f"spur={win['spur']:.2f}, commit={git_commit[:8]})"
         )
         _submit_and_poll_lb(sub_zip, msg, lb_p)
 

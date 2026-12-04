@@ -2428,6 +2428,7 @@ R1_FEATURE_NAMES: tuple[str, ...] = (
     "mean_mult2",
     "stem_mult_max",
     "stem_mult_mean",
+    "cloned_arc_frac",
     "n_parts_in_win",
     "y_span",
     "x_span",
@@ -2454,8 +2455,12 @@ R2_FEATURE_NAMES: tuple[str, ...] = R1_FEATURE_NAMES + (
     "r1_gap_to_prev",
     "frac_within_2px_prev",
     "frac_within_4px_prev",
+    "frac_cov_ge2_prev",
     "novel_arc_4px",
-    "prev_best_mult2",
+    "overlap_m2_mean",
+    "cap_avail_frac",
+    "cap_novel_arc",
+    "is_mcf_k2_sibling",
     "in_zone_diff_from_top",
 )
 
@@ -3526,6 +3531,7 @@ def solve_dag_mcf_tracks(
     for i in range(n_arcs):
         f_tot = flows[prim_idxs[i]] + (flows[clone_idxs[i]] if clone_idxs[i] is not None else 0)
         arc_rem_flow.append(f_tot)
+    arc_flow_tot = list(arc_rem_flow)
 
     # Pair (in_arc -> stem_i -> out_arc) when stem_i has multiplicity 2 via minimal continuity cost.
     paired_next: dict[tuple[int, int], tuple[int, int, float]] = {}  # (prev_or_-1, i) -> (j, etype, p)
@@ -3719,6 +3725,12 @@ def solve_dag_mcf_tracks(
             ny_arr = None
             nv_arr = None
             mean_ens_t = float(mean_conf_t)
+        flow2_aids = frozenset(int(u) for u in raw_t["aids"] if arc_flow_tot[u] >= 2)
+        all_aids_set = frozenset(int(u) for u in raw_t["aids"])
+        cloned_arc_frac = min(
+            1.0,
+            sum(float(arcs[u]["arc"]) for u in raw_t["aids"] if arc_flow_tot[u] >= 2) / max(1.0, float(tot_arc)),
+        )
         tracks_out.append({
             "parts": simp_parts,
             "poly": poly,
@@ -3730,6 +3742,9 @@ def solve_dag_mcf_tracks(
             "mean_mult2": raw_t["m2_sum"] / n_px,
             "stem_mult_max": int(max(raw_t["stem_mults"])),
             "stem_mult_mean": float(np.mean(raw_t["stem_mults"])),
+            "cloned_arc_frac": cloned_arc_frac,
+            "flow2_arc_ids": flow2_aids,
+            "all_arc_ids": all_aids_set,
             "frac_wrapped": min(1.0, raw_t["wrapped_frac_num"] / max(1.0, tot_arc)),
             "edge_prob_mean": float(np.mean(edge_ps)) if edge_ps else 1.0,
             "edge_prob_min": float(np.min(edge_ps)) if edge_ps else 1.0,
@@ -3822,6 +3837,9 @@ def s5_chains_to_candidate_tracks(
             "mean_mult2": float(ch.get("mean_mult2", 0.0)),
             "stem_mult_max": 1,
             "stem_mult_mean": 1.0,
+            "cloned_arc_frac": 0.0,
+            "flow2_arc_ids": frozenset(),
+            "all_arc_ids": frozenset(int(u) for u in ch.get("arc_ids", [])),
             "frac_wrapped": min(1.0, wrap_len / max(1.0, tot_arc)),
             "edge_prob_mean": 0.85,
             "edge_prob_min": 0.70,
@@ -3878,6 +3896,7 @@ def _window_piece_base_features(
         float(tr["mean_mult2"]),
         float(tr["stem_mult_max"]),
         float(tr["stem_mult_mean"]),
+        float(tr.get("cloned_arc_frac", 0.0)),
         float(len(pcs)),
         float(y_span),
         float(x_span),
@@ -3923,15 +3942,37 @@ def extract_window_candidates(
                 if len(pts_w) < 2:
                     continue
                 feat_r1 = _window_piece_base_features(pcs, tr, img_w, k_win=k)
+                ny = tr.get("neural_y")
+                nv = tr.get("neural_vals_u8")
+                pts_m2 = None
+                if ny is not None and nv is not None and len(ny) > 0:
+                    ya = float(k) * float(WINDOW) - 4.0
+                    yb = float(k + 1) * float(WINDOW) + 4.0
+                    mask = (ny >= ya) & (ny <= yb)
+                    if mask.any():
+                        ny_sub = ny[mask]
+                        m2_sub = nv[mask, 3].astype(np.float32) / 255.0
+                        if len(ny_sub) > 1 and np.any(ny_sub[1:] < ny_sub[:-1]):
+                            order_y = np.argsort(ny_sub, kind="mergesort")
+                            ny_sub = ny_sub[order_y]
+                            m2_sub = m2_sub[order_y]
+                        pts_m2 = np.interp(pts_w[:, 1], ny_sub, m2_sub).astype(np.float32)
+                if pts_m2 is None:
+                    pts_m2 = np.full(len(pts_w), float(feat_r1[-2]), dtype=np.float32)
                 win_cands.setdefault(k, []).append({
                     "track_idx": tr_idx,
                     "parts": pcs,
                     "pts_sampled": pts_w,
+                    "pts_m2": pts_m2,
+                    "win_arc": float(w_arc),
                     "tree": cKDTree(pts_w, balanced_tree=False, compact_nodes=False),
                     "mean_mult2": float(tr["mean_mult2"]),
                     "mean_in_zone": float(tr["mean_in_zone"]),
                     "win_mean_iz": float(feat_r1[-3]),
                     "win_mean_m2": float(feat_r1[-2]),
+                    "cloned_arc_frac": float(tr.get("cloned_arc_frac", 0.0)),
+                    "flow2_arc_ids": tr.get("flow2_arc_ids", frozenset()),
+                    "all_arc_ids": tr.get("all_arc_ids", frozenset()),
                     "feat_r1": feat_r1,
                 })
     return win_cands
@@ -4002,48 +4043,99 @@ def build_window_training_data_for_well(
     return np.vstack(X_rows).astype(np.float32), np.asarray(y_r1, dtype=np.float32), win_records
 
 
+def _compute_r2_row_against_kept(
+    cand: dict[str, Any],
+    rank: int,
+    m: int,
+    scores_ord: np.ndarray,
+    top_iz: float,
+    kept_cands: list[dict[str, Any]],
+) -> np.ndarray:
+    """Compute Round-2 competition features for `cand` against sequentially accepted `kept_cands`."""
+    n_r1 = len(R1_FEATURE_NAMES)
+    row = np.zeros(len(R2_FEATURE_NAMES), dtype=np.float32)
+    row[:n_r1] = cand["feat_r1"]
+
+    top_r1 = float(scores_ord[0])
+    s_r1 = float(scores_ord[rank])
+    gap_prev = 0.0 if rank == 0 else float(scores_ord[rank - 1] - s_r1)
+    win_arc = float(cand.get("win_arc", cand["feat_r1"][0]))
+    cand_iz = float(cand.get("win_mean_iz", cand["mean_in_zone"]))
+    pts = cand["pts_sampled"]
+    pts_m2 = cand.get("pts_m2")
+    if pts_m2 is None:
+        pts_m2 = np.full(len(pts), float(cand.get("win_mean_m2", cand["mean_mult2"])), dtype=np.float32)
+
+    if not kept_cands:
+        f2 = 0.0
+        f4 = 0.0
+        f4_ge2 = 0.0
+        novel_arc = win_arc
+        ov_m2 = 0.0
+        cap_avail = 1.0
+        cap_novel = win_arc
+        is_k2_sib = 0.0
+    else:
+        cov_cnt = np.zeros(len(pts), dtype=np.int32)
+        min_d = np.full(len(pts), np.inf, dtype=np.float64)
+        cand_f2 = cand.get("flow2_arc_ids", frozenset())
+        cand_all = cand.get("all_arc_ids", frozenset())
+        is_k2_sib_flag = False
+        exact_arc_dup = False
+        for kc in kept_cands:
+            dists, _ = kc["tree"].query(pts, distance_upper_bound=TAU + 1e-6)
+            hit = np.isfinite(dists)
+            cov_cnt += hit.astype(np.int32)
+            min_d = np.minimum(min_d, dists)
+            kc_all = kc.get("all_arc_ids", frozenset())
+            if cand_all and cand_all == kc_all:
+                exact_arc_dup = True
+            elif cand_f2 and (cand_f2 & kc.get("flow2_arc_ids", frozenset())):
+                is_k2_sib_flag = True
+
+        f2 = float((min_d <= 2.0).mean())
+        f4 = float((cov_cnt >= 1).mean())
+        f4_ge2 = float((cov_cnt >= 2).mean())
+        novel_arc = win_arc * (1.0 - f4)
+        is_k2_sib = 1.0 if is_k2_sib_flag else 0.0
+        cov1_mask = cov_cnt == 1
+        ov_m2 = float(pts_m2[cov1_mask].mean()) if np.any(cov1_mask) else 0.0
+        cap_p = np.where(((pts_m2 >= 0.35) | (is_k2_sib > 0.5)) & (not exact_arc_dup), 2, 1)
+        cap_avail = float((cov_cnt < cap_p).mean())
+        cap_novel = win_arc * cap_avail
+
+    row[n_r1:] = np.array([
+        s_r1,
+        float(rank),
+        float(m),
+        top_r1 - s_r1,
+        gap_prev,
+        f2,
+        f4,
+        f4_ge2,
+        novel_arc,
+        ov_m2,
+        cap_avail,
+        cap_novel,
+        is_k2_sib,
+        top_iz - cand_iz,
+    ], dtype=np.float32)
+    return row
+
+
 def _build_r2_features_for_window(cands_ordered: list[dict[str, Any]], r1_scores: np.ndarray) -> np.ndarray:
     """Compute Round-2 competition features for descending R1-sorted candidates in one window."""
     m = len(cands_ordered)
     X_r2 = np.zeros((m, len(R2_FEATURE_NAMES)), dtype=np.float32)
     if m == 0:
         return X_r2
-    n_r1 = len(R1_FEATURE_NAMES)
-    top_r1 = float(r1_scores[0])
     top_iz = float(cands_ordered[0].get("win_mean_iz", cands_ordered[0]["mean_in_zone"]))
-    prev_pts: list[np.ndarray] = []
-    prev_tree: cKDTree | None = None
-    best_prev_m2 = 0.0
-
+    kept_cands: list[dict[str, Any]] = []
     for rank, cand in enumerate(cands_ordered):
+        X_r2[rank] = _compute_r2_row_against_kept(cand, rank, m, r1_scores, top_iz, kept_cands)
         s_r1 = float(r1_scores[rank])
-        gap_prev = 0.0 if rank == 0 else float(r1_scores[rank - 1] - s_r1)
-        if prev_tree is None:
-            f2, f4, novel_arc = 0.0, 0.0, float(cand["feat_r1"][0])
-        else:
-            dists, _ = prev_tree.query(cand["pts_sampled"], distance_upper_bound=TAU + 1e-6)
-            f2 = float((dists <= 2.0).mean())
-            f4 = float(np.isfinite(dists).mean())
-            novel_arc = float(cand["feat_r1"][0]) * (1.0 - f4)
-        cand_iz = float(cand.get("win_mean_iz", cand["mean_in_zone"]))
-        cand_m2 = float(cand.get("win_mean_m2", cand["mean_mult2"]))
-        X_r2[rank, :n_r1] = cand["feat_r1"]
-        X_r2[rank, n_r1:] = np.array([
-            s_r1,
-            float(rank),
-            float(m),
-            top_r1 - s_r1,
-            gap_prev,
-            f2,
-            f4,
-            novel_arc,
-            best_prev_m2,
-            top_iz - cand_iz,
-        ], dtype=np.float32)
-        if rank == 0 or (s_r1 >= 0.30 and (f4 < 0.78 or best_prev_m2 >= 0.35)):
-            prev_pts.append(cand["pts_sampled"])
-            prev_tree = cKDTree(np.concatenate(prev_pts, axis=0), balanced_tree=False, compact_nodes=False)
-            best_prev_m2 = max(best_prev_m2, cand_m2)
+        if rank == 0 or (s_r1 >= 0.30 and float(X_r2[rank, len(R1_FEATURE_NAMES) + 10]) >= 0.22):
+            kept_cands.append(cand)
     return X_r2
 
 
@@ -4062,7 +4154,11 @@ class WindowRanker2Round:
             return np.zeros(0, dtype=np.float32)
         if isinstance(model, tuple) and model[0] == "const":
             return np.full(len(X), float(model[1]), dtype=np.float32)
-        return np.clip(model.predict(X), 0.0, 1.0).astype(np.float32)
+        if hasattr(model, "booster_"):
+            raw = model.booster_.predict(X)
+        else:
+            raw = model.predict(X)
+        return np.clip(raw, 0.0, 1.0).astype(np.float32)
 
     def fit_oof(self, well_win_records: list[dict[str, Any]], n_splits: int = 5) -> np.ndarray:
         """Fit 5-fold OOF Round-1 & Round-2 regressors and return OOF Round-2 scores aligned to records."""
@@ -4105,7 +4201,7 @@ class WindowRanker2Round:
                 self.r1_models.append(m1)
                 oof_r1[va_idx] = self._predict_reg(m1, X1[va_idx])
 
-        # Assemble Round-2 dataset using OOF Round-1 ordering & exact marginal Hungarian gain ΔM
+        # Assemble Round-2 dataset using OOF Round-1 ordering & exact sequentially accepted kept set
         offset = 0
         X2_blocks: list[np.ndarray] = []
         y2_list: list[float] = []
@@ -4121,12 +4217,14 @@ class WindowRanker2Round:
             for idx_ord, cand_ord in enumerate(cands_ord):
                 cand_ord["oof_r1"] = float(scores_ord[idx_ord])
             wr["_ord_cands"] = cands_ord
-            X2_w = _build_r2_features_for_window(cands_ord, scores_ord)
-            X2_blocks.append(X2_w)
 
+            top_iz = float(cands_ord[0].get("win_mean_iz", cands_ord[0]["mean_in_zone"]))
+            X2_w = np.zeros((m, len(R2_FEATURE_NAMES)), dtype=np.float32)
+            kept_cands: list[dict[str, Any]] = []
             acc_rows: list[np.ndarray] = []
             cur_m = 0.0
-            for cand in cands_ord:
+            for rank, cand in enumerate(cands_ord):
+                X2_w[rank] = _compute_r2_row_against_kept(cand, rank, m, scores_ord, top_iz, kept_cands)
                 trial = np.vstack(acc_rows + [cand["f_vec"]])
                 new_m = _greedy_best_match_score(trial)
                 dm = max(0.0, new_m - cur_m)
@@ -4135,7 +4233,9 @@ class WindowRanker2Round:
                 cand["y_r2"] = dm
                 if dm >= self.accept_train_delta:
                     acc_rows.append(cand["f_vec"])
+                    kept_cands.append(cand)
                     cur_m = new_m
+            X2_blocks.append(X2_w)
 
         X2 = np.vstack(X2_blocks).astype(np.float32)
         y2 = np.asarray(y2_list, dtype=np.float32)
@@ -4196,17 +4296,18 @@ class WindowRanker2Round:
             order = sorted(range(len(cands)), key=lambda idx: -float(r1_scores[idx]))
             cands_ord = [cands[idx] for idx in order]
             scores_ord = r1_scores[order]
-            X2 = _build_r2_features_for_window(cands_ord, scores_ord)
-            r2_scores = (
-                np.mean([self._predict_reg(m, X2) for m in self.r2_models], axis=0)
-                if self.r2_models
-                else np.ones(len(cands_ord), dtype=np.float32)
-            )
+            top_iz = float(cands_ord[0].get("win_mean_iz", cands_ord[0]["mean_in_zone"]))
+            kept_cands: list[dict[str, Any]] = []
             sel_pcs: list[list[np.ndarray]] = []
             sum_sel_r2 = 0.0
             est_gt = max(1.0, float(sum(1 for s in scores_ord if float(s) >= 0.45)))
-            for i_c in range(len(cands_ord)):
-                sc2 = float(r2_scores[i_c])
+            m_c = len(cands_ord)
+            for i_c, cand in enumerate(cands_ord):
+                if self.r2_models:
+                    x2_row = _compute_r2_row_against_kept(cand, i_c, m_c, scores_ord, top_iz, kept_cands)[None, :]
+                    sc2 = float(np.mean([float(self._predict_reg(m, x2_row)[0]) for m in self.r2_models]))
+                else:
+                    sc2 = 1.0
                 n_sel = len(sel_pcs)
                 if n_sel == 0:
                     ok = sc2 >= first_thr
@@ -4214,7 +4315,8 @@ class WindowRanker2Round:
                     hurdle = max(float(tau_win), float(alpha_pq) * (sum_sel_r2 / (est_gt + float(n_sel))))
                     ok = sc2 >= hurdle
                 if ok:
-                    sel_pcs.append(cands_ord[i_c]["parts"])
+                    kept_cands.append(cand)
+                    sel_pcs.append(cand["parts"])
                     sum_sel_r2 += sc2
             if sel_pcs:
                 kept_by_win[k] = sel_pcs
@@ -5016,10 +5118,12 @@ def _mcf_p4b_track_worker(item: tuple) -> dict[str, Any]:
     tr_k2 = solve_dag_mcf_tracks(
         rec["graph"], rec["cand_edges"], ep, tau_edge=tau_edge, enable_k2=True, backend="auto", min_track_len=80.0, dp_tol=1.0
     )
+    c_k2, _ = slice_and_pack_window_slots([t["poly"] for t in tr_k2], eps_y=0.6, round_decimals=0) if tr_k2 else ([], 0)
+    mcf_k2_json = _format_curves_json(c_k2)
     _, _, wr_c10 = build_window_training_data_for_well(c10_tracks, img_w, gt_json, zone_json, wid)
     _, _, wr_dual = build_window_training_data_for_well(c10_tracks + ens_tracks, img_w, gt_json, zone_json, wid)
     _, _, wr_union = build_window_training_data_for_well(tr_k2 + c10_tracks + ens_tracks, img_w, gt_json, zone_json, wid)
-    return {"wid": wid, "wr_c10": wr_c10, "wr_dual": wr_dual, "wr_union": wr_union}
+    return {"wid": wid, "mcf_k2_json": mcf_k2_json, "wr_c10": wr_c10, "wr_dual": wr_dual, "wr_union": wr_union}
 
 
 def _select_two_thresh_indices(r1_scores, r2_scores, tau_first: float, tau_win: float, alpha_pq: float) -> list[int]:
@@ -5111,6 +5215,128 @@ def _tune_ranker_oof(label: str, win_recs: list[dict[str, Any]], b11_used_df: pd
 _P4B_EVAL_CTX: dict[str, Any] = {}
 
 
+def _collect_repro_metadata() -> dict[str, Any]:
+    git_commit = "unknown"
+    repo_root = Path(__file__).resolve().parents[1]
+    info_p = repo_root / "REPO_INFO.json"
+    if info_p.is_file():
+        try:
+            git_commit = str(json.loads(info_p.read_text(encoding="utf-8")).get("git_commit", "unknown"))
+        except Exception:
+            pass
+    if git_commit == "unknown":
+        try:
+            r = subprocess.run(["git", "-C", str(repo_root), "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
+            if r.returncode == 0 and r.stdout.strip():
+                git_commit = r.stdout.strip()
+        except Exception:
+            pass
+    pkgs: dict[str, str] = {}
+    for mod_name in ("numpy", "scipy", "sklearn", "torch", "timm", "lightgbm", "cv2", "ortools", "pandas"):
+        try:
+            mod = __import__(mod_name)
+            pkgs[mod_name] = str(getattr(mod, "__version__", "installed"))
+        except Exception:
+            pkgs[mod_name] = "missing"
+    return {
+        "seed": int(SEED),
+        "git_commit": git_commit,
+        "python": sys.version.split()[0],
+        "packages": pkgs,
+    }
+
+
+def _clip_curve_has_jump(parts: list[np.ndarray], ya: float, yb: float) -> bool:
+    for arr in parts:
+        if len(arr) < 2:
+            continue
+        p0, p1 = arr[:-1], arr[1:]
+        in_y = (np.maximum(p0[:, 1], p1[:, 1]) >= ya) & (np.minimum(p0[:, 1], p1[:, 1]) <= yb)
+        if not np.any(in_y):
+            continue
+        dx = np.abs(p1[in_y, 0] - p0[in_y, 0])
+        dy = np.abs(p1[in_y, 1] - p0[in_y, 1])
+        if np.any((dx >= 150.0) & (dy <= 35.0)):
+            return True
+    return False
+
+
+def _audit_jump_windows_for_well(
+    gt_curves_raw: Any,
+    zone_raw: Any,
+    pred_curves_map: dict[str, list],
+) -> dict[str, Any]:
+    """Measure per-window Curve-PQ & missed jump-GTs on windows containing wrap-around jumps (|dx|>=150, |dy|<=35)."""
+    gt_raw = json.loads(gt_curves_raw) if isinstance(gt_curves_raw, str) else gt_curves_raw
+    z_raw = json.loads(zone_raw) if isinstance(zone_raw, str) else zone_raw
+    gt_parsed = _parse_curves(gt_raw, ValueError, "gt") if gt_raw else []
+    gt_parts = _Parts(gt_parsed)
+    zone_arr = _parse_zone(z_raw)
+    if len(zone_arr) == 0 or not gt_parsed:
+        return {}
+
+    pred_parts_map = {
+        sk: _Parts(_parse_curves(pred_curves_map[sk], ValueError, sk)) if pred_curves_map.get(sk) else _Parts([])
+        for sk in pred_curves_map
+    }
+    k_min = int(math.floor(float(zone_arr[:, 1].min()) / float(WINDOW)))
+    k_max = int(math.floor(max(0.0, float(zone_arr[:, 3].max()) - 1e-6) / float(WINDOW)))
+
+    stats: dict[str, dict[str, list[float]]] = {
+        sk: {"jump_pqs": [], "no_jump_pqs": [], "jump_gt": 0.0, "jump_gt_matched": 0.0}
+        for sk in pred_curves_map
+    }
+    for k in range(k_min, k_max + 1):
+        ya, yb = k * WINDOW, (k + 1) * WINDOW
+        zc = zone_arr[(zone_arr[:, 3] >= ya) & (zone_arr[:, 1] <= yb)].copy()
+        if len(zc) == 0:
+            continue
+        zc[:, 1] = np.maximum(zc[:, 1], ya)
+        zc[:, 3] = np.minimum(zc[:, 3], yb)
+        zc = zc[zc[:, 3] > zc[:, 1]]
+        if len(zc) == 0:
+            continue
+        gt_win = gt_parts.window(zc)
+        if not gt_win:
+            continue
+        # Match exact order of gt_parts.window(zc): check which parsed GT curves survived clipping
+        cand_g = np.flatnonzero((gt_parts.ymax >= zc[:, 1].min()) & (gt_parts.ymin <= zc[:, 3].max()))
+        gt_is_jump: list[bool] = []
+        for idx_g in cand_g.tolist():
+            if _prepare_sampled([gt_parts.curves[idx_g]], zc) is not None:
+                gt_is_jump.append(_clip_curve_has_jump(gt_parsed[idx_g], float(ya) - 2.0, float(yb) + 2.0))
+        if len(gt_is_jump) != len(gt_win):
+            gt_is_jump = [False] * len(gt_win)
+        win_has_jump = any(gt_is_jump)
+        n_j_gt = int(sum(gt_is_jump))
+
+        for sk, p_parts in pred_parts_map.items():
+            p_win = p_parts.window(zc)
+            n_g = len(gt_win)
+            n_p = len(p_win)
+            n_pairs = 0
+            j_matched = 0
+            if n_p > 0:
+                F = np.zeros((n_g, n_p), dtype=np.float64)
+                for ig, gw in enumerate(gt_win):
+                    for ip, pw in enumerate(p_win):
+                        F[ig, ip] = _pair_f(gw, pw)
+                r_i, c_i = linear_sum_assignment(-F)
+                for rr, cc in zip(r_i.tolist(), c_i.tolist()):
+                    if F[rr, cc] >= PAIR_F_MIN:
+                        n_pairs += 1
+                        if gt_is_jump[rr]:
+                            j_matched += 1
+            wpq = float(n_pairs) / (0.5 * float(n_g + n_p)) if (n_g + n_p) > 0 else 1.0
+            if win_has_jump:
+                stats[sk]["jump_pqs"].append(wpq)
+                stats[sk]["jump_gt"] += float(n_j_gt)
+                stats[sk]["jump_gt_matched"] += float(j_matched)
+            else:
+                stats[sk]["no_jump_pqs"].append(wpq)
+    return stats
+
+
 def _init_p4b_eval_worker(models_pkl_path: str, metric_dir: str) -> None:
     warnings.filterwarnings("ignore", message="X does not have valid feature names.*")
     if metric_dir not in sys.path:
@@ -5193,7 +5419,11 @@ def _eval_b12_p4b_worker(item: tuple) -> dict[str, Any]:
 
         scores = {sk: _score_one(sol_1, wid, stages_curves[sk], metric_mod) for sk in STAGE_ORDER}
         n_curves = {sk: len(stages_curves[sk]) for sk in STAGE_ORDER}
-        return {"wid": wid, "scores": scores, "timings_ms": timings_ms, "n_curves": n_curves}
+        jump_audit = _audit_jump_windows_for_well(
+            gt_c, gt_z if z_ok else sol_1["zone"].iloc[0],
+            {sk: stages_curves[sk] for sk in ("P4B_1_d4_ens_ref", "P4B_5_full_union_rank2r")},
+        )
+        return {"wid": wid, "scores": scores, "timings_ms": timings_ms, "n_curves": n_curves, "jump_audit": jump_audit}
     finally:
         maps.clear()
         if img is not None:
@@ -5382,10 +5612,12 @@ def run_phase4b(
 
     print(f"Step 3/4: Solving b11 OOF MCF (k=2) & fitting 3 2-Round Rankers ({len(b11_items)} wells)...", flush=True)
     mcf_tasks = [(it["wid"], os.path.join(b11_cache_dir, f"{it['wid']}.pkl"), ep_by_wid[it["wid"]], best_tau_edge) for it in b11_items]
+    mcf_k2_preds: dict[str, str] = {}
     wr_c10, wr_dual, wr_union = [], [], []
     n_step3 = min(16, max(1, (os.cpu_count() or 2) // 4)) if use_chunked_tpu_or_cpu else min(3, max(1, cpu_workers))
     with mp.get_context("spawn").Pool(processes=n_step3, maxtasksperchild=12) as pool:
         for res in pool.imap(_mcf_p4b_track_worker, mcf_tasks):
+            mcf_k2_preds[res["wid"]] = res["mcf_k2_json"]
             wr_c10.extend(res["wr_c10"])
             wr_dual.extend(res["wr_dual"])
             wr_union.extend(res["wr_union"])
@@ -5395,6 +5627,12 @@ def run_phase4b(
     gc.collect()
 
     b11_wids = [str(w) for w in b11_used_df["id"]]
+    sub_mcf_oof = pd.DataFrame({"id": b11_wids, "curves": [mcf_k2_preds.get(w, "[]") for w in b11_wids]})
+    det_mcf_oof = metric.score_per_well(b11_used_df, sub_mcf_oof, "id", details=True, n_jobs=min(16, os.cpu_count() or 1))
+    pq_mcf_k2_oof = float(np.mean([v[0] for v in det_mcf_oof.values() if v is not None])) if det_mcf_oof else 0.0
+    print(f"  [MCF_k2] Full b11 OOF (n={len(b11_wids)}): metric PQ={pq_mcf_k2_oof:.4f}", flush=True)
+    del mcf_k2_preds, sub_mcf_oof, det_mcf_oof
+
     ranker_c10, c10_cfg, pq_c10_oof = _tune_ranker_oof("C10_Rank2R", wr_c10, b11_used_df, b11_wids, metric)
     del wr_c10
     gc.collect()
@@ -5406,6 +5644,22 @@ def run_phase4b(
     ranker_union, union_cfg, pq_union_oof = _tune_ranker_oof("Union_Rank2R", wr_union, b11_used_df, b11_wids, metric)
     del wr_union
     gc.collect()
+
+    oof_pqs_map = {
+        "P4B_2_mcf_k2": pq_mcf_k2_oof,
+        "P4B_3_c10_rank2r": pq_c10_oof,
+        "P4B_4_c4b_dual_rank2r": pq_dual_oof,
+        "P4B_5_full_union_rank2r": pq_union_oof,
+        "mcf_k2": pq_mcf_k2_oof,
+        "c10_rank2r": pq_c10_oof,
+        "dual_rank2r": pq_dual_oof,
+        "union_rank2r": pq_union_oof,
+    }
+    best_b11_oof_stage = max(
+        ("P4B_5_full_union_rank2r", "P4B_4_c4b_dual_rank2r", "P4B_3_c10_rank2r", "P4B_2_mcf_k2"),
+        key=lambda sk: float(oof_pqs_map[sk]),
+    )
+    repro_meta = _collect_repro_metadata()
 
     models_pkl_path = out_p / "phase4b_trained_models.pkl"
     models_payload = {
@@ -5423,7 +5677,9 @@ def run_phase4b(
         "r1_feature_names": R1_FEATURE_NAMES,
         "r2_feature_names": R2_FEATURE_NAMES,
         "edge_oof_auc": oof_auc,
-        "oof_pqs": {"c10_rank2r": pq_c10_oof, "dual_rank2r": pq_dual_oof, "union_rank2r": pq_union_oof},
+        "oof_pqs": oof_pqs_map,
+        "best_b11_oof_stage": best_b11_oof_stage,
+        "repro": repro_meta,
         "n_b11_train": len(b11_used_df),
     }
     with open(models_pkl_path, "wb") as f:
@@ -5486,7 +5742,9 @@ def run_phase4b(
         "n_b11_train": len(b11_used_df),
         "edge_oof_auc": oof_auc,
         "tau_edge_oof": best_tau_edge,
-        "oof_pqs": {"c10_rank2r": pq_c10_oof, "dual_rank2r": pq_dual_oof, "union_rank2r": pq_union_oof},
+        "oof_pqs": oof_pqs_map,
+        "best_b11_oof_stage": best_b11_oof_stage,
+        "repro": repro_meta,
         "cfgs": {"c10": c10_cfg, "dual": dual_cfg, "union": union_cfg},
         "cohorts": {},
     }
@@ -5497,8 +5755,10 @@ def run_phase4b(
 
     emit(
         f"=== PHASE 4B-1 (`b11` n={len(b11_used_df)} OOF GBDT={lgb_backend} + MCF={mcf_backend}) | "
-        f"v1={v1_sha[:8]} v2={v2_sha[:8]} | edge_auc={oof_auc:.4f} | tau_edge={best_tau_edge:.2f} | "
-        f"C10={c10_cfg}(oof={pq_c10_oof:.4f}) Dual={dual_cfg}(oof={pq_dual_oof:.4f}) Union={union_cfg}(oof={pq_union_oof:.4f}) ==="
+        f"git={repro_meta['git_commit'][:12]} | v1={v1_sha[:8]} v2={v2_sha[:8]} | edge_auc={oof_auc:.4f} | "
+        f"tau_edge={best_tau_edge:.2f} | MCF_k2={pq_mcf_k2_oof:.4f} | C10={c10_cfg}(oof={pq_c10_oof:.4f}) | "
+        f"Dual={dual_cfg}(oof={pq_dual_oof:.4f}) | Union={union_cfg}(oof={pq_union_oof:.4f}) | "
+        f"best_b11_oof={best_b11_oof_stage} ==="
     )
     for coh_name, coh_tag, wids_c in cohorts:
         if not wids_c:
@@ -5524,6 +5784,13 @@ def run_phase4b(
                 f"{sk:24s} | {coh_tag:21s} | {m:8.4f} | {se:7.4f} | [{lo:.4f}, {hi:.4f}] | "
                 f"{arr[:,1].mean():7.2f} | {arr[:,2].mean():8.2f} | {arr[:,3].mean():6.2f} | {float(np.median(ts)):6.1f} | {float(np.median(ncs)):6.1f}"
             )
+        emit(f"  Paired bootstrap deltas on `{coh_name}` vs `P4B_1_d4_ens_ref` (D4 reference):")
+        for sk in STAGE_ORDER:
+            if sk == "P4B_1_d4_ens_ref":
+                continue
+            _, rm, cm, d, se, lo, hi, pval = _paired(pw_scores["P4B_1_d4_ens_ref"], pw_scores[sk], wids_c)
+            coh_sum[sk]["delta_vs_d4"] = {"delta": d, "se": se, "ci": [lo, hi], "p": pval}
+            emit(f"    {sk:24s} vs D4: {rm:.4f} -> {cm:.4f} | delta={d:+.4f} (SE={se:.4f}, CI=[{lo:+.4f}, {hi:+.4f}], P={pval:.4f})")
         emit(f"  Paired bootstrap deltas on `{coh_name}` vs `P4B_0_d2_c10_ref`:")
         for sk in STAGE_ORDER[1:]:
             _, rm, cm, d, se, lo, hi, pval = _paired(pw_scores["P4B_0_d2_c10_ref"], pw_scores[sk], wids_c)
@@ -5533,6 +5800,35 @@ def run_phase4b(
         coh_sum["P4B_5_full_union_rank2r"]["delta_vs_dual"] = {"delta": d, "se": se, "ci": [lo, hi], "p": pval}
         emit(f"    P4B_5_full_union         vs Dual: {rm:.4f} -> {cm:.4f} | delta={d:+.4f} (SE={se:.4f}, CI=[{lo:+.4f}, {hi:+.4f}], P={pval:.4f})")
         summary["cohorts"][coh_name] = coh_sum
+
+    jump_sum: dict[str, Any] = {}
+    for sk in ("P4B_1_d4_ens_ref", "P4B_5_full_union_rank2r"):
+        j_pqs, nj_pqs, j_gt, j_mt = [], [], 0.0, 0.0
+        for r in b12_results:
+            st = (r.get("jump_audit") or {}).get(sk)
+            if not st:
+                continue
+            j_pqs.extend(st.get("jump_pqs", []))
+            nj_pqs.extend(st.get("no_jump_pqs", []))
+            j_gt += float(st.get("jump_gt", 0.0))
+            j_mt += float(st.get("jump_gt_matched", 0.0))
+        jump_sum[sk] = {
+            "n_jump_windows": len(j_pqs),
+            "n_no_jump_windows": len(nj_pqs),
+            "jump_win_mean_pq": float(np.mean(j_pqs)) if j_pqs else 0.0,
+            "no_jump_win_mean_pq": float(np.mean(nj_pqs)) if nj_pqs else 0.0,
+            "jump_gt_total": int(j_gt),
+            "jump_gt_matched": int(j_mt),
+            "jump_gt_recall": float(j_mt / max(1.0, j_gt)),
+        }
+    summary["jump_window_diagnostics"] = jump_sum
+    emit("\n=== Jumping-Lines Window Diagnostic on dev280 (|dx|>=150, |dy|<=35) ===")
+    for sk, jd in jump_sum.items():
+        emit(
+            f"  {sk:24s} | jump_wins={jd['n_jump_windows']} mean_pq={jd['jump_win_mean_pq']:.4f} | "
+            f"no_jump_wins={jd['n_no_jump_windows']} mean_pq={jd['no_jump_win_mean_pq']:.4f} | "
+            f"jump_GT_matched={jd['jump_gt_matched']}/{jd['jump_gt_total']} ({100.0 * jd['jump_gt_recall']:.1f}%)"
+        )
 
     out_rep = out_p / "phase4b_dev280_report.txt"
     out_sum = out_p / "phase4b_dev280_summary.json"

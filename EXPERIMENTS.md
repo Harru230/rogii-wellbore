@@ -22,7 +22,7 @@ Tags follow `SOLAR_KNOWHOW.md`:
 | 2026-11-30 | Phase 2c PNG `OL1` Zone Crossing Oracle (`dev60` / `unseen150`) | `scripts/kaggle_phase2c_png_oracle_audit.py` | `b12` `[b12-oracle]` / `[b12-oracle-unseen150]` | `train_curves_b12.csv` / `curve_pq` | `0.8821` / `0.8862` | `+0.0332` / `+0.0232` (`P=1.0000`) vs Reeb v7 (`0.8489` / `0.8630`) |
 | 2026-11-30 | Phase 2b Full 6ep `resnet34d` Ablation (`B0_v7_ref` winner) | `scripts/kaggle_phase2b_b12_ablation.py` | `dev280` `[b12-dev280-nested]` | `train_curves_b12.csv` / `curve_pq` | **`0.7030`** | `B0 (0.65,0.42)@0.74` beats `B1_upper` (`0.7016`), `B2_ridge2d` (`0.6605`), `B3_v8` (`0.6895`) |
 | 2026-12-01 | Phase 2a 6ep `resnet34d` Public LB Calibration (`B0_v7_ref`) | `scripts/kaggle_sub_v1_6ep_b0.py` | `Public LB` (`1,000` test wells) | `submission.csv.zip` / `curve_pq` | **`0.7040`** | `310.7 min` (`2x T4`, LPT), `999/1000` non-empty, tight CV/LB parity vs `0.7030` (`+0.0010`) |
-| 2026-12-01 | Phase 3a `prob2x` Exact Diagnostic & Oracle Ceilings (`O_both_mult` / `O_mask`) | `scripts/kaggle_phase3a_prob2x_oracles.py` | `dev280` `[b12-dev280-oracle]` | `train_curves_b12.csv` / `curve_pq` | `0.8694` / `0.9657` | `I4` stem dup `+0.0513` (`O_linker_mult=0.7985 [nested]`, `O_ranker_win=0.7937`); `max_diff=0.000000` |
+| 2026-12-01 | Phase 3a `prob2x` Exact Diagnostic & Oracle Ceilings (`O_both_mult` / `O_mask`) | `scripts/kaggle_phase3a_prob2x_oracles.py` | `dev280` `[b12-dev280-oracle]` | `train_curves_b12.csv` / `curve_pq` | `0.8694` / `0.9657` | `I4` stem dup `+0.0513` (`O_linker_mult=0.7985 [oracle]`, `O_ranker_win=0.7937`); `max_diff=0.000000` |
 | 2026-12-01 | Phase 3c `prob2x` Valley + Graft + Slot Pack (`C4b_full_mod`) | `scripts/kaggle_phase3c_reeb_v9_dev280.py` | `dev280` `[b12-dev280-nested]` | `train_curves_b12.csv` / `curve_pq` | **`0.7110`** | `+0.0080` vs `C0` (`P=0.9995`), `med_nc: 21->8` |
 | 2026-12-03 | Phase 3d `v2 convnext_tiny` `center_10` (`D2_v2_c10_c4b`) | `scripts/kaggle_phase3d_v2_ensemble_dev280.py` | `dev280` `[b12-dev280-nested]` | `train_curves_b12.csv` / `curve_pq` | **`0.7313`** | **`+0.0202` vs `D0` (`P=1.0000`)**, `pairs/w 3.15->3.27`, `missed/w 1.40->1.27` |
 | 2026-12-03 | Phase 3d `D2_v2_c10_c4b` Public LB Submission | `scripts/kaggle_sub_phase3d_v1v2_c4b.py` | `Public LB` (`1,000` test wells) | `submission.csv.zip` / `curve_pq` | **`0.7146`** | **`+0.0106` vs `0.7040`** (`SubmissionStatus.COMPLETE` `22:01 UTC`, L4 resume); `-0.0167` vs `0.7313` CV reflects single-head `conf=0.68` edge sensitivity (`0.7313 -> 0.7079 @0.74`) |
@@ -324,7 +324,7 @@ Run: Google Colab `NVIDIA A100-SXM4-40GB` (`39.5 GB` VRAM), `6.28 h` training (`
   - `Nested vs (0.50, 0.30)@0.74` (`n=280`): `0.6874 -> 0.7030`, **`delta = +0.0156`** (`SE = 0.0035`, `CI = [+0.0091, +0.0228]`, **`P = 1.0000`**).
   - **`EDGE_WARNING`:** `hi=0.65`, `lo=0.42` sit on the upper grid boundary (`min_conf=0.74` is strictly interior: `0.6898 -> 0.6970 -> 0.7030 -> 0.6925 -> 0.6039`). Sharper 6-epoch calibration warrants checking `hi >= 0.70, lo >= 0.48`.
 
-### 4. Window-Level (`1,600 px`) Spurious Breakdown at `((0.65, 0.42), 0.74)` (`[b12-dev280-nested]`, `23,269` windows, `61,870` GT curves, `57,201` pred, `38,192` matched, `19,009` spurious)
+### 4. [SUPERSEDED by Phase 3a exact y=0 audit] Window-Level (`1,600 px`) Spurious Breakdown at `((0.65, 0.42), 0.74)` (`[b12-dev280-nested]`, `23,269` windows, `61,870` GT curves, `57,201` pred, `38,192` matched, `19,009` spurious)
 - *(Caveat: this helper stepped `wy0 = zy0` per zone rectangle rather than `ya = floor(zy0 / 1600) * 1600` globally across `zone`; official `curve_pq` scores above all used unmodified `metric.py`. Will be superseded by exact `y=0`-aligned neural `prob2x` forensics in Phase 3.)*
 - `frag_of_matched_gt`: `7,828 (41.2%)`
 - `frag_of_unmatched_gt`: `7,588 (39.9%)` (total fragmentation: **`81.1%`**)
@@ -392,7 +392,7 @@ Run: `adamppal/rogii-phase2b-b12-ablation` (`336.6 min`, Kaggle `2x T4` GPU, 6-e
 | `B3_v8_linker` | Heuristic Linker v8 (prob-bridge + interp + loose wrap) | `0.6895` | `0.0146` `[0.6609, 0.7183]` | `3.05` | `1.50` | `1.84` | `A=(0.75,0.52)@0.78`, `B=(0.65,0.42)@0.74` (`GRID_INTERIOR_OK`) | **Reject** (`-0.0135` vs `B0`, `P=0.0000`; `0.6937` at `(0.65,0.42)@0.74`) |
 | `B4_ridge2d_v8` | Hard 2D ridge + Linker v8 | `0.6519` | `0.0138` `[0.6251, 0.6797]` | `3.15` | `1.40` | `1.98` | `(0.78,0.48)@0.78` (`EDGE_WARNING`) | **Reject** (`-0.0497` vs `B1`, `P=0.0000`) |
 
-### 2. Window-Level Spurious Diagnostics (`23,269` windows, `61,870` GT) & Diagnostic Takeaways
+### 2. [SUPERSEDED by Phase 3a exact y=0 audit] Window-Level Spurious Diagnostics (`23,269` windows, `61,870` GT) & Diagnostic Takeaways
 - `B0 ((0.65,0.42), 0.74)`: `matched=38,200`, `spurious=18,987` (`frag_matched=7,843 [41.3%]`, `frag_unmatched=7,556 [39.8%]`, `unannot=2,830 [14.9%]`, `grid=522 [2.7%]`, `bg=236 [1.2%]`).
 - `B1 ((0.78,0.55), 0.78)`: `matched=39,559` (`+1,359`), `spurious=20,735` (`frag_matched=8,897`, `frag_unmatched=8,355`, `unannot=2,894`) -> raising global thresholds thins parallel merges (`+pairs`) but fractures faint curves equally (`+spurious`), confirming binary thresholds hit a Pareto wall on `sigma_c=1.5`.
 - `B2 ((0.78,0.48), 0.78)`: `matched=41,160` (`+2,960` vs `B0`!), **but** `spurious=22,698` (`frag_unmatched` surged `7,556 -> 10,681 [47.1%]`) because hard morphological zeroing breaks diagonal turns -> motivates continuous subpixel multi-peak splitting + smooth `v2` `inter_curve_valley` instead of hard ridge gating.
@@ -421,8 +421,8 @@ Run: `adamppal/rogii-phase3a-prob2x-oracles` (`221.7 min`, `2x T4`, `n=280` `dev
 | `O_r_win_B0` | `[b12-dev280-oracle]` | `0.7862` | `0.0131` | `[0.7601, 0.8113]` | `3.03` | `1.51` | `0.00` | Window selection on `B0_2x` (`+0.0833`) |
 | `O_ranker_global_all` | `[b12-dev280-oracle]` | `0.7416` | `0.0138` | `[0.7145, 0.7681]` | `3.10` | `1.45` | `0.98` | Curve-level selection (`min_conf=0`) |
 | `O_ranker_win_all` | `[b12-dev280-oracle]` | `0.7937` | `0.0128` | `[0.7683, 0.8192]` | `3.10` | `1.45` | `0.00` | `+0.0521` vs global ranker (`P=1.0000`) |
-| `O_linker_1to1_042` | `[b12-dev280-nested]` | `0.7436` | `0.0159` | `[0.7123, 0.7742]` | `3.04` | `1.50` | `1.78` | `+0.0407` vs `B0_2x` (`for_A=for_B=0.74`) |
-| **`O_linker_mult_042`** | `[b12-dev280-nested]` | **`0.7985`** | `0.0134` | `[0.7711, 0.8243]` | `3.76` | `0.79` | `1.58` | **`+0.0956` vs `B0_2x`**, **`+0.0549` from `I4`** (`for_A=for_B=0.74`) |
+| `O_linker_1to1_042` | `[b12-dev280-oracle]` | `0.7436` | `0.0159` | `[0.7123, 0.7742]` | `3.04` | `1.50` | `1.78` | `+0.0407` vs `B0_2x` (GT edge identity oracle; only `min_conf=0.74` nested) |
+| **`O_linker_mult_042`** | `[b12-dev280-oracle]` | **`0.7985`** | `0.0134` | `[0.7711, 0.8243]` | `3.76` | `0.79` | `1.58` | **`+0.0956` vs `B0_2x`**, **`+0.0549` from `I4`** (GT edge identity oracle; only `min_conf=0.74` nested) |
 | `O_both_1to1_042` | `[b12-dev280-oracle]` | `0.8181` | `0.0130` | `[0.7921, 0.8431]` | `3.08` | `1.46` | `0.00` | Clean 1-to-1 Reeb arcs + window ranker |
 | **`O_both_mult_042`** | `[b12-dev280-oracle]` | **`0.8694`** | `0.0106` | `[0.8478, 0.8893]` | `3.81` | `0.74` | `0.00` | **`+0.0513` from `I4` stem duplication (`P=1.0000`)** |
 | `O_both_mult_025` | `[b12-dev280-oracle]` | `0.8391` | `0.0124` | `[0.8143, 0.8625]` | `3.37` | `1.18` | `0.00` | `-0.0302` vs `042` (`P=0.0000`, wider blobs merge close curves) |
