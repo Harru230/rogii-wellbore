@@ -1799,20 +1799,34 @@ def _compute_r2_row_against_kept(
     return row
 
 
-def _build_r2_features_for_window(cands_ordered: list[dict[str, Any]], r1_scores: np.ndarray) -> np.ndarray:
-    """Compute Round-2 competition features for descending R1-sorted candidates in one window."""
+def _build_r2_features_and_prior_kept(
+    cands_ordered: list[dict[str, Any]],
+    r1_scores: np.ndarray,
+) -> tuple[np.ndarray, list[list[int]]]:
+    """Build strictly label-free Round-2 features from R1 ordering/scores + geometry alone."""
     m = len(cands_ordered)
     X_r2 = np.zeros((m, len(R2_FEATURE_NAMES)), dtype=np.float32)
+    prior_kept_per_rank: list[list[int]] = []
     if m == 0:
-        return X_r2
+        return X_r2, prior_kept_per_rank
+    cap_idx = R2_FEATURE_NAMES.index("cap_avail_frac")
     top_iz = float(cands_ordered[0].get("win_mean_iz", cands_ordered[0]["mean_in_zone"]))
     kept_cands: list[dict[str, Any]] = []
+    kept_indices: list[int] = []
     for rank, cand in enumerate(cands_ordered):
+        prior_kept_per_rank.append(list(kept_indices))
         X_r2[rank] = _compute_r2_row_against_kept(cand, rank, m, r1_scores, top_iz, kept_cands)
         s_r1 = float(r1_scores[rank])
-        if rank == 0 or (s_r1 >= 0.30 and float(X_r2[rank, len(R1_FEATURE_NAMES) + 10]) >= 0.22):
+        cap_avail = float(X_r2[rank, cap_idx])
+        if (rank == 0 and s_r1 >= 0.14) or (s_r1 >= 0.24 and cap_avail >= 0.22):
             kept_cands.append(cand)
-    return X_r2
+            kept_indices.append(rank)
+    return X_r2, prior_kept_per_rank
+
+
+def _build_r2_features_for_window(cands_ordered: list[dict[str, Any]], r1_scores: np.ndarray) -> np.ndarray:
+    """Compute Round-2 competition features for descending R1-sorted candidates in one window."""
+    return _build_r2_features_and_prior_kept(cands_ordered, r1_scores)[0]
 
 
 class WindowRanker2Round:
@@ -1835,6 +1849,21 @@ class WindowRanker2Round:
         else:
             raw = model.predict(X)
         return np.clip(raw, 0.0, 1.0).astype(np.float32)
+
+    @staticmethod
+    def build_r2_features_from_r1_oof(well_win_records: list[dict[str, Any]], oof_r1: np.ndarray) -> np.ndarray:
+        """Assemble stacked Round-2 feature matrix from R1 OOF scores strictly without reading GT."""
+        offset = 0
+        blocks: list[np.ndarray] = []
+        for wr in well_win_records:
+            m = len(wr["cands"])
+            scores_w = oof_r1[offset:offset + m]
+            offset += m
+            order = sorted(range(m), key=lambda idx: (-float(scores_w[idx]), idx))
+            cands_ord = [wr["cands"][idx] for idx in order]
+            scores_ord = scores_w[order]
+            blocks.append(_build_r2_features_for_window(cands_ord, scores_ord))
+        return np.vstack(blocks).astype(np.float32) if blocks else np.zeros((0, len(R2_FEATURE_NAMES)), dtype=np.float32)
 
     def fit_oof(self, well_win_records: list[dict[str, Any]], n_splits: int = 5) -> np.ndarray:
         """Fit 5-fold OOF Round-1 & Round-2 regressors and return OOF Round-2 scores aligned to records."""
@@ -1877,7 +1906,7 @@ class WindowRanker2Round:
                 self.r1_models.append(m1)
                 oof_r1[va_idx] = self._predict_reg(m1, X1[va_idx])
 
-        # Assemble Round-2 dataset using OOF Round-1 ordering & exact sequentially accepted kept set
+        # Assemble Round-2 dataset using label-free R1 ordering/prior-kept set & GT marginal Hungarian ΔM
         offset = 0
         X2_blocks: list[np.ndarray] = []
         y2_list: list[float] = []
@@ -1887,31 +1916,23 @@ class WindowRanker2Round:
             m = len(wr["cands"])
             scores_w = oof_r1[offset:offset + m]
             offset += m
-            order = sorted(range(m), key=lambda idx: -float(scores_w[idx]))
+            order = sorted(range(m), key=lambda idx: (-float(scores_w[idx]), idx))
             cands_ord = [wr["cands"][idx] for idx in order]
             scores_ord = scores_w[order]
             for idx_ord, cand_ord in enumerate(cands_ord):
                 cand_ord["oof_r1"] = float(scores_ord[idx_ord])
             wr["_ord_cands"] = cands_ord
 
-            top_iz = float(cands_ord[0].get("win_mean_iz", cands_ord[0]["mean_in_zone"]))
-            X2_w = np.zeros((m, len(R2_FEATURE_NAMES)), dtype=np.float32)
-            kept_cands: list[dict[str, Any]] = []
-            acc_rows: list[np.ndarray] = []
-            cur_m = 0.0
+            X2_w, prior_kept_per_rank = _build_r2_features_and_prior_kept(cands_ord, scores_ord)
+            X2_blocks.append(X2_w)
             for rank, cand in enumerate(cands_ord):
-                X2_w[rank] = _compute_r2_row_against_kept(cand, rank, m, scores_ord, top_iz, kept_cands)
-                trial = np.vstack(acc_rows + [cand["f_vec"]])
-                new_m = _greedy_best_match_score(trial)
-                dm = max(0.0, new_m - cur_m)
+                prior_f = [cands_ord[p]["f_vec"] for p in prior_kept_per_rank[rank]]
+                base_m = _greedy_best_match_score(np.vstack(prior_f)) if prior_f else 0.0
+                new_m = _greedy_best_match_score(np.vstack(prior_f + [cand["f_vec"]]))
+                dm = max(0.0, new_m - base_m)
                 y2_list.append(dm)
                 g2_list.append(wr["well_id"])
                 cand["y_r2"] = dm
-                if dm >= self.accept_train_delta:
-                    acc_rows.append(cand["f_vec"])
-                    kept_cands.append(cand)
-                    cur_m = new_m
-            X2_blocks.append(X2_w)
 
         X2 = np.vstack(X2_blocks).astype(np.float32)
         y2 = np.asarray(y2_list, dtype=np.float32)
@@ -1969,21 +1990,20 @@ class WindowRanker2Round:
                 if self.r1_models
                 else np.ones(len(cands), dtype=np.float32)
             )
-            order = sorted(range(len(cands)), key=lambda idx: -float(r1_scores[idx]))
+            order = sorted(range(len(cands)), key=lambda idx: (-float(r1_scores[idx]), idx))
             cands_ord = [cands[idx] for idx in order]
             scores_ord = r1_scores[order]
-            top_iz = float(cands_ord[0].get("win_mean_iz", cands_ord[0]["mean_in_zone"]))
-            kept_cands: list[dict[str, Any]] = []
+            X2 = _build_r2_features_for_window(cands_ord, scores_ord)
+            r2_scores = (
+                np.mean([self._predict_reg(m, X2) for m in self.r2_models], axis=0)
+                if self.r2_models
+                else np.ones(len(cands_ord), dtype=np.float32)
+            )
             sel_pcs: list[list[np.ndarray]] = []
             sum_sel_r2 = 0.0
             est_gt = max(1.0, float(sum(1 for s in scores_ord if float(s) >= 0.45)))
-            m_c = len(cands_ord)
             for i_c, cand in enumerate(cands_ord):
-                if self.r2_models:
-                    x2_row = _compute_r2_row_against_kept(cand, i_c, m_c, scores_ord, top_iz, kept_cands)[None, :]
-                    sc2 = float(np.mean([float(self._predict_reg(m, x2_row)[0]) for m in self.r2_models]))
-                else:
-                    sc2 = 1.0
+                sc2 = float(r2_scores[i_c])
                 n_sel = len(sel_pcs)
                 if n_sel == 0:
                     ok = sc2 >= first_thr
@@ -1991,7 +2011,6 @@ class WindowRanker2Round:
                     hurdle = max(float(tau_win), float(alpha_pq) * (sum_sel_r2 / (est_gt + float(n_sel))))
                     ok = sc2 >= hurdle
                 if ok:
-                    kept_cands.append(cand)
                     sel_pcs.append(cand["parts"])
                     sum_sel_r2 += sc2
             if sel_pcs:

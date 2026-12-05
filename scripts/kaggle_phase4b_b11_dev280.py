@@ -113,6 +113,12 @@ STAGE_ORDER = [
     "P4B_4_c4b_dual_rank2r",
     "P4B_5_full_union_rank2r",
 ]
+CAND_SIMPLICITY_ORDER = (
+    "P4B_2_mcf_k2",
+    "P4B_3_c10_rank2r",
+    "P4B_4_c4b_dual_rank2r",
+    "P4B_5_full_union_rank2r",
+)
 
 # --- Embedded Curve-PQ Utilities (`src/curve_pq.py`) ---
 
@@ -4123,20 +4129,34 @@ def _compute_r2_row_against_kept(
     return row
 
 
-def _build_r2_features_for_window(cands_ordered: list[dict[str, Any]], r1_scores: np.ndarray) -> np.ndarray:
-    """Compute Round-2 competition features for descending R1-sorted candidates in one window."""
+def _build_r2_features_and_prior_kept(
+    cands_ordered: list[dict[str, Any]],
+    r1_scores: np.ndarray,
+) -> tuple[np.ndarray, list[list[int]]]:
+    """Build strictly label-free Round-2 features from R1 ordering/scores + geometry alone."""
     m = len(cands_ordered)
     X_r2 = np.zeros((m, len(R2_FEATURE_NAMES)), dtype=np.float32)
+    prior_kept_per_rank: list[list[int]] = []
     if m == 0:
-        return X_r2
+        return X_r2, prior_kept_per_rank
+    cap_idx = R2_FEATURE_NAMES.index("cap_avail_frac")
     top_iz = float(cands_ordered[0].get("win_mean_iz", cands_ordered[0]["mean_in_zone"]))
     kept_cands: list[dict[str, Any]] = []
+    kept_indices: list[int] = []
     for rank, cand in enumerate(cands_ordered):
+        prior_kept_per_rank.append(list(kept_indices))
         X_r2[rank] = _compute_r2_row_against_kept(cand, rank, m, r1_scores, top_iz, kept_cands)
         s_r1 = float(r1_scores[rank])
-        if rank == 0 or (s_r1 >= 0.30 and float(X_r2[rank, len(R1_FEATURE_NAMES) + 10]) >= 0.22):
+        cap_avail = float(X_r2[rank, cap_idx])
+        if (rank == 0 and s_r1 >= 0.14) or (s_r1 >= 0.24 and cap_avail >= 0.22):
             kept_cands.append(cand)
-    return X_r2
+            kept_indices.append(rank)
+    return X_r2, prior_kept_per_rank
+
+
+def _build_r2_features_for_window(cands_ordered: list[dict[str, Any]], r1_scores: np.ndarray) -> np.ndarray:
+    """Compute Round-2 competition features for descending R1-sorted candidates in one window."""
+    return _build_r2_features_and_prior_kept(cands_ordered, r1_scores)[0]
 
 
 class WindowRanker2Round:
@@ -4159,6 +4179,21 @@ class WindowRanker2Round:
         else:
             raw = model.predict(X)
         return np.clip(raw, 0.0, 1.0).astype(np.float32)
+
+    @staticmethod
+    def build_r2_features_from_r1_oof(well_win_records: list[dict[str, Any]], oof_r1: np.ndarray) -> np.ndarray:
+        """Assemble stacked Round-2 feature matrix from R1 OOF scores strictly without reading GT."""
+        offset = 0
+        blocks: list[np.ndarray] = []
+        for wr in well_win_records:
+            m = len(wr["cands"])
+            scores_w = oof_r1[offset:offset + m]
+            offset += m
+            order = sorted(range(m), key=lambda idx: (-float(scores_w[idx]), idx))
+            cands_ord = [wr["cands"][idx] for idx in order]
+            scores_ord = scores_w[order]
+            blocks.append(_build_r2_features_for_window(cands_ord, scores_ord))
+        return np.vstack(blocks).astype(np.float32) if blocks else np.zeros((0, len(R2_FEATURE_NAMES)), dtype=np.float32)
 
     def fit_oof(self, well_win_records: list[dict[str, Any]], n_splits: int = 5) -> np.ndarray:
         """Fit 5-fold OOF Round-1 & Round-2 regressors and return OOF Round-2 scores aligned to records."""
@@ -4201,7 +4236,7 @@ class WindowRanker2Round:
                 self.r1_models.append(m1)
                 oof_r1[va_idx] = self._predict_reg(m1, X1[va_idx])
 
-        # Assemble Round-2 dataset using OOF Round-1 ordering & exact sequentially accepted kept set
+        # Assemble Round-2 dataset using label-free R1 ordering/prior-kept set & GT marginal Hungarian ΔM
         offset = 0
         X2_blocks: list[np.ndarray] = []
         y2_list: list[float] = []
@@ -4211,31 +4246,23 @@ class WindowRanker2Round:
             m = len(wr["cands"])
             scores_w = oof_r1[offset:offset + m]
             offset += m
-            order = sorted(range(m), key=lambda idx: -float(scores_w[idx]))
+            order = sorted(range(m), key=lambda idx: (-float(scores_w[idx]), idx))
             cands_ord = [wr["cands"][idx] for idx in order]
             scores_ord = scores_w[order]
             for idx_ord, cand_ord in enumerate(cands_ord):
                 cand_ord["oof_r1"] = float(scores_ord[idx_ord])
             wr["_ord_cands"] = cands_ord
 
-            top_iz = float(cands_ord[0].get("win_mean_iz", cands_ord[0]["mean_in_zone"]))
-            X2_w = np.zeros((m, len(R2_FEATURE_NAMES)), dtype=np.float32)
-            kept_cands: list[dict[str, Any]] = []
-            acc_rows: list[np.ndarray] = []
-            cur_m = 0.0
+            X2_w, prior_kept_per_rank = _build_r2_features_and_prior_kept(cands_ord, scores_ord)
+            X2_blocks.append(X2_w)
             for rank, cand in enumerate(cands_ord):
-                X2_w[rank] = _compute_r2_row_against_kept(cand, rank, m, scores_ord, top_iz, kept_cands)
-                trial = np.vstack(acc_rows + [cand["f_vec"]])
-                new_m = _greedy_best_match_score(trial)
-                dm = max(0.0, new_m - cur_m)
+                prior_f = [cands_ord[p]["f_vec"] for p in prior_kept_per_rank[rank]]
+                base_m = _greedy_best_match_score(np.vstack(prior_f)) if prior_f else 0.0
+                new_m = _greedy_best_match_score(np.vstack(prior_f + [cand["f_vec"]]))
+                dm = max(0.0, new_m - base_m)
                 y2_list.append(dm)
                 g2_list.append(wr["well_id"])
                 cand["y_r2"] = dm
-                if dm >= self.accept_train_delta:
-                    acc_rows.append(cand["f_vec"])
-                    kept_cands.append(cand)
-                    cur_m = new_m
-            X2_blocks.append(X2_w)
 
         X2 = np.vstack(X2_blocks).astype(np.float32)
         y2 = np.asarray(y2_list, dtype=np.float32)
@@ -4293,21 +4320,20 @@ class WindowRanker2Round:
                 if self.r1_models
                 else np.ones(len(cands), dtype=np.float32)
             )
-            order = sorted(range(len(cands)), key=lambda idx: -float(r1_scores[idx]))
+            order = sorted(range(len(cands)), key=lambda idx: (-float(r1_scores[idx]), idx))
             cands_ord = [cands[idx] for idx in order]
             scores_ord = r1_scores[order]
-            top_iz = float(cands_ord[0].get("win_mean_iz", cands_ord[0]["mean_in_zone"]))
-            kept_cands: list[dict[str, Any]] = []
+            X2 = _build_r2_features_for_window(cands_ord, scores_ord)
+            r2_scores = (
+                np.mean([self._predict_reg(m, X2) for m in self.r2_models], axis=0)
+                if self.r2_models
+                else np.ones(len(cands_ord), dtype=np.float32)
+            )
             sel_pcs: list[list[np.ndarray]] = []
             sum_sel_r2 = 0.0
             est_gt = max(1.0, float(sum(1 for s in scores_ord if float(s) >= 0.45)))
-            m_c = len(cands_ord)
             for i_c, cand in enumerate(cands_ord):
-                if self.r2_models:
-                    x2_row = _compute_r2_row_against_kept(cand, i_c, m_c, scores_ord, top_iz, kept_cands)[None, :]
-                    sc2 = float(np.mean([float(self._predict_reg(m, x2_row)[0]) for m in self.r2_models]))
-                else:
-                    sc2 = 1.0
+                sc2 = float(r2_scores[i_c])
                 n_sel = len(sel_pcs)
                 if n_sel == 0:
                     ok = sc2 >= first_thr
@@ -4315,7 +4341,6 @@ class WindowRanker2Round:
                     hurdle = max(float(tau_win), float(alpha_pq) * (sum_sel_r2 / (est_gt + float(n_sel))))
                     ok = sc2 >= hurdle
                 if ok:
-                    kept_cands.append(cand)
                     sel_pcs.append(cand["parts"])
                     sum_sel_r2 += sc2
             if sel_pcs:
@@ -5168,7 +5193,7 @@ def _pack_oof_rank2_predictions(well_win_recs: list[dict[str, Any]], tau_first: 
     return out
 
 
-def _tune_ranker_oof(label: str, win_recs: list[dict[str, Any]], b11_used_df: pd.DataFrame, b11_wids: list[str], metric_mod: Any) -> tuple[WindowRanker2Round, tuple[float, float, float], float]:
+def _tune_ranker_oof(label: str, win_recs: list[dict[str, Any]], b11_used_df: pd.DataFrame, b11_wids: list[str], metric_mod: Any) -> tuple[WindowRanker2Round, tuple[float, float, float], float, dict[str, float]]:
     ranker = WindowRanker2Round(seed=SEED, accept_train_delta=0.38)
     oof_r2 = ranker.fit_oof(win_recs, n_splits=5)
     ranker.set_single_thread_inference()
@@ -5200,6 +5225,7 @@ def _tune_ranker_oof(label: str, win_recs: list[dict[str, Any]], b11_used_df: pd
     print(f"  [{label}] 12-grid OOF proxy ({time.perf_counter() - t_sw:.2f}s); verifying top-3 via official metric:", flush=True)
     best_cfg = (float(proxy_ranked[0][1]), float(proxy_ranked[0][2]), float(proxy_ranked[0][3]))
     best_pq = -1.0
+    best_pw_map: dict[str, float] = {}
     for prox_pq, tf, tw, apq in proxy_ranked[:3]:
         pred_map = _pack_oof_rank2_predictions(win_recs, tau_first=tf, tau_win=tw, alpha_pq=apq, target_wids=b11_wids)
         sub_w = pd.DataFrame({"id": b11_wids, "curves": [pred_map[w] for w in b11_wids]})
@@ -5208,8 +5234,9 @@ def _tune_ranker_oof(label: str, win_recs: list[dict[str, Any]], b11_used_df: pd
         print(f"    (tf={tf:.2f}, tw={tw:.2f}, apq={apq:.2f}) -> proxy={prox_pq:.4f} | metric PQ={pq_w:.4f}", flush=True)
         if pq_w > best_pq:
             best_pq, best_cfg = pq_w, (float(tf), float(tw), float(apq))
+            best_pw_map = {w: float(det_w[w][0]) for w in b11_wids if det_w.get(w) is not None}
     print(f"  [{label}] Selected {best_cfg} on b11 OOF (PQ={best_pq:.4f})", flush=True)
-    return ranker, best_cfg, best_pq
+    return ranker, best_cfg, best_pq, best_pw_map
 
 
 _P4B_EVAL_CTX: dict[str, Any] = {}
@@ -5630,21 +5657,28 @@ def run_phase4b(
     sub_mcf_oof = pd.DataFrame({"id": b11_wids, "curves": [mcf_k2_preds.get(w, "[]") for w in b11_wids]})
     det_mcf_oof = metric.score_per_well(b11_used_df, sub_mcf_oof, "id", details=True, n_jobs=min(16, os.cpu_count() or 1))
     pq_mcf_k2_oof = float(np.mean([v[0] for v in det_mcf_oof.values() if v is not None])) if det_mcf_oof else 0.0
+    pw_mcf_oof = {w: float(det_mcf_oof[w][0]) for w in b11_wids if det_mcf_oof.get(w) is not None}
     print(f"  [MCF_k2] Full b11 OOF (n={len(b11_wids)}): metric PQ={pq_mcf_k2_oof:.4f}", flush=True)
     del mcf_k2_preds, sub_mcf_oof, det_mcf_oof
 
-    ranker_c10, c10_cfg, pq_c10_oof = _tune_ranker_oof("C10_Rank2R", wr_c10, b11_used_df, b11_wids, metric)
+    ranker_c10, c10_cfg, pq_c10_oof, pw_c10_oof = _tune_ranker_oof("C10_Rank2R", wr_c10, b11_used_df, b11_wids, metric)
     del wr_c10
     gc.collect()
 
-    ranker_dual, dual_cfg, pq_dual_oof = _tune_ranker_oof("Dual_Rank2R", wr_dual, b11_used_df, b11_wids, metric)
+    ranker_dual, dual_cfg, pq_dual_oof, pw_dual_oof = _tune_ranker_oof("Dual_Rank2R", wr_dual, b11_used_df, b11_wids, metric)
     del wr_dual
     gc.collect()
 
-    ranker_union, union_cfg, pq_union_oof = _tune_ranker_oof("Union_Rank2R", wr_union, b11_used_df, b11_wids, metric)
+    ranker_union, union_cfg, pq_union_oof, pw_union_oof = _tune_ranker_oof("Union_Rank2R", wr_union, b11_used_df, b11_wids, metric)
     del wr_union
     gc.collect()
 
+    oof_pw_by_stage = {
+        "P4B_2_mcf_k2": pw_mcf_oof,
+        "P4B_3_c10_rank2r": pw_c10_oof,
+        "P4B_4_c4b_dual_rank2r": pw_dual_oof,
+        "P4B_5_full_union_rank2r": pw_union_oof,
+    }
     oof_pqs_map = {
         "P4B_2_mcf_k2": pq_mcf_k2_oof,
         "P4B_3_c10_rank2r": pq_c10_oof,
@@ -5655,10 +5689,46 @@ def run_phase4b(
         "dual_rank2r": pq_dual_oof,
         "union_rank2r": pq_union_oof,
     }
-    best_b11_oof_stage = max(
-        ("P4B_5_full_union_rank2r", "P4B_4_c4b_dual_rank2r", "P4B_3_c10_rank2r", "P4B_2_mcf_k2"),
-        key=lambda sk: float(oof_pqs_map[sk]),
+    best_raw_oof_stage = max(
+        CAND_SIMPLICITY_ORDER,
+        key=lambda sk: (round(float(oof_pqs_map[sk]), 6), -CAND_SIMPLICITY_ORDER.index(sk)),
     )
+    rng_oof = np.random.default_rng(SEED)
+    best_pw = oof_pw_by_stage[best_raw_oof_stage]
+
+    def _b11_marg_se(pw_map: dict[str, float]) -> float:
+        vals = np.array([pw_map[w] for w in b11_wids if w in pw_map], dtype=np.float64)
+        if len(vals) < 2:
+            return 0.0
+        bm = vals[rng_oof.integers(0, len(vals), size=(10_000, len(vals)))].mean(axis=1)
+        return float(bm.std(ddof=1))
+
+    best_marg_se = _b11_marg_se(best_pw)
+    b11_oof_stats: dict[str, dict[str, Any]] = {}
+    for comp_rank, sk in enumerate(CAND_SIMPLICITY_ORDER, start=1):
+        pw_sk = oof_pw_by_stage[sk]
+        m_se = _b11_marg_se(pw_sk)
+        keys = [w for w in b11_wids if w in best_pw and w in pw_sk]
+        if len(keys) >= 2:
+            diffs = np.array([best_pw[w] - pw_sk[w] for w in keys], dtype=np.float64)
+            diff_best = float(diffs.mean())
+            bd = diffs[rng_oof.integers(0, len(keys), size=(10_000, len(keys)))].mean(axis=1)
+            p_se = float(bd.std(ddof=1))
+        else:
+            diff_best, p_se = 0.0, 0.0
+        within_paired = True if sk == best_raw_oof_stage else bool(diff_best <= max(1e-9, p_se))
+        within_marg = True if sk == best_raw_oof_stage else bool(diff_best <= max(1e-9, best_marg_se))
+        b11_oof_stats[sk] = {
+            "complexity_rank": comp_rank,
+            "pq": float(oof_pqs_map[sk]),
+            "marginal_se": m_se,
+            "diff_to_best": diff_best,
+            "paired_se_vs_best": p_se,
+            "within_1se_paired": within_paired,
+            "within_1se_marginal": within_marg,
+        }
+    selected_1se_stage = next((sk for sk in CAND_SIMPLICITY_ORDER if b11_oof_stats[sk]["within_1se_paired"]), best_raw_oof_stage)
+    best_b11_oof_stage = selected_1se_stage
     repro_meta = _collect_repro_metadata()
 
     models_pkl_path = out_p / "phase4b_trained_models.pkl"
@@ -5678,6 +5748,9 @@ def run_phase4b(
         "r2_feature_names": R2_FEATURE_NAMES,
         "edge_oof_auc": oof_auc,
         "oof_pqs": oof_pqs_map,
+        "b11_oof_stats": b11_oof_stats,
+        "best_raw_oof_stage": best_raw_oof_stage,
+        "selected_1se_stage": selected_1se_stage,
         "best_b11_oof_stage": best_b11_oof_stage,
         "repro": repro_meta,
         "n_b11_train": len(b11_used_df),
@@ -5743,6 +5816,9 @@ def run_phase4b(
         "edge_oof_auc": oof_auc,
         "tau_edge_oof": best_tau_edge,
         "oof_pqs": oof_pqs_map,
+        "b11_oof_stats": b11_oof_stats,
+        "best_raw_oof_stage": best_raw_oof_stage,
+        "selected_1se_stage": selected_1se_stage,
         "best_b11_oof_stage": best_b11_oof_stage,
         "repro": repro_meta,
         "cfgs": {"c10": c10_cfg, "dual": dual_cfg, "union": union_cfg},
@@ -5753,13 +5829,26 @@ def run_phase4b(
         print(s, flush=True)
         lines.append(s)
 
+    emit("=== PRE-REGISTERED SELECTION & DECISION RULES (2026-12-05, see DECISION_RULES.md) ===")
+    emit("  - Selection: simplest stage in CAND_SIMPLICITY_ORDER within 1 paired SE of best on b11 OOF.")
+    emit("  - Gate vs D4 (P4B_1_d4_ens_ref) on b12-dev280: >= +0.010 & P>0.95 -> 4b backbone (no new backbone);")
+    emit("    +0.003..+0.010 & P>0.95 -> 4b + isolated v1 count head; < +0.003 or P<=0.95 -> keep D4 (+ 4b diversity);")
+    emit("    Override: if jump_win_mean_pq < no_jump_win_mean_pq - 0.05 -> CPU jump-crossing fix first.")
     emit(
-        f"=== PHASE 4B-1 (`b11` n={len(b11_used_df)} OOF GBDT={lgb_backend} + MCF={mcf_backend}) | "
+        f"\n=== PHASE 4B-1 (`b11` n={len(b11_used_df)} OOF GBDT={lgb_backend} + MCF={mcf_backend}) | "
         f"git={repro_meta['git_commit'][:12]} | v1={v1_sha[:8]} v2={v2_sha[:8]} | edge_auc={oof_auc:.4f} | "
-        f"tau_edge={best_tau_edge:.2f} | MCF_k2={pq_mcf_k2_oof:.4f} | C10={c10_cfg}(oof={pq_c10_oof:.4f}) | "
-        f"Dual={dual_cfg}(oof={pq_dual_oof:.4f}) | Union={union_cfg}(oof={pq_union_oof:.4f}) | "
-        f"best_b11_oof={best_b11_oof_stage} ==="
+        f"tau_edge={best_tau_edge:.2f} | best_raw_b11={best_raw_oof_stage} | 1SE_selected={selected_1se_stage} ==="
     )
+    emit("b11_oof_stage            | rank | b11_oof_pq | marg_se | diff_to_best | paired_se_best | within_1se_paired | selected")
+    emit("-" * 114)
+    for sk in CAND_SIMPLICITY_ORDER:
+        st_b = b11_oof_stats[sk]
+        mark = "YES" if sk == selected_1se_stage else ""
+        emit(
+            f"{sk:24s} | {st_b['complexity_rank']:4d} | {st_b['pq']:10.4f} | {st_b['marginal_se']:7.4f} | "
+            f"{st_b['diff_to_best']:12.4f} | {st_b['paired_se_vs_best']:14.4f} | "
+            f"{str(st_b['within_1se_paired']):17s} | {mark}"
+        )
     for coh_name, coh_tag, wids_c in cohorts:
         if not wids_c:
             continue

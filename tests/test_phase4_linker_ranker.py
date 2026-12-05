@@ -417,3 +417,81 @@ def test_k2_clone_vs_spurious_duplicate_features_and_selection():
     assert len(parsed) == 3
     pq = float(score_well(_parse_curves(gt_json, ValueError, "gt"), parsed, _parse_zone(zone_json)))
     assert pq > 0.92
+
+
+def test_r2_features_invariant_to_random_gt_labels():
+    """Verify Round-2 features in training are 100% invariant when GT curves or F-scores are randomized."""
+    H, W = 520, 440
+    ys = np.linspace(30.0, 420.0, 391)
+    c1_pts = np.column_stack([120.0 + 30.0 * np.sin((ys - 30.0) / 80.0), ys])
+    c2_pts = np.column_stack([240.0 - 25.0 * np.cos((ys - 30.0) / 70.0), ys])
+    c3_pts = np.column_stack([np.full(len(ys), 360.0), ys])
+
+    tmp = np.zeros((H, W), dtype=np.uint8)
+    for arr in (c1_pts, c2_pts, c3_pts):
+        _draw_poly(tmp, arr, val=255, thick=2)
+    fg = tmp > 0
+    img = np.full((H, W, 3), 255, dtype=np.uint8)
+    _draw_poly(img[:, :, 0], c1_pts, val=30, thick=2)
+    _draw_poly(img[:, :, 2], c2_pts, val=30, thick=2)
+    _draw_poly(img[:, :, 1], c3_pts, val=30, thick=2)
+
+    prob_u8 = np.where(fg, 220, 0).astype(np.uint8)
+    iz_u8 = np.full((H, W), 240, dtype=np.uint8)
+    m2_u8 = np.full((H, W), 15, dtype=np.uint8)
+    graph = extract_atomic_reeb_graph(
+        fg, image=img, prob_u8=prob_u8, ens_prob_u8=prob_u8, in_zone_u8=iz_u8, mult2_u8=m2_u8, min_arc_len=15.0
+    )
+    cand_edges, _ = enumerate_candidate_edges(graph, image=img, prob_u8=prob_u8)
+    gt_real = [c1_pts.tolist(), c2_pts.tolist(), c3_pts.tolist()]
+    labels = label_candidate_edges_gt(graph, cand_edges, [np.asarray(g) for g in gt_real])
+    ep = np.where(labels > 0, 0.95, 0.02).astype(np.float32)
+    tracks = solve_dag_mcf_tracks(graph, cand_edges, ep, tau_edge=0.45, enable_k2=True, backend="ortools", min_track_len=80.0)
+    dup0 = dict(tracks[0])
+    dup0["mean_conf"] = 0.70
+    tracks_all = tracks + [dup0]
+    zone_json = [[0.0, 0.0, float(W), float(H)]]
+
+    rng = np.random.default_rng(123)
+    win_recs_real = []
+    win_recs_rand_gt = []
+    win_recs_scrambled = []
+    win_recs_no_gt = []
+
+    for wi in range(6):
+        wid = f"w_{wi}"
+        _, _, r_real = build_window_training_data_for_well(tracks_all, W, gt_real, zone_json, wid)
+        rand_curves = [
+            np.column_stack([np.clip(rng.uniform(40.0, 400.0) + 15.0 * np.sin(ys / 50.0), 5.0, W - 5.0), ys]).tolist()
+            for _ in range(int(rng.integers(1, 5)))
+        ]
+        _, _, r_rand = build_window_training_data_for_well(tracks_all, W, rand_curves, zone_json, wid)
+        win_recs_real.extend(r_real)
+        win_recs_rand_gt.extend(r_rand)
+
+        for wr in r_real:
+            wr_scr = {"well_id": wr["well_id"], "k": wr["k"], "n_gt": int(rng.integers(1, 8)), "cands": []}
+            wr_nogt = {"well_id": wr["well_id"], "k": wr["k"], "n_gt": 0, "cands": []}
+            for c in wr["cands"]:
+                c_s = dict(c)
+                c_s["f_vec"] = rng.uniform(0.0, 1.0, size=len(c["f_vec"])).astype(np.float64)
+                c_s["y_r1"] = float(rng.uniform(0.0, 1.0))
+                wr_scr["cands"].append(c_s)
+
+                c_n = {kk: vv for kk, vv in c.items() if kk not in ("f_vec", "y_r1")}
+                wr_nogt["cands"].append(c_n)
+            win_recs_scrambled.append(wr_scr)
+            win_recs_no_gt.append(wr_nogt)
+
+    n_total = sum(len(wr["cands"]) for wr in win_recs_real)
+    oof_r1 = rng.uniform(0.10, 0.98, size=n_total).astype(np.float32)
+
+    X2_real = WindowRanker2Round.build_r2_features_from_r1_oof(win_recs_real, oof_r1)
+    X2_rand_gt = WindowRanker2Round.build_r2_features_from_r1_oof(win_recs_rand_gt, oof_r1)
+    X2_scrambled = WindowRanker2Round.build_r2_features_from_r1_oof(win_recs_scrambled, oof_r1)
+    X2_no_gt = WindowRanker2Round.build_r2_features_from_r1_oof(win_recs_no_gt, oof_r1)
+
+    assert X2_real.shape == (n_total, len(R2_FEATURE_NAMES))
+    assert np.array_equal(X2_real, X2_rand_gt)
+    assert np.array_equal(X2_real, X2_scrambled)
+    assert np.array_equal(X2_real, X2_no_gt)

@@ -36,11 +36,12 @@ RESULTS_DATASET_ID = "adamppal/rogii-phase4b-results"
 
 TEST_META_NAMES = {"metric.py", "metric_native.rs", "sample_submission.csv", "AGENTS.md"}
 CAND_SUB_STAGES = (
-    "P4B_5_full_union_rank2r",
-    "P4B_4_c4b_dual_rank2r",
-    "P4B_3_c10_rank2r",
     "P4B_2_mcf_k2",
+    "P4B_3_c10_rank2r",
+    "P4B_4_c4b_dual_rank2r",
+    "P4B_5_full_union_rank2r",
 )
+CAND_SIMPLICITY_ORDER = CAND_SUB_STAGES
 
 
 def should_extract_train_b11_b12_member(member_name: str) -> bool:
@@ -284,7 +285,7 @@ def _upload_small_reports_to_kaggle() -> None:
 
 
 def select_winning_p4b_stage(summary: dict, enforce_gates: bool = True) -> dict:
-    """Select candidate strictly on `b11` OOF and gate submission on paired bootstrap vs `D4` (`P4B_1_d4_ens_ref`)."""
+    """Select simplest candidate within 1 SE on `b11` OOF and gate submission vs `D4` (`>= +0.0030 & P > 0.95`)."""
     dev280 = summary["cohorts"]["dev280"]
     d2_pq = float(dev280["P4B_0_d2_c10_ref"]["pq"])
     d4_pq = float(dev280["P4B_1_d4_ens_ref"]["pq"])
@@ -293,19 +294,25 @@ def select_winning_p4b_stage(summary: dict, enforce_gates: bool = True) -> dict:
         assert 0.7150 <= d4_pq <= 0.7450, f"P4B_1_d4_ens_ref drifted out of [0.7150, 0.7450]: {d4_pq:.4f}"
 
     oof_pqs = summary.get("oof_pqs", {})
-    has_oof = any(sk in oof_pqs for sk in CAND_SUB_STAGES)
-    if has_oof:
+    sel_1se = summary.get("selected_1se_stage")
+    has_oof = any(sk in oof_pqs for sk in CAND_SIMPLICITY_ORDER)
+    if sel_1se in CAND_SIMPLICITY_ORDER:
+        best_stage = str(sel_1se)
+        selected_by = "b11_oof_1se_parsimony"
+    elif has_oof:
         best_stage = max(
-            CAND_SUB_STAGES,
-            key=lambda sk: (round(float(oof_pqs.get(sk, -1.0)), 6), round(float(dev280[sk]["pq"]), 6), -round(float(dev280[sk]["spur"]), 6)),
+            CAND_SIMPLICITY_ORDER,
+            key=lambda sk: (round(float(oof_pqs.get(sk, -1.0)), 6), -CAND_SIMPLICITY_ORDER.index(sk)),
         )
+        selected_by = "b11_oof_pq"
     else:
         best_stage = max(
-            CAND_SUB_STAGES,
-            key=lambda sk: (round(float(dev280[sk]["pq"]), 6), -round(float(dev280[sk]["spur"]), 6)),
+            CAND_SIMPLICITY_ORDER,
+            key=lambda sk: (round(float(dev280[sk]["pq"]), 6), -CAND_SIMPLICITY_ORDER.index(sk)),
         )
+        selected_by = "dev280_fallback"
     dev280_max_stage = max(
-        CAND_SUB_STAGES,
+        CAND_SIMPLICITY_ORDER,
         key=lambda sk: (round(float(dev280[sk]["pq"]), 6), -round(float(dev280[sk]["spur"]), 6)),
     )
     best_pq = float(dev280[best_stage]["pq"])
@@ -320,10 +327,10 @@ def select_winning_p4b_stage(summary: dict, enforce_gates: bool = True) -> dict:
         p_d4 = 0.0
         se_d4 = 0.0
         ci_d4 = [delta_d4, delta_d4]
-    should_submit = (not enforce_gates) or (delta_d4 >= 0.0020 and p_d4 > 0.95)
+    should_submit = (not enforce_gates) or (delta_d4 >= 0.0030 and p_d4 > 0.95)
     return {
         "best_stage": best_stage,
-        "selected_by": "b11_oof_pq" if has_oof else "dev280_fallback",
+        "selected_by": selected_by,
         "b11_oof_pq": float(oof_pqs.get(best_stage, -1.0)),
         "dev280_max_stage": dev280_max_stage,
         "nested_pq": best_pq,
@@ -493,7 +500,7 @@ def stage_run_all(force_eval: bool = False, force_sub: bool = False, auto_submit
     if not win["should_submit"]:
         print(
             f"Winning stage {win['best_stage']} did not clear D4 bootstrap gate "
-            f"(delta_vs_d4={win['delta_vs_d4']:+.4f} < +0.0020 or P={win['p_vs_d4']:.4f} <= 0.95). Stopping.",
+            f"(delta_vs_d4={win['delta_vs_d4']:+.4f} < +0.0030 or P={win['p_vs_d4']:.4f} <= 0.95). Stopping.",
             flush=True,
         )
         _upload_small_reports_to_kaggle()
