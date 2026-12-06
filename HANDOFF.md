@@ -13,13 +13,17 @@
 
 ---
 
-## 2. Vývoj skóre & Klíčová zjištění (k `2026-12-04 20:10 CET`)
+## 2. Vývoj skóre & Klíčová zjištění (k `2026-12-06 18:45 CET`)
 - **`Phase 0`:** `0.5802` Public LB (`resnet34d` baseline).
 - **`Phase 2a`:** `0.7040` Public LB (`v1 resnet34d` full `b01..b10` EMA + `tracker_v2` `S5`, `b12-oof = 0.7030`).
 - **`Phase 3d`:** **`0.7146` Live Public LB** (`SubmissionStatus.COMPLETE`, `2026-12-03 22:01:40 UTC`, `+0.0106` nad Phase 2a) z `D2_v2_c10_c4b` (`v2 convnext_tiny` 10-ch `center_10` `@0.68`, `thr=(0.60, 0.36)`, `[b12-dev280-nested] = 0.7313`, `pairs/w=3.27`, `missed/w=1.27`, `spur/w=1.62`).
-  - *CV->LB lekce:* `D2` (`v2_c10` samotný) spadl na `dev280` o `-0.0234` při posunu prahu `@0.68 -> @0.74` (`0.7313 -> 0.7079`), kdežto mix `D4_ens_mix_c4b` (`1x v1 + 1x v2`) držel stabilně `0.7300` (`spur/w=1.47`). Heuristický `S5` navíc nechává `spur/w ~ 1.5–1.6` a neumí duplikovat sdílené kmeny (`k=2`).
 - **`Phase 4a.2` (`PNG` validace, `adamppal/rogii-phase4a-b11-lgbm-mcf-png` v4):**
-  - **`P4_4_union_rank2r`** (`5`-fold `b11` OOF `LightGBM EdgeLinkerGBDT` [`AUC=0.9359`] + kalibrovaný `HiGHS SimpleMinCostFlow k=2` + `Union(MCF_k2, S5)` 2-Round `LightGBM` Window Ranker) dosáhl **`0.8750`** na `dev60` (`+0.0243` vs `S5`, `P=1.0000`) a **`0.8835`** na `unseen150` (`+0.0193` vs `S5`, `P=1.0000`; `+0.0072` / `+0.0041` nad `S5_Rank2R` při `P=0.9891` / `0.9787`; `spur/w` sraženo `4x` z `0.95/0.81` na **`0.20/0.20`**).
+  - **`P4_4_union_rank2r`** (`5`-fold `b11` OOF `LightGBM EdgeLinkerGBDT` [`AUC=0.9359`] + kalibrovaný `HiGHS SimpleMinCostFlow k=2` + `Union(MCF_k2, S5)` 2-Round `LightGBM` Window Ranker) dosáhl **`0.8750`** na `dev60` (`+0.0243` vs `S5`, `P=1.0000`) a **`0.8835`** na `unseen150` (`+0.0193` vs `S5`, `P=1.0000`; `spur/w` sraženo `4x` na **`0.20/0.20`**).
+- **`Phase 4b-1` (`prob2x` `b11` OOF `n=180` -> `[b12-dev280-nested]` `n=280`, Colab `G4`):**
+  - **`b11` OOF (`EdgeLinker ROC-AUC=0.9337`, `tau_edge=0.35`):** `P4B_2_mcf_k2=0.5926`, `P4B_3_c10_rank2r=0.8021`, **`P4B_4_c4b_dual_rank2r=0.8215`** (`1-SE` selected), **`P4B_5_full_union_rank2r=0.8235`**.
+  - **`[b12-dev280-nested]`:** `P4B_1_d4_ens_ref=0.7304` -> `P4B_3_c10_rank2r=0.7738` (`+0.0434`, `spur/w=0.43`) -> **`P4B_4_c4b_dual_rank2r=0.7909`** (**`+0.0605` vs `D4`**, `P=1.0000`, `pairs/w=3.35`, `missed/w=1.20`, `spur/w=0.43`) -> **`P4B_5_full_union_rank2r=0.7960`** (**`+0.0657` vs `D4`**, `P=1.0000`, `pairs/w=3.60`, `missed/w=0.95`, `spur/w=0.62`; `fresh200=0.7986`).
+  - **Jump-window diagnostika:** `jump_override=False` (`gap=+0.0250 < 0.05`, `jump_GT_recall=82.7%`). **`Branch A`** (`>= +0.0100 & P > 0.95`), `submit_gate_passed=True`.
+  - **Záloha:** Všechny 4 výstupy (`phase4b_dev280_summary.json`, `phase4b_dev280_report.txt`, `WINNING_STAGE_SELECTION.json`, `phase4b_trained_models.pkl`) jsou zazálohovány v privátním Kaggle datasetu `adamppal/rogii-phase4b-results`. Step 2/2 (`1,000` testovacích vrtů -> Public LB) čeká na spuštění v Safari / na `RTX A6000` / na `Kaggle 2x T4`.
 
 ---
 

@@ -28,6 +28,7 @@ Tags follow `SOLAR_KNOWHOW.md`:
 | 2026-12-03 | Phase 3d `D2_v2_c10_c4b` Public LB Submission | `scripts/kaggle_sub_phase3d_v1v2_c4b.py` | `Public LB` (`1,000` test wells) | `submission.csv.zip` / `curve_pq` | **`0.7146`** | **`+0.0106` vs `0.7040`** (`SubmissionStatus.COMPLETE` `22:01 UTC`, L4 resume); `-0.0167` vs `0.7313` CV reflects single-head `conf=0.68` edge sensitivity (`0.7313 -> 0.7079 @0.74`) |
 | 2026-12-03 | Phase 4a v2 PNG (`P4_3_mcf_k2_rank2r` / `P4_0_s5_ref`) | `scripts/kaggle_phase4a_b11_lgbm_mcf_png.py` | `dev60` `[b12-oracle]` / `unseen150` `[b12-oracle-unseen150]` | `train_curves_b12.csv` / `curve_pq` | `0.8470` / `0.8466` | `b11` (`n=160`) 5-fold OOF `LightGBM` (`AUC=0.9517`); `k=2` dup `+0.0146`/`+0.0060` (`P=1.0`); 2R Ranker `+0.0522`/`+0.0473` (`P=1.0`, `spur/w->0.18`); found MCF break-even offset bug |
 | 2026-12-04 | Phase 4a.2 PNG (`P4_4_union_rank2r` / `P4_3_s5_rank2r`) | `scripts/kaggle_phase4a_b11_lgbm_mcf_png.py` | `dev60` `[b12-oracle]` / `unseen150` `[b12-oracle-unseen150]` | `train_curves_b12.csv` / `curve_pq` | **`0.8750`** / **`0.8835`** | `Union(MCF_k2, S5) + 2R Ranker` **`+0.0243` / `+0.0193`** vs `S5` (`P=1.0000`) & **`+0.0072` (`P=0.9891`) / `+0.0041` (`P=0.9787`)** vs `P4_3_s5_rank2r` (`0.8678` / `0.8795`) |
+| 2026-12-06 | Phase 4b-1 `prob2x` (`P4B_4_dual` `1-SE` / `P4B_5_union`) | `scripts/kaggle_phase4b_b11_dev280.py` | `dev280` `[b12-dev280-nested]` | `train_curves_b12.csv` / `curve_pq` | **`0.7909`** / **`0.7960`** | **`+0.0605` / `+0.0657` vs `D4` (`0.7304`, `P=1.0000`)**; `Union vs Dual +0.0051 (P=1.0000)`, `spur/w 1.47->0.43`, `missed/w 1.36->0.95` (`fresh200=0.7986`) |
 
 
 ## Real `[b12-oracle]` Day 1-2 Audit (`n=60` wells of `415`, `train_curves_b12.csv`)
@@ -597,6 +598,62 @@ Run: `adamppal/rogii-phase4a-b11-lgbm-mcf-png` v4 (`87.0 min`, Kaggle CPU, `0 GP
   - `dev60` `[b12-oracle]`: `0.8678 -> 0.8750`, **`delta = +0.0072`** (`SE=0.0032`, `CI=[+0.0011, +0.0136]`, **`P = 0.9891`**, `pairs/w: 3.16 -> 3.21`).
   - `unseen150` `[b12-oracle-unseen150]`: `0.8795 -> 0.8835`, **`delta = +0.0041`** (`SE=0.0020`, `CI=[+0.0001, +0.0080]`, **`P = 0.9787`**, `pairs/w: 3.23 -> 3.32`).
   - Clears keep threshold (`>= +0.0020 & P > 0.95`) on BOTH splits cleanly, cutting `spur/w` from `0.95 / 0.81` (`S5`) down to **`0.20 / 0.20`** while `Union` (`MCF_k2 + S5`) recovers `pairs/w` (`+0.05..+0.09` over `S5_Rank2R`) ready for **Phase 4b** on `prob2x` (`v2` 10-channel + `v1`)!
+
+
+## Phase 4b — `v2` 10-Ch + `v1` `prob2x` Linker/MCF(`k=2`)/2R-Ranker (`git=a68db97cb005`)
+
+Run: Google Colab `G4` (`NVIDIA RTX PRO 6000 Blackwell`, `95.0 GB VRAM`, `176.9 GiB RAM`), `n_b11_train=180` 5-fold well-grouped `GroupKFold`, `gbdt_backend=lightgbm`, `mcf_backend=scipy.HiGHS`, `edge_oof_auc=0.9337`, `tau_edge=0.35`, `holdout135` strictly locked/untouched, unmodified `metric.py` compiled with `libmetric_native.so`, `10,000x` paired bootstrap, `seed=2026`. Sources: [phase4b_dev280_report.txt](file:///Users/adampipal/rogii/work/colab_phase4b_results/phase4b_dev280_report.txt), [phase4b_dev280_summary.json](file:///Users/adampipal/rogii/work/colab_phase4b_results/phase4b_dev280_summary.json).
+
+- **Selected stage (`1-SE` on `b11` OOF):** `P4B_4_c4b_dual_rank2r` | `dev280` `[b12-dev280-nested]`: **`0.7909`** | `delta_vs_d4`: **`+0.0605`** (`P=1.0000`)
+- **Orthogonal `Union` vs `Dual` (`P4B_5_full_union_rank2r vs P4B_4_c4b_dual_rank2r`):**
+  - `dev280` `[b12-dev280-nested]`: `0.7909 -> 0.7960`, **`delta = +0.0051`** (`SE=0.0013`, `CI=[+0.0026, +0.0076]`, **`P = 1.0000`**)
+  - `seen80` `[b12-seen80-nested]`: `0.7806 -> 0.7895`, **`delta = +0.0089`** (`SE=0.0026`, `CI=[+0.0040, +0.0143]`, **`P = 1.0000`**)
+  - `fresh200` `[b12-fresh200-nested]`: `0.7950 -> 0.7986`, **`delta = +0.0036`** (`SE=0.0014`, `CI=[+0.0008, +0.0064]`, **`P = 0.9945`**)
+- **Decision rule outcome:** `Branch A` | `submit_gate_passed=True` | `jump_override=False`
+
+### `b11` OOF `1-SE` Selection (`train_curves_b11.csv` / `curve_pq`)
+| Stage | Rank | `b11_oof_pq` | `marg_se` | `diff_to_best` | `paired_se_vs_best` | `within_1se_paired` | Selected |
+|---|---:|---:|---:|---:|---:|---|---|
+| `P4B_2_mcf_k2` | `1` | `0.5926` | `0.0223` | `+0.2309` | `0.0134` | `False` |  |
+| `P4B_3_c10_rank2r` | `2` | `0.8021` | `0.0152` | `+0.0215` | `0.0038` | `False` |  |
+| `P4B_4_c4b_dual_rank2r` | `3` | `0.8215` | `0.0139` | `+0.0021` | `0.0021` | `True` | YES |
+| `P4B_5_full_union_rank2r` | `4` | `0.8235` | `0.0135` | `+0.0000` | `0.0000` | `True` |  |
+
+### Cohort `dev280` ([b12-dev280-nested], `train_curves_b12.csv` / `curve_pq`)
+| Stage | Tag | Source & Key | `curve_pq` | SE / 95% CI | `pairs/w` | `missed/w` | `spur/w` | Delta vs `D4` (`P`) |
+|---|---|---|---:|---|---:|---:|---:|---|
+| `P4B_0_d2_c10_ref` | `[b12-dev280-nested]` | `train_curves_b12.csv` / `curve_pq` | `0.7310` | `0.0146` `[0.7016, 0.7589]` | `3.27` | `1.28` | `1.61` | `+0.0006` (`P=0.5836`) |
+| `P4B_1_d4_ens_ref` | `[b12-dev280-nested]` | `train_curves_b12.csv` / `curve_pq` | `0.7304` | `0.0144` `[0.7018, 0.7582]` | `3.18` | `1.36` | `1.47` | ref |
+| `P4B_2_mcf_k2` | `[b12-dev280-nested]` | `train_curves_b12.csv` / `curve_pq` | `0.5388` | `0.0179` `[0.5038, 0.5740]` | `2.92` | `1.63` | `10.32` | `-0.1916` (`P=0.0000`) |
+| `P4B_3_c10_rank2r` | `[b12-dev280-nested]` | `train_curves_b12.csv` / `curve_pq` | `0.7738` | `0.0129` `[0.7483, 0.7988]` | `3.14` | `1.40` | `0.43` | `+0.0434` (`P=1.0000`) |
+| `P4B_4_c4b_dual_rank2r` | `[b12-dev280-nested]` | `train_curves_b12.csv` / `curve_pq` | `0.7909` | `0.0125` `[0.7663, 0.8158]` | `3.35` | `1.20` | `0.43` | `+0.0605` (`P=1.0000`) |
+| `P4B_5_full_union_rank2r` | `[b12-dev280-nested]` | `train_curves_b12.csv` / `curve_pq` | `0.7960` | `0.0121` `[0.7715, 0.8195]` | `3.60` | `0.95` | `0.62` | `+0.0657` (`P=1.0000`) |
+
+### Cohort `seen80` ([b12-seen80-nested], `train_curves_b12.csv` / `curve_pq`)
+| Stage | Tag | Source & Key | `curve_pq` | SE / 95% CI | `pairs/w` | `missed/w` | `spur/w` | Delta vs `D4` (`P`) |
+|---|---|---|---:|---|---:|---:|---:|---|
+| `P4B_0_d2_c10_ref` | `[b12-seen80-nested]` | `train_curves_b12.csv` / `curve_pq` | `0.7092` | `0.0254` `[0.6594, 0.7579]` | `3.49` | `1.52` | `1.74` | `+0.0014` (`P=0.6122`) |
+| `P4B_1_d4_ens_ref` | `[b12-seen80-nested]` | `train_curves_b12.csv` / `curve_pq` | `0.7078` | `0.0253` `[0.6574, 0.7577]` | `3.39` | `1.63` | `1.63` | ref |
+| `P4B_2_mcf_k2` | `[b12-seen80-nested]` | `train_curves_b12.csv` / `curve_pq` | `0.5238` | `0.0327` `[0.4599, 0.5884]` | `3.20` | `1.81` | `10.37` | `-0.1841` (`P=0.0000`) |
+| `P4B_3_c10_rank2r` | `[b12-seen80-nested]` | `train_curves_b12.csv` / `curve_pq` | `0.7571` | `0.0238` `[0.7099, 0.8029]` | `3.32` | `1.69` | `0.41` | `+0.0493` (`P=1.0000`) |
+| `P4B_4_c4b_dual_rank2r` | `[b12-seen80-nested]` | `train_curves_b12.csv` / `curve_pq` | `0.7806` | `0.0225` `[0.7353, 0.8226]` | `3.58` | `1.43` | `0.42` | `+0.0728` (`P=1.0000`) |
+| `P4B_5_full_union_rank2r` | `[b12-seen80-nested]` | `train_curves_b12.csv` / `curve_pq` | `0.7895` | `0.0216` `[0.7463, 0.8302]` | `3.92` | `1.09` | `0.63` | `+0.0817` (`P=1.0000`) |
+
+### Cohort `fresh200` ([b12-fresh200-nested], `train_curves_b12.csv` / `curve_pq`)
+| Stage | Tag | Source & Key | `curve_pq` | SE / 95% CI | `pairs/w` | `missed/w` | `spur/w` | Delta vs `D4` (`P`) |
+|---|---|---|---:|---|---:|---:|---:|---|
+| `P4B_0_d2_c10_ref` | `[b12-fresh200-nested]` | `train_curves_b12.csv` / `curve_pq` | `0.7397` | `0.0174` `[0.7051, 0.7736]` | `3.19` | `1.18` | `1.56` | `+0.0003` (`P=0.5341`) |
+| `P4B_1_d4_ens_ref` | `[b12-fresh200-nested]` | `train_curves_b12.csv` / `curve_pq` | `0.7394` | `0.0173` `[0.7046, 0.7724]` | `3.10` | `1.26` | `1.40` | ref |
+| `P4B_2_mcf_k2` | `[b12-fresh200-nested]` | `train_curves_b12.csv` / `curve_pq` | `0.5448` | `0.0217` `[0.5013, 0.5869]` | `2.81` | `1.55` | `10.30` | `-0.1946` (`P=0.0000`) |
+| `P4B_3_c10_rank2r` | `[b12-fresh200-nested]` | `train_curves_b12.csv` / `curve_pq` | `0.7805` | `0.0158` `[0.7484, 0.8100]` | `3.07` | `1.29` | `0.44` | `+0.0411` (`P=1.0000`) |
+| `P4B_4_c4b_dual_rank2r` | `[b12-fresh200-nested]` | `train_curves_b12.csv` / `curve_pq` | `0.7950` | `0.0148` `[0.7653, 0.8231]` | `3.25` | `1.11` | `0.44` | `+0.0556` (`P=1.0000`) |
+| `P4B_5_full_union_rank2r` | `[b12-fresh200-nested]` | `train_curves_b12.csv` / `curve_pq` | `0.7986` | `0.0144` `[0.7695, 0.8262]` | `3.47` | `0.90` | `0.61` | `+0.0592` (`P=1.0000`) |
+
+### Jumping-Lines Window Diagnostic (`dev280` `[b12-dev280-nested]`, `|dx|>=150, |dy|<=35`)
+| Stage | `jump_wins` | `jump_win_mean_pq` | `no_jump_wins` | `no_jump_win_mean_pq` | Gap (`no_jump - jump`) | `jump_GT_recall` |
+|---|---:|---:|---:|---:|---:|---:|
+| `P4B_1_d4_ens_ref` | `3641` | `0.7741` | `6560` | `0.7904` | `+0.0164` | `83.1%` |
+| `P4B_5_full_union_rank2r` | `3641` | `0.8472` | `6560` | `0.8722` | `+0.0250` | `82.7%` |
 
 
 
