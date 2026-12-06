@@ -277,9 +277,21 @@ def _upload_small_reports_to_kaggle() -> None:
         if copied > 0:
             meta = {"title": "rogii-phase4b-results", "id": RESULTS_DATASET_ID, "licenses": [{"name": "other"}]}
             (stage / "dataset-metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
-            r = subprocess.run(["kaggle", "datasets", "create", "-p", str(stage), "-q"], check=False)
-            if r.returncode != 0:
-                subprocess.run(["kaggle", "datasets", "version", "-p", str(stage), "-m", "update phase4b results", "-q"], check=False)
+            r = subprocess.run(
+                ["kaggle", "datasets", "version", "-p", str(stage), "-m", "update phase4b results", "--dir-mode", "zip"],
+                capture_output=True, text=True, check=False,
+            )
+            out = (r.stdout + "\n" + r.stderr).strip()
+            ok = (r.returncode == 0) and ("error" not in out.lower())
+            if not ok:
+                r2 = subprocess.run(
+                    ["kaggle", "datasets", "create", "-p", str(stage), "--dir-mode", "zip"],
+                    capture_output=True, text=True, check=False,
+                )
+                out2 = (r2.stdout + "\n" + r2.stderr).strip()
+                print(f"Kaggle dataset upload (create fallback rc={r2.returncode}): {out2}", flush=True)
+            else:
+                print(f"Kaggle dataset upload (version rc={r.returncode}): {out}", flush=True)
     except Exception as exc:
         print(f"WARN: report upload skipped: {exc}", flush=True)
 
@@ -496,6 +508,7 @@ def stage_run_all(force_eval: bool = False, force_sub: bool = False, auto_submit
     win = select_winning_p4b_stage(summary, enforce_gates=True)
     win_p.write_text(json.dumps(win, indent=2) + "\n", encoding="utf-8")
     os.sync()
+    _upload_small_reports_to_kaggle()
     print(f"Selected winning Phase 4b config -> {json.dumps(win)}", flush=True)
     if not win["should_submit"]:
         print(

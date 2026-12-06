@@ -35,6 +35,14 @@ if _SCRIPT_DIR not in sys.path:
 
 import kaggle_phase4b_b11_dev280 as p4b  # noqa: E402
 
+EdgeLinkerGBDT = p4b.EdgeLinkerGBDT
+WindowRanker2Round = p4b.WindowRanker2Round
+MultiMapStripAccumulator = p4b.MultiMapStripAccumulator
+ParticipantVisibleError = p4b.ParticipantVisibleError
+_Curve = p4b._Curve
+_Sampled = p4b._Sampled
+_Parts = p4b._Parts
+
 STAGE_ORDER = p4b.STAGE_ORDER
 MAX_CURVES = p4b.MAX_CURVES
 MAX_TOTAL_S = p4b.MAX_TOTAL_S
@@ -95,11 +103,24 @@ def sort_paths_lpt(paths: list[str]) -> list[str]:
     return [p for _, p in sized]
 
 
+class _Phase4bUnpickler(pickle.Unpickler):
+    """Resolve classes pickled when `kaggle_phase4b_b11_dev280.py` ran as `__main__`."""
+
+    def find_class(self, module: str, name: str) -> Any:
+        if module in ("__main__", "__mp_main__", "kaggle_phase4b_b11_dev280", "scripts.kaggle_phase4b_b11_dev280") and hasattr(p4b, name):
+            return getattr(p4b, name)
+        return super().find_class(module, name)
+
+
+def load_phase4b_models_pkl(models_pkl_path: str | Path) -> dict[str, Any]:
+    with open(models_pkl_path, "rb") as f:
+        return _Phase4bUnpickler(f).load()
+
+
 def _init_sub_p4b_worker(models_pkl_path: str, stage: str) -> None:
     warnings.filterwarnings("ignore", message="X does not have valid feature names.*")
     _SUB_CTX.clear()
-    with open(models_pkl_path, "rb") as f:
-        _SUB_CTX.update(pickle.load(f))
+    _SUB_CTX.update(load_phase4b_models_pkl(models_pkl_path))
     _SUB_CTX["stage"] = str(stage)
 
 
