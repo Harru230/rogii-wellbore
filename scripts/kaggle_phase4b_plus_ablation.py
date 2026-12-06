@@ -1,0 +1,899 @@
+"""Phase 4b+ Paired 4-Arm Ablation (`b11` OOF n=180 -> `[b12-dev280-nested]`).
+
+Evaluates Claude-endorsed Phase 4b+ additions with zero neural retraining:
+  - `use_v2_extra`: `v2 ch[5]` `jump_prob` + `ch[6..9]` dual tangents in `EdgeLinkerGBDT` (39 -> 45 features)
+  - `use_dup_clusters`: Round-2 duplicate-cluster fusion in `WindowRanker2Round` (40 -> 46 features)
+
+4 paired arms (each evaluated for `dual` [`c10+ens`] and `union` [`mcf_k2+c10+ens`]):
+  - ARM_0_base:         use_v2_extra=False, use_dup_clusters=False
+  - ARM_1_v2_extra:     use_v2_extra=True,  use_dup_clusters=False
+  - ARM_2_dup_clusters: use_v2_extra=False, use_dup_clusters=True
+  - ARM_3_both:         use_v2_extra=True,  use_dup_clusters=True
+"""
+from __future__ import annotations
+
+import argparse
+import gc
+import importlib
+import json
+import multiprocessing as mp
+import os
+import pickle
+import queue
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import warnings
+from pathlib import Path
+from typing import Any
+
+warnings.filterwarnings("ignore", message="X does not have valid feature names.*")
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+import cv2
+
+cv2.setNumThreads(1)
+import numpy as np
+import pandas as pd
+from PIL import Image
+from sklearn.metrics import roc_auc_score
+
+from src.phase4_linker_ranker import (
+    EDGE_FEATURE_NAMES,
+    EDGE_FEATURE_NAMES_PLUS,
+    R1_FEATURE_NAMES,
+    R2_FEATURE_NAMES,
+    R2_FEATURE_NAMES_PLUS,
+    EdgeLinkerGBDT,
+    WindowRanker2Round,
+    _greedy_best_match_score,
+    build_window_training_data_for_well,
+    enumerate_candidate_edges,
+    extract_atomic_reeb_graph,
+    label_candidate_edges_gt,
+    solve_dag_mcf_tracks,
+)
+from src.reeb_v9_fast import carve_valley_prob_u8, hysteresis_mask, slice_and_pack_window_slots
+from src.v2_extra_infer import EXT_ALL_MAP_NAMES, predict_well_ext_maps
+from scripts.kaggle_phase4b_b11_dev280 import (
+    EXPECTED_V1_SHA_PREFIX,
+    EXPECTED_V2_SHA_PREFIX,
+    N_B11_TRAIN,
+    SEED,
+    TILE_BATCH,
+    _format_curves_json,
+    _pack_oof_rank2_predictions,
+    _pick_fast_scratch_dir,
+    _score_one,
+    _select_two_thresh_indices,
+    build_convnext_v2_unet,
+    build_resnet34d_unet,
+    extract_c4b_scored,
+    find,
+    s5_chains_to_candidate_tracks,
+    sha256_file,
+    sort_rows_lpt,
+    split_b12_cohorts,
+)
+
+Image.MAX_IMAGE_PIXELS = None
+
+ARM_ORDER: tuple[str, ...] = (
+    "ARM_0_base",
+    "ARM_1_v2_extra",
+    "ARM_2_dup_clusters",
+    "ARM_3_both",
+)
+ARM_SPECS: dict[str, tuple[bool, bool]] = {
+    "ARM_0_base": (False, False),
+    "ARM_1_v2_extra": (True, False),
+    "ARM_2_dup_clusters": (False, True),
+    "ARM_3_both": (True, True),
+}
+POOL_NAMES: tuple[str, ...] = ("dual", "union")
+ACCEPT_MIN_B11_DELTA = 0.003
+ACCEPT_MIN_B11_P = 0.95
+
+
+def _prepare_metric_dir_plus(data_root: str) -> str:
+    dst_dir = Path(tempfile.gettempdir()) / "rogii_metric_p4b_plus"
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        src_metric = Path(find("metric.py", data_root))
+    except FileNotFoundError:
+        src_metric = REPO_ROOT / "src" / "curve_pq.py"
+    shutil.copy2(src_metric, dst_dir / "metric.py")
+    src_rs = src_metric.parent / "metric_native.rs"
+    if not src_rs.is_file():
+        src_rs = REPO_ROOT / "src" / "metric_native.rs"
+    rustc = shutil.which("rustc") or str(Path.home() / ".cargo" / "bin" / "rustc")
+    if src_rs.is_file() and rustc and Path(rustc).is_file():
+        ext = "dylib" if sys.platform == "darwin" else "so"
+        so_path = dst_dir / f"libmetric_native.{ext}"
+        if not so_path.is_file():
+            subprocess.run([rustc, "--crate-type", "cdylib", "-C", "opt-level=3", str(src_rs), "-o", str(so_path)], check=False)
+    return str(dst_dir)
+
+
+def _load_and_unlink_ext_maps(p_paths: dict[str, str]) -> dict[str, np.ndarray]:
+    maps: dict[str, np.ndarray] = {}
+    try:
+        for nm in EXT_ALL_MAP_NAMES:
+            p_m = p_paths.get(nm, "")
+            if p_m and os.path.exists(p_m):
+                maps[nm] = np.load(p_m)
+    finally:
+        for p_m in p_paths.values():
+            if p_m and os.path.exists(p_m):
+                try:
+                    os.remove(p_m)
+                except OSError:
+                    pass
+    return maps
+
+
+def _extract_graph_plus_and_c4b_tracks(img: np.ndarray, maps: dict[str, np.ndarray]) -> dict[str, Any]:
+    v2_c10 = maps["v2_c10"]
+    ens_mix = maps["ens_mix"]
+    valley_u8 = maps["valley_u8"]
+    mult2_u8 = maps["mult2_u8"]
+    in_zone_u8 = maps["in_zone_u8"]
+    jump_u8 = maps.get("jump_u8")
+    tan_i8 = maps.get("tan_i8")
+
+    prob_eff = carve_valley_prob_u8(v2_c10, valley_u8, alpha=0.35)
+    fg = hysteresis_mask(prob_eff, hi_thr=0.60, lo_thr=0.36)
+    graph = extract_atomic_reeb_graph(
+        fg,
+        image=img,
+        prob_u8=v2_c10,
+        split_prob_u8=prob_eff,
+        ens_prob_u8=ens_mix,
+        valley_u8=valley_u8,
+        in_zone_u8=in_zone_u8,
+        mult2_u8=mult2_u8,
+        min_arc_len=12.0,
+    )
+    del fg, prob_eff
+
+    cand_edges, X_edge_plus = enumerate_candidate_edges(
+        graph,
+        image=img,
+        prob_u8=ens_mix,
+        valley_u8=valley_u8,
+        jump_u8=jump_u8,
+        tan_i8=tan_i8,
+        use_v2_extra=True,
+    )
+    n_base = len(EDGE_FEATURE_NAMES)
+    X_edge_base = X_edge_plus[:, :n_base].copy() if len(X_edge_plus) > 0 else np.zeros((0, n_base), dtype=np.float32)
+
+    sc_c10, meta_c10 = extract_c4b_scored(
+        v2_c10, image=img, valley_u8=None, in_zone_u8=in_zone_u8, mult2_u8=mult2_u8,
+        hi_thr=0.60, lo_thr=0.36, valley_alpha=0.0, min_in_zone=0.0,
+    )
+    c10_tracks = s5_chains_to_candidate_tracks(
+        meta_c10["chains"], image=img, prob_u8=v2_c10, ens_prob_u8=ens_mix,
+        in_zone_u8=in_zone_u8, mult2_u8=mult2_u8, has_inzone=True, min_track_len=80.0, source_tag="c4b_c10",
+    )
+
+    sc_ens, meta_ens = extract_c4b_scored(
+        ens_mix, image=img, valley_u8=None, in_zone_u8=in_zone_u8, mult2_u8=mult2_u8,
+        hi_thr=0.63, lo_thr=0.40, valley_alpha=0.0, min_in_zone=0.0,
+    )
+    ens_tracks = s5_chains_to_candidate_tracks(
+        meta_ens["chains"], image=img, prob_u8=v2_c10, ens_prob_u8=ens_mix,
+        in_zone_u8=in_zone_u8, mult2_u8=mult2_u8, has_inzone=True, min_track_len=80.0, source_tag="c4b_ens",
+    )
+    return {
+        "graph": graph,
+        "cand_edges": cand_edges,
+        "X_edge_base": X_edge_base,
+        "X_edge_plus": X_edge_plus,
+        "c10_tracks": c10_tracks,
+        "ens_tracks": ens_tracks,
+    }
+
+
+def _b11_ext_extract_worker(item: tuple) -> dict[str, Any]:
+    warnings.filterwarnings("ignore", message="X does not have valid feature names.*")
+    wid, img_p, gt_c, gt_z, p_paths, b11_cache_dir = item
+    img = None
+    maps: dict[str, np.ndarray] = {}
+    try:
+        maps = _load_and_unlink_ext_maps(p_paths)
+        with Image.open(img_p) as im:
+            img = np.asarray(im.convert("RGB"), dtype=np.uint8)
+        W = int(img.shape[1])
+        ext = _extract_graph_plus_and_c4b_tracks(img, maps)
+        y_edge = label_candidate_edges_gt(ext["graph"], ext["cand_edges"], gt_c)
+        os.makedirs(b11_cache_dir, exist_ok=True)
+        cache_p = os.path.join(b11_cache_dir, f"{wid}.pkl")
+        with open(cache_p, "wb") as f:
+            pickle.dump(
+                {
+                    "wid": wid,
+                    "img_w": W,
+                    "graph": ext["graph"],
+                    "cand_edges": ext["cand_edges"],
+                    "c10_tracks": ext["c10_tracks"],
+                    "ens_tracks": ext["ens_tracks"],
+                    "gt_json": gt_c,
+                    "zone_json": gt_z,
+                },
+                f,
+                protocol=pickle.HIGHEST_PROTOCOL,
+            )
+        return {
+            "wid": wid,
+            "X_edge_base": ext["X_edge_base"],
+            "X_edge_plus": ext["X_edge_plus"],
+            "y_edge": y_edge,
+        }
+    finally:
+        maps.clear()
+        if img is not None:
+            del img
+        gc.collect()
+
+
+def _mcf_ext_track_worker(item: tuple) -> dict[str, Any]:
+    warnings.filterwarnings("ignore", message="X does not have valid feature names.*")
+    wid, cache_p, ep_base, tau_base, ep_plus, tau_plus = item
+    with open(cache_p, "rb") as f:
+        rec = pickle.load(f)
+    img_w = int(rec["img_w"])
+    gt_json, zone_json = rec["gt_json"], rec["zone_json"]
+    c10_tracks = rec["c10_tracks"]
+    ens_tracks = rec["ens_tracks"]
+
+    tr_k2_base = solve_dag_mcf_tracks(
+        rec["graph"], rec["cand_edges"], ep_base, tau_edge=tau_base, enable_k2=True, backend="auto", min_track_len=80.0, dp_tol=1.0
+    )
+    tr_k2_plus = solve_dag_mcf_tracks(
+        rec["graph"], rec["cand_edges"], ep_plus, tau_edge=tau_plus, enable_k2=True, backend="auto", min_track_len=80.0, dp_tol=1.0
+    )
+
+    _, _, wr_dual = build_window_training_data_for_well(c10_tracks + ens_tracks, img_w, gt_json, zone_json, wid)
+    _, _, wr_union_base = build_window_training_data_for_well(tr_k2_base + c10_tracks + ens_tracks, img_w, gt_json, zone_json, wid)
+    _, _, wr_union_plus = build_window_training_data_for_well(tr_k2_plus + c10_tracks + ens_tracks, img_w, gt_json, zone_json, wid)
+    return {
+        "wid": wid,
+        "wr_dual": wr_dual,
+        "wr_union_base": wr_union_base,
+        "wr_union_plus": wr_union_plus,
+    }
+
+
+def _tune_ranker_oof_plus(
+    label: str,
+    win_recs: list[dict[str, Any]],
+    b11_used_df: pd.DataFrame,
+    b11_wids: list[str],
+    metric_mod: Any,
+    use_dup_clusters: bool,
+) -> tuple[WindowRanker2Round, tuple[float, float, float], float, dict[str, float]]:
+    ranker = WindowRanker2Round(seed=SEED, accept_train_delta=0.38, use_dup_clusters=use_dup_clusters)
+    oof_r2 = ranker.fit_oof(win_recs, n_splits=5)
+    ranker.set_single_thread_inference()
+    off_r2 = 0
+    for wr in win_recs:
+        for c in wr.get("_ord_cands", []):
+            c["oof_r2"] = float(oof_r2[off_r2])
+            off_r2 += 1
+
+    grid = [(tf, tw, apq) for tf in (0.16, 0.24) for tw in (0.28, 0.35, 0.42) for apq in (0.0, 0.35)]
+    proxy_ranked: list[tuple[float, float, float, float]] = []
+    for tf, tw, apq in grid:
+        by_well: dict[str, list[float]] = {w: [] for w in b11_wids}
+        for wr in win_recs:
+            cands = wr.get("_ord_cands", [])
+            r1s = [float(c.get("oof_r1", 1.0)) for c in cands]
+            r2s = [float(c.get("oof_r2", 0.0)) for c in cands]
+            idxs = _select_two_thresh_indices(r1s, r2s, tau_first=tf, tau_win=tw, alpha_pq=apq)
+            if idxs:
+                F_sel = np.vstack([cands[i]["f_vec"] for i in idxs])
+                wpq = _greedy_best_match_score(F_sel) / (0.5 * (float(wr["n_gt"]) + float(len(idxs))))
+            else:
+                wpq = 0.0
+            by_well.setdefault(wr["well_id"], []).append(wpq)
+        proxy_ranked.append((float(np.mean([float(np.mean(v)) if v else 0.0 for v in by_well.values()])), tf, tw, apq))
+
+    proxy_ranked.sort(key=lambda x: -x[0])
+    best_cfg = (float(proxy_ranked[0][1]), float(proxy_ranked[0][2]), float(proxy_ranked[0][3]))
+    best_pq = -1.0
+    best_pw_map: dict[str, float] = {}
+    for prox_pq, tf, tw, apq in proxy_ranked[:3]:
+        pred_map = _pack_oof_rank2_predictions(win_recs, tau_first=tf, tau_win=tw, alpha_pq=apq, target_wids=b11_wids)
+        sub_w = pd.DataFrame({"id": b11_wids, "curves": [pred_map[w] for w in b11_wids]})
+        det_w = metric_mod.score_per_well(b11_used_df, sub_w, "id", details=True, n_jobs=min(16, os.cpu_count() or 1))
+        pq_w = float(np.mean([v[0] for v in det_w.values() if v is not None])) if det_w else 0.0
+        if pq_w > best_pq:
+            best_pq, best_cfg = pq_w, (float(tf), float(tw), float(apq))
+            best_pw_map = {w: float(det_w[w][0]) for w in b11_wids if det_w.get(w) is not None}
+    print(f"  [{label}] dup_clusters={use_dup_clusters} cfg={best_cfg} b11_OOF_PQ={best_pq:.4f}", flush=True)
+    return ranker, best_cfg, best_pq, best_pw_map
+
+
+def _run_ext_gpu_pipeline(
+    rows: list[tuple[str, str, str, str]],
+    devices: list[str],
+    v1_nets: list[Any],
+    v2_nets: list[Any],
+    tmp_prob_dir: str,
+    n_cpu: int,
+    inflight_lim: int,
+    batch_sz: int,
+    worker_fn: Any,
+    worker_extra_args: tuple = (),
+    worker_init: Any = None,
+    worker_initargs: tuple = (),
+    log_every: int = 25,
+    label: str = "Phase4b+",
+) -> list[Any]:
+    t_start = time.time()
+    os.makedirs(tmp_prob_dir, exist_ok=True)
+    work_q: queue.Queue = queue.Queue()
+    for row in rows:
+        work_q.put(row)
+
+    pool_kwargs: dict[str, Any] = {"processes": max(1, int(n_cpu)), "maxtasksperchild": 6}
+    if worker_init is not None:
+        pool_kwargs["initializer"] = worker_init
+        pool_kwargs["initargs"] = worker_initargs
+    cpu_pool = mp.get_context("spawn").Pool(**pool_kwargs)
+    sem = threading.Semaphore(max(1, int(inflight_lim)))
+    lock = threading.Lock()
+    results: list[Any] = []
+    errors: list[BaseException] = []
+    done_cnt = [0]
+
+    def _gpu_driver(gi: int) -> None:
+        while not errors:
+            try:
+                wid, img_p, gt_c, gt_z = work_q.get_nowait()
+            except queue.Empty:
+                break
+            sem.acquire()
+            try:
+                p_paths = predict_well_ext_maps(img_p, v1_nets[gi], v2_nets[gi], devices[gi], batch_sz, tmp_prob_dir)
+            except BaseException as exc:
+                sem.release()
+                with lock:
+                    errors.append(exc)
+                break
+
+            def _on_done(res):
+                with lock:
+                    results.append(res)
+                    done_cnt[0] += 1
+                    c_done = done_cnt[0]
+                sem.release()
+                if c_done <= 3 or c_done % log_every == 0 or c_done == len(rows):
+                    print(f"  [{label}] {c_done}/{len(rows)} wells ({(time.time() - t_start) / 60:.1f} min)", flush=True)
+
+            def _on_err(exc):
+                with lock:
+                    errors.append(exc)
+                sem.release()
+
+            cpu_pool.apply_async(
+                worker_fn,
+                ((wid, img_p, gt_c, gt_z, p_paths, *worker_extra_args),),
+                callback=_on_done,
+                error_callback=_on_err,
+            )
+
+    try:
+        threads = [threading.Thread(target=_gpu_driver, args=(gi,), daemon=True) for gi in range(len(devices))]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        cpu_pool.close()
+        cpu_pool.join()
+        if errors:
+            raise errors[0]
+    finally:
+        shutil.rmtree(tmp_prob_dir, ignore_errors=True)
+    return results
+
+
+_P4B_PLUS_CTX: dict[str, Any] = {}
+
+
+def _init_p4b_plus_eval_worker(models_pkl_path: str, metric_dir: str) -> None:
+    warnings.filterwarnings("ignore", message="X does not have valid feature names.*")
+    if metric_dir not in sys.path:
+        sys.path.insert(0, metric_dir)
+    metric_mod = importlib.import_module("metric")
+    _P4B_PLUS_CTX.clear()
+    with open(models_pkl_path, "rb") as f:
+        _P4B_PLUS_CTX.update(pickle.load(f))
+    _P4B_PLUS_CTX["metric_mod"] = metric_mod
+
+
+def _eval_b12_p4b_plus_worker(item: tuple) -> dict[str, Any]:
+    wid, img_p, gt_c, gt_z, p_paths = item
+    img = None
+    maps: dict[str, np.ndarray] = {}
+    try:
+        maps = _load_and_unlink_ext_maps(p_paths)
+        with Image.open(img_p) as im:
+            img = np.asarray(im.convert("RGB"), dtype=np.uint8)
+        H, W = img.shape[:2]
+        z_ok = isinstance(gt_z, str) and bool(gt_z.strip())
+        sol_1 = pd.DataFrame({
+            "id": [wid],
+            "curves": [gt_c],
+            "zone": [gt_z if z_ok else json.dumps([[0.0, 0.0, float(W), float(H)]])],
+            "Usage": ["Public"],
+        })
+
+        ctx = _P4B_PLUS_CTX
+        metric_mod = ctx["metric_mod"]
+        ext = _extract_graph_plus_and_c4b_tracks(img, maps)
+        graph = ext["graph"]
+        cand_edges = ext["cand_edges"]
+        c10_tracks = ext["c10_tracks"]
+        ens_tracks = ext["ens_tracks"]
+
+        ep_base = ctx["linker_base"].predict_proba(ext["X_edge_base"])
+        tr_k2_base = solve_dag_mcf_tracks(
+            graph, cand_edges, ep_base, tau_edge=float(ctx["tau_base"]), enable_k2=True, backend="auto", min_track_len=80.0, dp_tol=1.0
+        )
+        ep_plus = ctx["linker_plus"].predict_proba(ext["X_edge_plus"])
+        tr_k2_plus = solve_dag_mcf_tracks(
+            graph, cand_edges, ep_plus, tau_edge=float(ctx["tau_plus"]), enable_k2=True, backend="auto", min_track_len=80.0, dp_tol=1.0
+        )
+
+        pool_dual = c10_tracks + ens_tracks
+        pool_union_base = tr_k2_base + pool_dual
+        pool_union_plus = tr_k2_plus + pool_dual
+
+        scores: dict[str, tuple[float, float, float, float] | None] = {}
+        arms_cfg = ctx["arms"]
+        for arm_name in ARM_ORDER:
+            use_v2_extra, _ = ARM_SPECS[arm_name]
+            arm_d = arms_cfg[arm_name]
+            for pool_nm in POOL_NAMES:
+                key = f"{arm_name}:{pool_nm}"
+                tf, tw, apq = arm_d[pool_nm]["cfg"]
+                ranker = arm_d[pool_nm]["ranker"]
+                tracks = pool_dual if pool_nm == "dual" else (pool_union_plus if use_v2_extra else pool_union_base)
+                curves = ranker.predict_and_pack_curves(tracks, img_w=W, tau_win=tw, tau_first=tf, alpha_pq=apq, round_decimals=0)
+                scores[key] = _score_one(sol_1, wid, curves, metric_mod)
+        return {"wid": wid, "scores": scores}
+    finally:
+        maps.clear()
+        if img is not None:
+            del img
+        gc.collect()
+
+
+def _paired_bootstrap(ref_map: dict[str, float | None], cand_map: dict[str, float | None], wids: list[str], seed: int = SEED) -> dict[str, Any]:
+    keys = [w for w in wids if ref_map.get(w) is not None and cand_map.get(w) is not None]
+    if not keys:
+        return {"n": 0, "ref": 0.0, "cand": 0.0, "delta": 0.0, "se": 0.0, "ci": [0.0, 0.0], "p": 0.0}
+    ref_v = np.array([float(ref_map[w]) for w in keys], dtype=np.float64)
+    cand_v = np.array([float(cand_map[w]) for w in keys], dtype=np.float64)
+    diffs = cand_v - ref_v
+    rng = np.random.default_rng(seed)
+    bd = diffs[rng.integers(0, len(keys), size=(10_000, len(keys)))].mean(axis=1)
+    lo, hi = np.percentile(bd, [2.5, 97.5])
+    return {
+        "n": len(keys),
+        "ref": float(ref_v.mean()),
+        "cand": float(cand_v.mean()),
+        "delta": float(diffs.mean()),
+        "se": float(bd.std(ddof=1)) if len(keys) > 1 else 0.0,
+        "ci": [float(lo), float(hi)],
+        "p": float((bd > 0).mean()),
+    }
+
+
+def _marg_bootstrap(pw_map: dict[str, float | None], wids: list[str], seed: int = SEED) -> dict[str, Any]:
+    vals = np.array([float(pw_map[w]) for w in wids if pw_map.get(w) is not None], dtype=np.float64)
+    if len(vals) == 0:
+        return {"n": 0, "pq": 0.0, "se": 0.0, "ci": [0.0, 0.0]}
+    rng = np.random.default_rng(seed)
+    bm = vals[rng.integers(0, len(vals), size=(10_000, len(vals)))].mean(axis=1)
+    lo, hi = np.percentile(bm, [2.5, 97.5])
+    return {"n": len(vals), "pq": float(vals.mean()), "se": float(bm.std(ddof=1)) if len(vals) > 1 else 0.0, "ci": [float(lo), float(hi)]}
+
+
+def run_phase4b_plus_ablation(
+    out_dir: str | Path = "/kaggle/working",
+    data_root: str | Path = "/kaggle/input",
+    v1_weights: str | Path | None = None,
+    v2_weights: str | Path | None = None,
+    m1_override: Any = None,
+    m2_override: Any = None,
+    cpu_workers: int = 2,
+    max_inflight: int = 3,
+    tile_batch: int = TILE_BATCH,
+    n_b11_limit: int = N_B11_TRAIN,
+    b12_limit: int = 0,
+    skip_sha_check: bool = False,
+) -> dict[str, Any]:
+    import torch
+
+    t_global = time.time()
+    out_p = Path(out_dir)
+    out_p.mkdir(parents=True, exist_ok=True)
+    data_root_str = str(data_root)
+    tmp_prob_str = _pick_fast_scratch_dir("_p4b_plus_prob", str(out_p / "_p4b_plus_prob"))
+    b11_cache_dir = _pick_fast_scratch_dir("_p4b_plus_b11_cache", str(out_p / "_p4b_plus_b11_cache"))
+    shutil.rmtree(b11_cache_dir, ignore_errors=True)
+    shutil.rmtree(tmp_prob_str, ignore_errors=True)
+
+    metric_dir = _prepare_metric_dir_plus(data_root_str)
+    if metric_dir not in sys.path:
+        sys.path.insert(0, metric_dir)
+    import metric
+
+    has_cuda = bool(torch.cuda.is_available())
+    if has_cuda:
+        torch.backends.cudnn.benchmark = True
+        devices = [f"cuda:{i}" for i in range(max(1, torch.cuda.device_count()))]
+    else:
+        devices = ["cpu"]
+
+    if m1_override is not None and m2_override is not None:
+        v1_nets = [m1_override.to(d).eval() for d in devices]
+        v2_nets = [m2_override.to(d).eval() for d in devices]
+        v1_sha, v2_sha = "override", "override"
+    else:
+        v1_path = Path(v1_weights) if v1_weights else Path(find("resnet34d_b01_b10_ema.pt", data_root_str))
+        v1_sha = sha256_file(v1_path)
+        if not skip_sha_check:
+            assert v1_sha.startswith(EXPECTED_V1_SHA_PREFIX), f"v1 SHA mismatch: {v1_sha}"
+        v2_path = Path(v2_weights) if v2_weights else Path(find("convnext_tiny_v2_b01_b10_ema.pt", data_root_str))
+        v2_sha = sha256_file(v2_path)
+        if not skip_sha_check:
+            assert v2_sha.startswith(EXPECTED_V2_SHA_PREFIX), f"v2 SHA mismatch: {v2_sha}"
+
+        ck1 = torch.load(v1_path, map_location="cpu", weights_only=False)
+        base_v1 = build_resnet34d_unet(pretrained=False)
+        base_v1.load_state_dict(ck1["model"] if (isinstance(ck1, dict) and "model" in ck1) else ck1)
+        base_v1.eval()
+        v1_nets = [base_v1.to(d).eval() for d in devices]
+        del ck1
+
+        ck2 = torch.load(v2_path, map_location="cpu", weights_only=False)
+        base_v2 = build_convnext_v2_unet(pretrained=False)
+        base_v2.load_state_dict(ck2["model"] if (isinstance(ck2, dict) and "model" in ck2) else ck2)
+        base_v2.eval()
+        v2_nets = [base_v2.to(d).eval() for d in devices]
+        del ck2
+        gc.collect()
+
+    b11_csv = find("train_curves_b11.csv", data_root_str)
+    b11_imgs = find("train_images_b11", data_root_str)
+    b12_csv = find("train_curves_b12.csv", data_root_str)
+    b12_imgs = find("train_images_b12", data_root_str)
+
+    b11_full = pd.read_csv(b11_csv, dtype={"id": str})
+    b11_full["Usage"] = "Public"
+    b11_sub = b11_full.sample(min(int(n_b11_limit), len(b11_full)), random_state=SEED).reset_index(drop=True)
+
+    sol_full = pd.read_csv(b12_csv, dtype={"id": str})
+    sol_full["Usage"] = "Public"
+    assert set(b11_full["id"].astype(str)).isdisjoint(set(sol_full["id"].astype(str))), "b11/b12 overlap!"
+    seen80, fresh200, dev280, holdout135 = split_b12_cohorts(sol_full, seed=SEED)
+    if int(b12_limit) == 0:
+        assert len(holdout135) == 135, f"Expected holdout135=135 locked, got {len(holdout135)}"
+    else:
+        dev280 = dev280.head(int(b12_limit)).reset_index(drop=True)
+
+    b11_rows = sort_rows_lpt([(str(r.id), os.path.join(b11_imgs, f"{r.id}.tif"), r.curves, r.zone) for r in b11_sub.itertuples(index=False)])
+    print(f"Phase 4b+ Step 1/4: Extended 7-map inference on b11 (n={len(b11_rows)}) across {devices}...", flush=True)
+    b11_items = _run_ext_gpu_pipeline(
+        b11_rows, devices, v1_nets, v2_nets, tmp_prob_str,
+        n_cpu=cpu_workers, inflight_lim=max_inflight, batch_sz=tile_batch,
+        worker_fn=_b11_ext_extract_worker, worker_extra_args=(b11_cache_dir,),
+        log_every=25, label="b11_ext",
+    )
+
+    used_wids = {it["wid"] for it in b11_items}
+    b11_used_df = b11_sub[b11_sub["id"].astype(str).isin(used_wids)].reset_index(drop=True)
+    b11_wids = [str(w) for w in b11_used_df["id"]]
+
+    Xb_blocks = [it["X_edge_base"] for it in b11_items if len(it["X_edge_base"]) > 0]
+    Xp_blocks = [it["X_edge_plus"] for it in b11_items if len(it["X_edge_plus"]) > 0]
+    y_blocks = [it["y_edge"] for it in b11_items if len(it["y_edge"]) > 0]
+    g_blocks = [np.full(len(it["y_edge"]), it["wid"]) for it in b11_items if len(it["y_edge"]) > 0]
+    Xb_all = np.vstack(Xb_blocks).astype(np.float32) if Xb_blocks else np.zeros((0, len(EDGE_FEATURE_NAMES)), dtype=np.float32)
+    Xp_all = np.vstack(Xp_blocks).astype(np.float32) if Xp_blocks else np.zeros((0, len(EDGE_FEATURE_NAMES_PLUS)), dtype=np.float32)
+    y_all = np.concatenate(y_blocks) if y_blocks else np.zeros(0, dtype=np.int32)
+    g_all = np.concatenate(g_blocks) if g_blocks else np.zeros(0, dtype=object)
+
+    n_splits_b11 = min(5, max(2, len(np.unique(g_all)))) if len(g_all) > 0 else 2
+    linker_base = EdgeLinkerGBDT(seed=SEED)
+    oof_ep_base = linker_base.fit_oof(Xb_all, y_all, g_all, n_splits=n_splits_b11)
+    linker_base.set_single_thread_inference()
+
+    linker_plus = EdgeLinkerGBDT(seed=SEED)
+    oof_ep_plus = linker_plus.fit_oof(Xp_all, y_all, g_all, n_splits=n_splits_b11)
+    linker_plus.set_single_thread_inference()
+
+    auc_base_all = float(roc_auc_score(y_all, oof_ep_base)) if len(np.unique(y_all)) > 1 else 0.5
+    auc_plus_all = float(roc_auc_score(y_all, oof_ep_plus)) if len(np.unique(y_all)) > 1 else 0.5
+    cross_mask = (Xb_all[:, 0] > 0.5) | (Xb_all[:, 10] > 1.5) | (Xb_all[:, 11] > 1.5) if len(Xb_all) > 0 else np.zeros(0, dtype=bool)
+    if np.any(cross_mask) and len(np.unique(y_all[cross_mask])) > 1:
+        auc_base_cross = float(roc_auc_score(y_all[cross_mask], oof_ep_base[cross_mask]))
+        auc_plus_cross = float(roc_auc_score(y_all[cross_mask], oof_ep_plus[cross_mask]))
+    else:
+        auc_base_cross, auc_plus_cross = auc_base_all, auc_plus_all
+
+    print(
+        f"Step 2/4 EdgeLinker b11 OOF AUC: base={auc_base_all:.4f} (cross={auc_base_cross:.4f}) | "
+        f"v2_extra={auc_plus_all:.4f} (cross={auc_plus_cross:.4f})",
+        flush=True,
+    )
+
+    ep_b_map, ep_p_map = {}, {}
+    off = 0
+    for it in b11_items:
+        m = len(it["y_edge"])
+        ep_b_map[it["wid"]] = oof_ep_base[off:off + m]
+        ep_p_map[it["wid"]] = oof_ep_plus[off:off + m]
+        off += m
+
+    def _sweep_tau(ep_map: dict[str, np.ndarray], tag: str) -> float:
+        sweep_df = b11_used_df.head(min(48, len(b11_used_df))).copy()
+        best_te, best_pq = 0.45, -1.0
+        for tau_e in (0.35, 0.45, 0.55):
+            preds_sw = []
+            for w in sweep_df["id"].astype(str):
+                with open(os.path.join(b11_cache_dir, f"{w}.pkl"), "rb") as f:
+                    rec = pickle.load(f)
+                trs = solve_dag_mcf_tracks(rec["graph"], rec["cand_edges"], ep_map[w], tau_edge=tau_e, enable_k2=True, backend="auto", min_track_len=80.0)
+                cs, _ = slice_and_pack_window_slots([t["poly"] for t in trs], eps_y=0.6, round_decimals=0) if trs else ([], 0)
+                preds_sw.append(_format_curves_json(cs))
+            sub_sw = pd.DataFrame({"id": sweep_df["id"], "curves": preds_sw})
+            det_sw = metric.score_per_well(sweep_df, sub_sw, "id", details=True, n_jobs=min(8, os.cpu_count() or 1))
+            pq_sw = float(np.mean([v[0] for v in det_sw.values() if v is not None])) if det_sw else 0.0
+            if pq_sw > best_pq:
+                best_pq, best_te = pq_sw, float(tau_e)
+        print(f"  [{tag}] tau_edge={best_te:.2f} (pq={best_pq:.4f})", flush=True)
+        return best_te
+
+    tau_base = _sweep_tau(ep_b_map, "base")
+    tau_plus = _sweep_tau(ep_p_map, "v2_extra")
+
+    print("Step 3/4: Building MCF k=2 & fitting 4-arm Ranker2R models on b11 OOF...", flush=True)
+    mcf_tasks = [
+        (it["wid"], os.path.join(b11_cache_dir, f"{it['wid']}.pkl"), ep_b_map[it["wid"]], tau_base, ep_p_map[it["wid"]], tau_plus)
+        for it in b11_items
+    ]
+    wr_dual, wr_union_base, wr_union_plus = [], [], []
+    with mp.get_context("spawn").Pool(processes=min(3, max(1, cpu_workers)), maxtasksperchild=12) as pool:
+        for res in pool.imap(_mcf_ext_track_worker, mcf_tasks):
+            wr_dual.extend(res["wr_dual"])
+            wr_union_base.extend(res["wr_union_base"])
+            wr_union_plus.extend(res["wr_union_plus"])
+    shutil.rmtree(b11_cache_dir, ignore_errors=True)
+
+    arms_trained: dict[str, dict[str, Any]] = {}
+    b11_oof_table: dict[str, dict[str, Any]] = {}
+    for arm_name in ARM_ORDER:
+        use_v2_extra, use_dup_clusters = ARM_SPECS[arm_name]
+        arms_trained[arm_name] = {}
+        b11_oof_table[arm_name] = {}
+        for pool_nm in POOL_NAMES:
+            wr_src = wr_dual if pool_nm == "dual" else (wr_union_plus if use_v2_extra else wr_union_base)
+            ranker, cfg, pq_oof, pw_oof = _tune_ranker_oof_plus(f"{arm_name}:{pool_nm}", wr_src, b11_used_df, b11_wids, metric, use_dup_clusters=use_dup_clusters)
+            arms_trained[arm_name][pool_nm] = {"ranker": ranker, "cfg": cfg}
+            b11_oof_table[arm_name][pool_nm] = {"pq": pq_oof, "cfg": list(cfg), "pw": pw_oof}
+
+    del wr_dual, wr_union_base, wr_union_plus, Xb_all, Xp_all, y_all, g_all
+    gc.collect()
+
+    b11_deltas: dict[str, dict[str, Any]] = {}
+    for pool_nm in POOL_NAMES:
+        ref_pw = b11_oof_table["ARM_0_base"][pool_nm]["pw"]
+        b11_deltas[pool_nm] = {}
+        for arm_name in ARM_ORDER[1:]:
+            b11_deltas[pool_nm][arm_name] = _paired_bootstrap(ref_pw, b11_oof_table[arm_name][pool_nm]["pw"], b11_wids, seed=SEED)
+
+    models_pkl_path = out_p / "phase4b_plus_all_arms_tmp.pkl"
+    with open(models_pkl_path, "wb") as f:
+        pickle.dump(
+            {
+                "linker_base": linker_base,
+                "tau_base": tau_base,
+                "linker_plus": linker_plus,
+                "tau_plus": tau_plus,
+                "arms": arms_trained,
+            },
+            f,
+            protocol=pickle.HIGHEST_PROTOCOL,
+        )
+
+    b12_rows = sort_rows_lpt([(str(r.id), os.path.join(b12_imgs, f"{r.id}.tif"), r.curves, r.zone) for r in dev280.itertuples(index=False)])
+    print(f"Step 4/4: Evaluating 4 arms x 2 pools strictly [nested] on b12-dev280 (n={len(b12_rows)})...", flush=True)
+    b12_results = _run_ext_gpu_pipeline(
+        b12_rows, devices, v1_nets, v2_nets, tmp_prob_str,
+        n_cpu=cpu_workers, inflight_lim=max_inflight, batch_sz=tile_batch,
+        worker_fn=_eval_b12_p4b_plus_worker,
+        worker_init=_init_p4b_plus_eval_worker,
+        worker_initargs=(str(models_pkl_path), metric_dir),
+        log_every=25, label="b12_ext",
+    )
+
+    by_wid = {r["wid"]: r["scores"] for r in b12_results}
+    cohorts = [
+        ("dev280", "[b12-dev280-nested]", [str(w) for w in dev280["id"] if str(w) in by_wid]),
+        ("seen80", "[b12-seen80-nested]", [str(w) for w in seen80["id"] if str(w) in by_wid]),
+        ("fresh200", "[b12-fresh200-nested]", [str(w) for w in fresh200["id"] if str(w) in by_wid]),
+    ]
+    cohorts_summary: dict[str, Any] = {}
+    for coh_name, coh_tag, wids_c in cohorts:
+        if not wids_c:
+            continue
+        coh_d: dict[str, Any] = {"tag": coh_tag, "n": len(wids_c), "arms": {}, "deltas_vs_base": {}}
+        for arm_name in ARM_ORDER:
+            coh_d["arms"][arm_name] = {}
+            for pool_nm in POOL_NAMES:
+                key = f"{arm_name}:{pool_nm}"
+                pw = {w: (by_wid[w][key][0] if by_wid[w].get(key) is not None else None) for w in wids_c}
+                coh_d["arms"][arm_name][pool_nm] = _marg_bootstrap(pw, wids_c, seed=SEED)
+        for pool_nm in POOL_NAMES:
+            ref_pw = {w: (by_wid[w][f"ARM_0_base:{pool_nm}"][0] if by_wid[w].get(f"ARM_0_base:{pool_nm}") is not None else None) for w in wids_c}
+            coh_d["deltas_vs_base"][pool_nm] = {}
+            for arm_name in ARM_ORDER[1:]:
+                cand_pw = {w: (by_wid[w][f"{arm_name}:{pool_nm}"][0] if by_wid[w].get(f"{arm_name}:{pool_nm}") is not None else None) for w in wids_c}
+                coh_d["deltas_vs_base"][pool_nm][arm_name] = _paired_bootstrap(ref_pw, cand_pw, wids_c, seed=SEED)
+        cohorts_summary[coh_name] = coh_d
+
+    # Acceptance gate evaluation (`b11_oof_delta >= +0.003 AND P > 0.95` AND positive `dev280` confirmation)
+    best_arm = "ARM_0_base"
+    best_b11_union = b11_oof_table["ARM_0_base"]["union"]["pq"]
+    acceptance: dict[str, Any] = {}
+    for arm_name in ARM_ORDER[1:]:
+        b11_d = b11_deltas["union"][arm_name]
+        dev_d = cohorts_summary.get("dev280", {}).get("deltas_vs_base", {}).get("union", {}).get(arm_name, {"delta": 0.0})
+        passed = bool(b11_d["delta"] >= ACCEPT_MIN_B11_DELTA and b11_d["p"] > ACCEPT_MIN_B11_P and dev_d["delta"] > 0.0)
+        acceptance[arm_name] = {
+            "b11_union_delta": b11_d["delta"],
+            "b11_union_p": b11_d["p"],
+            "dev280_union_delta": dev_d["delta"],
+            "accepted": passed,
+        }
+        if passed and b11_oof_table[arm_name]["union"]["pq"] > best_b11_union:
+            best_b11_union = b11_oof_table[arm_name]["union"]["pq"]
+            best_arm = arm_name
+
+    # Save final winning models pickle (or clean metadata if none passed)
+    final_pkl = out_p / "phase4b_plus_models.pkl"
+    use_v2_win, use_dup_win = ARM_SPECS[best_arm]
+    final_payload: dict[str, Any] = {
+        "winning_arm": best_arm,
+        "gate_passed": best_arm != "ARM_0_base",
+        "use_v2_extra": use_v2_win,
+        "use_dup_clusters": use_dup_win,
+        "edge_feature_names": EDGE_FEATURE_NAMES_PLUS if use_v2_win else EDGE_FEATURE_NAMES,
+        "r1_feature_names": R1_FEATURE_NAMES,
+        "r2_feature_names": R2_FEATURE_NAMES_PLUS if use_dup_win else R2_FEATURE_NAMES,
+        "v1_sha": v1_sha,
+        "v2_sha": v2_sha,
+    }
+    if best_arm != "ARM_0_base":
+        final_payload.update({
+            "linker": linker_plus if use_v2_win else linker_base,
+            "tau_edge": tau_plus if use_v2_win else tau_base,
+            "ranker_dual": arms_trained[best_arm]["dual"]["ranker"],
+            "dual_cfg": arms_trained[best_arm]["dual"]["cfg"],
+            "ranker_union": arms_trained[best_arm]["union"]["ranker"],
+            "union_cfg": arms_trained[best_arm]["union"]["cfg"],
+        })
+    with open(final_pkl, "wb") as f:
+        pickle.dump(final_payload, f, protocol=pickle.HIGHEST_PROTOCOL)
+    models_pkl_path.unlink(missing_ok=True)
+
+    summary = {
+        "v1_sha": v1_sha,
+        "v2_sha": v2_sha,
+        "n_b11_train": len(b11_used_df),
+        "n_b12_dev_eval": len(b12_results),
+        "n_holdout135_untouched": len(holdout135),
+        "edge_feature_dims": {"base": len(EDGE_FEATURE_NAMES), "plus": len(EDGE_FEATURE_NAMES_PLUS)},
+        "r2_feature_dims": {"base": len(R2_FEATURE_NAMES), "plus": len(R2_FEATURE_NAMES_PLUS)},
+        "edge_oof_auc": {
+            "base_all": auc_base_all,
+            "base_cross": auc_base_cross,
+            "plus_all": auc_plus_all,
+            "plus_cross": auc_plus_cross,
+        },
+        "tau_edge": {"base": tau_base, "plus": tau_plus},
+        "b11_oof": {
+            arm: {p: {"pq": b11_oof_table[arm][p]["pq"], "cfg": b11_oof_table[arm][p]["cfg"]} for p in POOL_NAMES}
+            for arm in ARM_ORDER
+        },
+        "b11_deltas_vs_base": b11_deltas,
+        "cohorts": cohorts_summary,
+        "acceptance": acceptance,
+        "winning_arm": best_arm,
+        "gate_passed": best_arm != "ARM_0_base",
+        "elapsed_min": round((time.time() - t_global) / 60.0, 2),
+    }
+
+    lines = [
+        f"=== PHASE 4B+ PAIRED 4-ARM ABLATION (b11 n={len(b11_used_df)}, b12-dev n={len(b12_results)}, holdout135={len(holdout135)} locked) ===",
+        f"EdgeLinker b11 OOF AUC: base={auc_base_all:.4f} (cross={auc_base_cross:.4f}) | v2_extra={auc_plus_all:.4f} (cross={auc_plus_cross:.4f})",
+        f"Gate rule: b11_oof_delta >= +{ACCEPT_MIN_B11_DELTA:.3f} & P > {ACCEPT_MIN_B11_P:.2f} & dev280_delta > 0.0 -> winning_arm={best_arm}",
+        "",
+        "--- b11 OOF (5-fold GroupKFold) ---",
+    ]
+    for arm in ARM_ORDER:
+        d_pq = b11_oof_table[arm]["dual"]["pq"]
+        u_pq = b11_oof_table[arm]["union"]["pq"]
+        if arm == "ARM_0_base":
+            lines.append(f"  {arm:20s} | dual={d_pq:.4f} | union={u_pq:.4f}")
+        else:
+            dd = b11_deltas["dual"][arm]
+            ud = b11_deltas["union"][arm]
+            lines.append(
+                f"  {arm:20s} | dual={d_pq:.4f} ({dd['delta']:+.4f}, P={dd['p']:.4f}) | "
+                f"union={u_pq:.4f} ({ud['delta']:+.4f}, P={ud['p']:.4f})"
+            )
+    for coh_name in ("dev280", "seen80", "fresh200"):
+        if coh_name not in cohorts_summary:
+            continue
+        cd = cohorts_summary[coh_name]
+        lines.append(f"\n--- {coh_name} ({cd['tag']}, n={cd['n']}) ---")
+        for arm in ARM_ORDER:
+            da = cd["arms"][arm]["dual"]
+            ua = cd["arms"][arm]["union"]
+            if arm == "ARM_0_base":
+                lines.append(f"  {arm:20s} | dual={da['pq']:.4f} | union={ua['pq']:.4f}")
+            else:
+                dd = cd["deltas_vs_base"]["dual"][arm]
+                ud = cd["deltas_vs_base"]["union"][arm]
+                lines.append(
+                    f"  {arm:20s} | dual={da['pq']:.4f} ({dd['delta']:+.4f}, P={dd['p']:.4f}) | "
+                    f"union={ua['pq']:.4f} ({ud['delta']:+.4f}, P={ud['p']:.4f})"
+                )
+
+    (out_p / "phase4b_plus_report.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (out_p / "phase4b_plus_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(f"Phase 4b+ DONE in {summary['elapsed_min']:.1f} min -> {out_p / 'phase4b_plus_report.txt'}", flush=True)
+    return summary
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Phase 4b+ Paired 4-Arm Ablation (b11 OOF -> b12-dev280)")
+    ap.add_argument("--out-dir", default="/kaggle/working")
+    ap.add_argument("--data-root", default="/kaggle/input")
+    ap.add_argument("--v1-weights", default="")
+    ap.add_argument("--v2-weights", default="")
+    ap.add_argument("--cpu-workers", type=int, default=2)
+    ap.add_argument("--max-inflight", type=int, default=3)
+    ap.add_argument("--tile-batch", type=int, default=TILE_BATCH)
+    ap.add_argument("--n-b11-limit", type=int, default=N_B11_TRAIN)
+    ap.add_argument("--b12-limit", type=int, default=0)
+    ap.add_argument("--skip-sha-check", action="store_true")
+    args = ap.parse_args()
+    run_phase4b_plus_ablation(
+        out_dir=args.out_dir,
+        data_root=args.data_root,
+        v1_weights=args.v1_weights or None,
+        v2_weights=args.v2_weights or None,
+        cpu_workers=args.cpu_workers,
+        max_inflight=args.max_inflight,
+        tile_batch=args.tile_batch,
+        n_b11_limit=args.n_b11_limit,
+        b12_limit=args.b12_limit,
+        skip_sha_check=bool(args.skip_sha_check),
+    )
+
+
+if __name__ == "__main__":
+    main()

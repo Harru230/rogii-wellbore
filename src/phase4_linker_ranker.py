@@ -304,6 +304,7 @@ def extract_atomic_reeb_graph(
     min_peak_p: float = 0.48,
     max_valley_p: float = 0.86,
     min_arc_len: float = 12.0,
+    emb_i8: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Extract non-destructive atomic Reeb arcs with shared-stem multiplicity & rich geometry."""
     run_y, run_x0, run_x1, row_ptr, y_min, H_sub = _extract_runs(fg)
@@ -324,6 +325,20 @@ def extract_atomic_reeb_graph(
             min_prom=min_prom,
             min_peak_p=min_peak_p,
             max_valley_p=max_valley_p,
+        )
+    if emb_i8 is not None:
+        from src.v3b_embedding import split_runs_by_embedding
+
+        run_y, run_x0, run_x1, row_ptr, split_side, valley_x = split_runs_by_embedding(
+            run_y,
+            run_x0,
+            run_x1,
+            row_ptr,
+            y_min,
+            H_sub,
+            emb_i8,
+            split_side=split_side,
+            valley_x=valley_x,
         )
 
     n_runs = len(run_y)
