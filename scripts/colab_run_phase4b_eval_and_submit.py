@@ -256,6 +256,8 @@ def _upload_small_reports_to_kaggle() -> None:
         for fn in (
             "phase4b_dev280_report.txt",
             "phase4b_dev280_summary.json",
+            "phase4b_parity_and_errors_report.txt",
+            "phase4b_parity_and_errors_summary.json",
             "WINNING_STAGE_SELECTION.json",
             "SUBMISSION_MANIFEST.json",
             "PUBLIC_LB_RESULT.txt",
@@ -518,6 +520,54 @@ def stage_run_all(force_eval: bool = False, force_sub: bool = False, auto_submit
         )
         _upload_small_reports_to_kaggle()
         return
+
+    audit_summary_p = RUN_DIR / "phase4b_parity_and_errors_summary.json"
+    if not audit_summary_p.is_file():
+        try:
+            import pandas as pd
+
+            sys.path.insert(0, str(REPO_DIR / "scripts"))
+            from audit_phase4b_parity_and_errors import select_parity_well_ids
+
+            train_zip_a = _download_kaggle_zip("asimandia/rogii-wellbore-train", ZIPS_DIR, "rogii-wellbore-train.zip")
+            _stream_extract_zip(
+                train_zip_a, DATA_ROOT,
+                lambda m: Path(m).name == "train_curves_b12.csv", "audit-b12-csv",
+            )
+            _stream_extract_zip(test_zip, DATA_ROOT, lambda m: Path(m).name in TEST_META_NAMES, "audit-test-meta")
+            b12_csv_a = _find_one("train_curves_b12.csv", DATA_ROOT)
+            sel_ids = set(select_parity_well_ids(pd.read_csv(b12_csv_a, dtype={"id": str}), n_wells=50, seed=2026))
+            _stream_extract_zip(
+                train_zip_a, DATA_ROOT,
+                lambda m: (
+                    Path(m).suffix == ".tif" and Path(m).stem in sel_ids
+                    and any(p == "train_images_b12" for p in PurePosixPath(m.lstrip("./")).parts[:-1])
+                ),
+                "audit-b12-50wells",
+            )
+            _compile_native_libs(REPO_DIR, DATA_ROOT)
+            print("=== PHASE 4B AUDIT: 50-well eval-vs-test parity + missed/spurious forensics ===", flush=True)
+            _run_subprocess_teed(
+                [
+                    sys.executable, "-u", str(REPO_DIR / "scripts" / "audit_phase4b_parity_and_errors.py"),
+                    "--data-root", str(DATA_ROOT),
+                    "--out-dir", str(RUN_DIR),
+                    "--v1-weights", str(v1_path),
+                    "--v2-weights", str(v2_path),
+                    "--models-pkl", str(models_pkl),
+                    "--tmp-dir", "/content/_p4b_audit_prob",
+                    "--n-wells", "50",
+                    "--tile-batch", str(tb),
+                ],
+                log_path,
+            )
+            os.sync()
+            for p_found in DATA_ROOT.rglob("train_images_b12"):
+                if p_found.is_dir():
+                    shutil.rmtree(p_found, ignore_errors=True)
+            _upload_small_reports_to_kaggle()
+        except Exception as exc:  # audit must never block the submission itself
+            print(f"WARN: parity/forensics audit failed, continuing to Step 2/2: {exc!r}", flush=True)
 
     if force_sub or not sub_zip.is_file():
         _stream_extract_zip(test_zip, DATA_ROOT, should_extract_test_full_member, "test-full")
