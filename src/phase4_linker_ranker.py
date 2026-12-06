@@ -94,6 +94,16 @@ EDGE_FEATURE_NAMES: tuple[str, ...] = (
     "abs_d_conf",
 )
 
+EDGE_FEATURE_NAMES_V2_EXTRA: tuple[str, ...] = (
+    "bridge_jump_mean",
+    "bridge_jump_max",
+    "v2_tan_align_out_i",
+    "v2_tan_align_in_j",
+    "v2_tan_align_ij",
+    "v2_tan_dual_spread_mid",
+)
+EDGE_FEATURE_NAMES_PLUS: tuple[str, ...] = EDGE_FEATURE_NAMES + EDGE_FEATURE_NAMES_V2_EXTRA
+
 R1_FEATURE_NAMES: tuple[str, ...] = (
     "win_arc",
     "curve_total_arc",
@@ -139,6 +149,23 @@ R2_FEATURE_NAMES: tuple[str, ...] = R1_FEATURE_NAMES + (
     "is_mcf_k2_sibling",
     "in_zone_diff_from_top",
 )
+
+R2_CLUSTER_FEATURE_NAMES: tuple[str, ...] = (
+    "dup_cluster_size",
+    "dup_cluster_n_sources",
+    "dup_cluster_r1_rank",
+    "dup_cluster_r1_diff_best",
+    "dup_cluster_shared_ge2",
+    "cand_source_code",
+)
+R2_FEATURE_NAMES_PLUS: tuple[str, ...] = R2_FEATURE_NAMES + R2_CLUSTER_FEATURE_NAMES
+
+SOURCE_TAG_TO_CODE: dict[str, float] = {
+    "mcf_k2": 0.0,
+    "c4b_c10": 1.0,
+    "c4b_ens": 2.0,
+    "v3_emb": 3.0,
+}
 
 
 def _try_make_lgbm_classifier(seed: int, n_samples: int = 1000):
@@ -623,6 +650,30 @@ def _pair_heuristic_cost(ai: dict, aj: dict, etype: int, has_img: bool) -> float
     return float(min(50.0, 0.015 * dy_e + 0.05 * abs_dx + 1.5 * d_ang + 0.8 * min(pos_e, 8.0) + (0.08 * cd if has_img else 0.0)))
 
 
+def _sample_v2_dual_tangents(
+    tan_arr: np.ndarray | None,
+    x: float,
+    y: float,
+    H_i: int,
+    W_i: int,
+    tan_scale: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sample normalized `(u_left, u_right)` 2D tangent vectors at `(x, y)` from `tan_i8` `(4, H, W)`."""
+    z = np.zeros(2, dtype=np.float64)
+    if tan_arr is None or H_i <= 0 or W_i <= 0:
+        return z, z
+    xi = int(np.clip(round(float(x)), 0, W_i - 1))
+    yi = int(np.clip(round(float(y)), 0, H_i - 1))
+    v = tan_arr[:, yi, xi].astype(np.float64) * tan_scale
+    ul = v[0:2]
+    ur = v[2:4]
+    nl = float(np.hypot(ul[0], ul[1]))
+    nr = float(np.hypot(ur[0], ur[1]))
+    ul_n = ul / nl if nl > 1e-3 else z
+    ur_n = ur / nr if nr > 1e-3 else z
+    return ul_n, ur_n
+
+
 def enumerate_candidate_edges(
     graph: dict[str, Any],
     image: np.ndarray | None = None,
@@ -630,12 +681,16 @@ def enumerate_candidate_edges(
     valley_u8: np.ndarray | None = None,
     max_gap_cands: int = 6,
     max_wrap_cands: int = 4,
+    jump_u8: np.ndarray | None = None,
+    tan_i8: np.ndarray | None = None,
+    use_v2_extra: bool = False,
 ) -> tuple[list[tuple[int, int, int]], np.ndarray]:
     """Generate strict-DAG candidate edges `(i, j, edge_type)` and `(E, F)` float32 features."""
+    n_feat = len(EDGE_FEATURE_NAMES_PLUS) if use_v2_extra else len(EDGE_FEATURE_NAMES)
     arcs = graph.get("arcs", [])
     n_arcs = len(arcs)
     if graph.get("empty", True) or n_arcs < 2:
-        return [], np.zeros((0, len(EDGE_FEATURE_NAMES)), dtype=np.float32)
+        return [], np.zeros((0, n_feat), dtype=np.float32)
 
     topo_rank = graph["topo_rank"]
     has_img = image is not None
@@ -732,7 +787,9 @@ def enumerate_candidate_edges(
 
     t_samp = np.linspace(0.06, 0.94, 16)
     H_i, W_i = graph["image_hw"]
-    X = np.zeros((n_e, len(EDGE_FEATURE_NAMES)), dtype=np.float32)
+    X = np.zeros((n_e, n_feat), dtype=np.float32)
+    n_base = len(EDGE_FEATURE_NAMES)
+    tan_scale = (1.0 / 127.0) if (tan_i8 is not None and np.issubdtype(tan_i8.dtype, np.integer)) else 1.0
 
     for e_idx, (i, j, etype) in enumerate(cand_edges):
         ai, aj = arcs[i], arcs[j]
@@ -775,7 +832,7 @@ def enumerate_candidate_edges(
             if np.any(aj["u_top"] != 0.0):
                 u_cos += float(-(aj["u_top"][0] * ux + aj["u_top"][1] * uy))
 
-        X[e_idx] = (
+        X[e_idx, :n_base] = (
             1.0 if etype == 0 else 0.0,
             1.0 if etype == 1 else 0.0,
             1.0 if etype == 2 else 0.0,
@@ -816,6 +873,32 @@ def enumerate_candidate_edges(
             float(aj.get("mean_ens", aj["mean_conf"])),
             float(abs(ai["mean_conf"] - aj["mean_conf"])),
         )
+        if use_v2_extra:
+            if jump_u8 is not None:
+                j_b = jump_u8[ys, xs].astype(np.float32) / 255.0
+                j_mean, j_max = float(j_b.mean()), float(j_b.max())
+            else:
+                j_mean, j_max = 0.0, 0.0
+            if tan_i8 is not None and chord_dist > 1e-3:
+                dir_x, dir_y = dx_signed / chord_dist, dy / chord_dist
+                uli, uri = _sample_v2_dual_tangents(tan_i8, ai["x_bot"], ai["y_bot"], H_i, W_i, tan_scale)
+                ulj, urj = _sample_v2_dual_tangents(tan_i8, aj["x_top"], aj["y_top"], H_i, W_i, tan_scale)
+                ulm, urm = _sample_v2_dual_tangents(tan_i8, 0.5 * (ai["x_bot"] + aj["x_top"]), 0.5 * (ai["y_bot"] + aj["y_top"]), H_i, W_i, tan_scale)
+                al_out = max(float(uli[0] * dir_x + uli[1] * dir_y), float(uri[0] * dir_x + uri[1] * dir_y))
+                al_in = max(float(ulj[0] * dir_x + ulj[1] * dir_y), float(urj[0] * dir_x + urj[1] * dir_y))
+                al_ij = max(float(ua[0] * ub[0] + ua[1] * ub[1]) for ua in (uli, uri) for ub in (ulj, urj))
+                has_mid = (np.hypot(ulm[0], ulm[1]) > 1e-3) and (np.hypot(urm[0], urm[1]) > 1e-3)
+                spread_mid = float(1.0 - (ulm[0] * urm[0] + ulm[1] * urm[1])) if has_mid else 0.0
+            else:
+                al_out, al_in, al_ij, spread_mid = 0.0, 0.0, 0.0, 0.0
+            X[e_idx, n_base:] = (
+                j_mean,
+                j_max,
+                float(np.clip(al_out, -1.0, 1.0)),
+                float(np.clip(al_in, -1.0, 1.0)),
+                float(np.clip(al_ij, -1.0, 1.0)),
+                spread_mid,
+            )
 
     return cand_edges, X
 
@@ -1635,8 +1718,17 @@ def extract_window_candidates(
                         pts_m2 = np.interp(pts_w[:, 1], ny_sub, m2_sub).astype(np.float32)
                 if pts_m2 is None:
                     pts_m2 = np.full(len(pts_w), float(feat_r1[-2]), dtype=np.float32)
+                src_tag = str(tr.get("source_tag") or "").strip()
+                if not src_tag:
+                    if float(tr.get("source_is_ens", 0.0)) > 0.5:
+                        src_tag = "c4b_ens"
+                    elif float(tr.get("source_is_s5", 0.0)) > 0.5:
+                        src_tag = "c4b_c10"
+                    else:
+                        src_tag = "mcf_k2"
                 win_cands.setdefault(k, []).append({
                     "track_idx": tr_idx,
+                    "source_tag": src_tag,
                     "parts": pcs,
                     "pts_sampled": pts_w,
                     "pts_m2": pts_m2,
@@ -1799,13 +1891,106 @@ def _compute_r2_row_against_kept(
     return row
 
 
+def _cand_source_tag(cand: dict[str, Any]) -> str:
+    tag = str(cand.get("source_tag") or "").strip()
+    if tag:
+        return tag
+    feat = cand.get("feat_r1")
+    if feat is not None and len(feat) > 25:
+        if float(feat[25]) > 0.5:
+            return "c4b_ens"
+        if float(feat[19]) > 0.5:
+            return "c4b_c10"
+    return "mcf_k2"
+
+
+def _compute_window_dup_cluster_features(
+    cands_ordered: list[dict[str, Any]],
+    r1_scores: np.ndarray,
+    tau: float = TAU,
+    bidir_ov_thr: float = 0.60,
+) -> np.ndarray:
+    """Cluster overlapping candidates (`>= bidir_ov_thr` both ways at `<= tau`) and emit fusion features."""
+    m = len(cands_ordered)
+    out = np.zeros((m, len(R2_CLUSTER_FEATURE_NAMES)), dtype=np.float32)
+    if m == 0:
+        return out
+
+    tags = [_cand_source_tag(c) for c in cands_ordered]
+    adj: list[list[int]] = [[] for _ in range(m)]
+    reach = float(tau) + 1e-6
+    for i in range(m):
+        ci = cands_ordered[i]
+        pts_i = ci["pts_sampled"]
+        tree_i = ci.get("tree") or cKDTree(pts_i, balanced_tree=False, compact_nodes=False)
+        for j in range(i + 1, m):
+            cj = cands_ordered[j]
+            pts_j = cj["pts_sampled"]
+            tree_j = cj.get("tree") or cKDTree(pts_j, balanced_tree=False, compact_nodes=False)
+            d_ij, _ = tree_j.query(pts_i, distance_upper_bound=reach)
+            cov_ij = float(np.isfinite(d_ij).mean())
+            if cov_ij < bidir_ov_thr:
+                continue
+            d_ji, _ = tree_i.query(pts_j, distance_upper_bound=reach)
+            cov_ji = float(np.isfinite(d_ji).mean())
+            if cov_ji >= bidir_ov_thr:
+                adj[i].append(j)
+                adj[j].append(i)
+
+    visited = [False] * m
+    for start in range(m):
+        if visited[start]:
+            continue
+        comp: list[int] = []
+        q = deque([start])
+        visited[start] = True
+        while q:
+            u = q.popleft()
+            comp.append(u)
+            for v in adj[u]:
+                if not visited[v]:
+                    visited[v] = True
+                    q.append(v)
+
+        comp_sorted = sorted(comp, key=lambda idx: (-float(r1_scores[idx]), idx))
+        c_size = float(len(comp_sorted))
+        n_src = float(len({tags[idx] for idx in comp_sorted}))
+        best_r1 = float(r1_scores[comp_sorted[0]])
+
+        for cl_rk, idx in enumerate(comp_sorted):
+            ci = cands_ordered[idx]
+            f2_i = ci.get("flow2_arc_ids", frozenset())
+            m2_i = float(ci.get("win_mean_m2", ci.get("mean_mult2", 0.0)))
+            shared_ge2 = False
+            if len(comp_sorted) >= 2:
+                if m2_i >= 0.35:
+                    shared_ge2 = True
+                elif f2_i:
+                    for oth in comp_sorted:
+                        if oth != idx and (f2_i & cands_ordered[oth].get("flow2_arc_ids", frozenset())):
+                            shared_ge2 = True
+                            break
+            out[idx] = (
+                c_size,
+                n_src,
+                float(cl_rk),
+                float(r1_scores[idx]) - best_r1,
+                1.0 if shared_ge2 else 0.0,
+                SOURCE_TAG_TO_CODE.get(tags[idx], 4.0),
+            )
+    return out
+
+
 def _build_r2_features_and_prior_kept(
     cands_ordered: list[dict[str, Any]],
     r1_scores: np.ndarray,
+    use_dup_clusters: bool = False,
 ) -> tuple[np.ndarray, list[list[int]]]:
     """Build strictly label-free Round-2 features from R1 ordering/scores + geometry alone."""
     m = len(cands_ordered)
-    X_r2 = np.zeros((m, len(R2_FEATURE_NAMES)), dtype=np.float32)
+    n_base = len(R2_FEATURE_NAMES)
+    n_tot = len(R2_FEATURE_NAMES_PLUS) if use_dup_clusters else n_base
+    X_r2 = np.zeros((m, n_tot), dtype=np.float32)
     prior_kept_per_rank: list[list[int]] = []
     if m == 0:
         return X_r2, prior_kept_per_rank
@@ -1815,26 +2000,33 @@ def _build_r2_features_and_prior_kept(
     kept_indices: list[int] = []
     for rank, cand in enumerate(cands_ordered):
         prior_kept_per_rank.append(list(kept_indices))
-        X_r2[rank] = _compute_r2_row_against_kept(cand, rank, m, r1_scores, top_iz, kept_cands)
+        X_r2[rank, :n_base] = _compute_r2_row_against_kept(cand, rank, m, r1_scores, top_iz, kept_cands)
         s_r1 = float(r1_scores[rank])
         cap_avail = float(X_r2[rank, cap_idx])
         if (rank == 0 and s_r1 >= 0.14) or (s_r1 >= 0.24 and cap_avail >= 0.22):
             kept_cands.append(cand)
             kept_indices.append(rank)
+    if use_dup_clusters:
+        X_r2[:, n_base:] = _compute_window_dup_cluster_features(cands_ordered, r1_scores)
     return X_r2, prior_kept_per_rank
 
 
-def _build_r2_features_for_window(cands_ordered: list[dict[str, Any]], r1_scores: np.ndarray) -> np.ndarray:
+def _build_r2_features_for_window(
+    cands_ordered: list[dict[str, Any]],
+    r1_scores: np.ndarray,
+    use_dup_clusters: bool = False,
+) -> np.ndarray:
     """Compute Round-2 competition features for descending R1-sorted candidates in one window."""
-    return _build_r2_features_and_prior_kept(cands_ordered, r1_scores)[0]
+    return _build_r2_features_and_prior_kept(cands_ordered, r1_scores, use_dup_clusters=use_dup_clusters)[0]
 
 
 class WindowRanker2Round:
     """2-Round `(curve, window k)` LightGBM/HistGBDT ranker predicting marginal Hungarian gain."""
 
-    def __init__(self, seed: int = 2026, accept_train_delta: float = 0.38):
+    def __init__(self, seed: int = 2026, accept_train_delta: float = 0.38, use_dup_clusters: bool = False):
         self.seed = int(seed)
         self.accept_train_delta = float(accept_train_delta)
+        self.use_dup_clusters = bool(use_dup_clusters)
         self.r1_models: list[Any] = []
         self.r2_models: list[Any] = []
 
@@ -1851,7 +2043,11 @@ class WindowRanker2Round:
         return np.clip(raw, 0.0, 1.0).astype(np.float32)
 
     @staticmethod
-    def build_r2_features_from_r1_oof(well_win_records: list[dict[str, Any]], oof_r1: np.ndarray) -> np.ndarray:
+    def build_r2_features_from_r1_oof(
+        well_win_records: list[dict[str, Any]],
+        oof_r1: np.ndarray,
+        use_dup_clusters: bool = False,
+    ) -> np.ndarray:
         """Assemble stacked Round-2 feature matrix from R1 OOF scores strictly without reading GT."""
         offset = 0
         blocks: list[np.ndarray] = []
@@ -1862,8 +2058,9 @@ class WindowRanker2Round:
             order = sorted(range(m), key=lambda idx: (-float(scores_w[idx]), idx))
             cands_ord = [wr["cands"][idx] for idx in order]
             scores_ord = scores_w[order]
-            blocks.append(_build_r2_features_for_window(cands_ord, scores_ord))
-        return np.vstack(blocks).astype(np.float32) if blocks else np.zeros((0, len(R2_FEATURE_NAMES)), dtype=np.float32)
+            blocks.append(_build_r2_features_for_window(cands_ord, scores_ord, use_dup_clusters=use_dup_clusters))
+        n_feat = len(R2_FEATURE_NAMES_PLUS) if use_dup_clusters else len(R2_FEATURE_NAMES)
+        return np.vstack(blocks).astype(np.float32) if blocks else np.zeros((0, n_feat), dtype=np.float32)
 
     def fit_oof(self, well_win_records: list[dict[str, Any]], n_splits: int = 5) -> np.ndarray:
         """Fit 5-fold OOF Round-1 & Round-2 regressors and return OOF Round-2 scores aligned to records."""
@@ -1923,7 +2120,9 @@ class WindowRanker2Round:
                 cand_ord["oof_r1"] = float(scores_ord[idx_ord])
             wr["_ord_cands"] = cands_ord
 
-            X2_w, prior_kept_per_rank = _build_r2_features_and_prior_kept(cands_ord, scores_ord)
+            X2_w, prior_kept_per_rank = _build_r2_features_and_prior_kept(
+                cands_ord, scores_ord, use_dup_clusters=getattr(self, "use_dup_clusters", False),
+            )
             X2_blocks.append(X2_w)
             for rank, cand in enumerate(cands_ord):
                 prior_f = [cands_ord[p]["f_vec"] for p in prior_kept_per_rank[rank]]
@@ -1993,7 +2192,9 @@ class WindowRanker2Round:
             order = sorted(range(len(cands)), key=lambda idx: (-float(r1_scores[idx]), idx))
             cands_ord = [cands[idx] for idx in order]
             scores_ord = r1_scores[order]
-            X2 = _build_r2_features_for_window(cands_ord, scores_ord)
+            X2 = _build_r2_features_for_window(
+                cands_ord, scores_ord, use_dup_clusters=getattr(self, "use_dup_clusters", False),
+            )
             r2_scores = (
                 np.mean([self._predict_reg(m, X2) for m in self.r2_models], axis=0)
                 if self.r2_models
