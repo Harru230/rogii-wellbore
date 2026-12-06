@@ -25,8 +25,8 @@
 
 ## 3. Aktuálně připravený běh — `Phase 4b` (`prob2x` `v2` 10-ch + `v1` + Linker + `MCF k=2` + 2-Round Ranker)
 - **Colab Notebook (`L4 High-RAM`):** `/Users/adampipal/rogii/notebooks/rogii_l4_colab_phase4b.ipynb`
-  - Automaticky mountne Drive (`/content/drive/MyDrive/rogii`), stáhne `adamppal/rogii-phase4b-code` (`sha256` prefix `2c0871e2`), spustí `run-all`, uloží vše na Drive, nahraje reporty + `.pkl` do privátního datasetu `adamppal/rogii-phase4b-results` a v `finally:` zavolá `runtime.unassign()`.
-  - **Pozor:** Neměnit notebook ani `adamppal/rogii-phase4b-code`, pokud nechceme přepočítávat `sha256[:8] = 2c0871e2` v buňce 1.
+  - Automaticky mountne Drive (`/content/drive/MyDrive/rogii`), stáhne `adamppal/rogii-phase4b-code` (`sha256` prefix `0ea07bff`), spustí `run-all`, uloží vše na Drive, nahraje reporty + `.pkl` do privátního datasetu `adamppal/rogii-phase4b-results` a v `finally:` zavolá `runtime.unassign()`.
+  - **Pozor:** Neměnit notebook ani `adamppal/rogii-phase4b-code`, pokud nechceme přepočítávat `sha256[:8] = 0ea07bff` v buňce 1.
 - **Orchestrátor:** `/Users/adampipal/rogii/scripts/colab_run_phase4b_eval_and_submit.py`
   1. **Step 1 (`kaggle_phase4b_b11_dev280.py`):** 5-fold `b11` OOF (`160–180` vrtů) trénink `EdgeLinkerGBDT` + `MCF (k=2)` + 3 `WindowRanker2Round` ensembly (`C10_Rank2R`, `Dual_Rank2R`, `Union_Rank2R`) -> `phase4b_trained_models.pkl` + `[b12-dev280-nested]` evaluace `P4B_0..P4B_5` (vč. párových delt vůči `D4` a diagnostiky oken s wrap-around skoky).
   2. **Step 2 (`kaggle_sub_phase4b.py`):** Vybere nejjednodušší stage z `CAND_SIMPLICITY_ORDER = ("P4B_2_mcf_k2", "P4B_3_c10_rank2r", "P4B_4_c4b_dual_rank2r", "P4B_5_full_union_rank2r")` v rámci **1 párové SE od nejlepšího na `b11` OOF** (`1-SE` pravidlo parsimonie) a odešle max 1 submisi pouze při splnění **`delta_vs_d4 >= +0.0030` a `P > 0.95`** (předem zapsáno v `DECISION_RULES.md`); uloží `git_commit`, verze balíčků (`SEED=2026`) a SHA-256 hashe do `SUBMISSION_MANIFEST.json`.
@@ -57,7 +57,7 @@ ls -la /Users/adampipal/rogii/work/colab_phase4b_results
   - `adamppal/rogii-v1-weights` (`resnet34d_b01_b10_ema.pt`, `sha256=87af2f3f...`, také na Drive `/content/drive/MyDrive/rogii/runs/resnet34d_b01_b10_full/`).
   - `adamppal/rogii-v2-weights` (`convnext_tiny_v2_b01_b10_ema.pt`, `sha256=c4987bd4...`, také na Drive `/content/drive/MyDrive/rogii/runs/convnext_tiny_v2_b01_b10/`).
   - `adamppal/rogii-p4b-wheels` (13 offline `manylinux x86_64` wheel balíčků).
-  - `adamppal/rogii-phase4b-code` (`rogii_phase4b_repo.tgz.bin`, `sha256=2c0871e2...`).
+  - `adamppal/rogii-phase4b-code` (`rogii_phase4b_repo.tgz.bin`, `sha256=0ea07bff...`).
   - `adamppal/rogii-phase4b-results` (cílový dataset pro výstupy z Colabu).
 
 ---
