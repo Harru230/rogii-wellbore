@@ -229,8 +229,8 @@ def predict_well_v3b_maps(
                     m2_p = 0.5 * (o2_np[j, 3, :hh, :ww] + o2_np[cur_bs + j, 3, :hh, :ww][::-1, :])
                     iz = 0.5 * (o2_np[j, 4, :hh, :ww] + o2_np[cur_bs + j, 4, :hh, :ww][::-1, :])
                     prob_j = np.stack([l2_c10, ens_mix, val, m2_p, iz], axis=0)
-                    # Embeddings are instance-identity descriptors: spatial flip only under V-flip TTA
-                    e_j = 0.5 * (emb_np[j, :, :hh, :ww] + emb_np[cur_bs + j, :, :hh, :ww][:, ::-1, :])
+                    # Forward-only embedding inference: never average instance descriptors across V-flip TTA
+                    e_j = emb_np[j, :, :hh, :ww]
                     e_nrm = np.linalg.norm(e_j, axis=0, keepdims=True)
                     e_j = np.where(e_nrm > 1e-6, e_j / np.maximum(e_nrm, 1e-6), 0.0)
                     acc.add_tile(
@@ -311,6 +311,8 @@ def _b11_v3b_extract_worker(item: tuple) -> dict[str, Any]:
             valley_u8=valley_u8, in_zone_u8=in_zone_u8, mult2_u8=mult2_u8, min_arc_len=12.0, emb_i8=None,
         )
         ce_base, X_base = enumerate_candidate_edges(graph_base, image=img, prob_u8=ens_mix, valley_u8=valley_u8)
+        arc_embs_base = compute_arc_embeddings(graph_base, emb_i8)
+        X_emb_base = compute_edge_embedding_features(graph_base, ce_base, arc_embs_base)
         y_base = label_candidate_edges_gt(graph_base, ce_base, gt_c)
 
         graph_v3b = extract_atomic_reeb_graph(
@@ -339,7 +341,7 @@ def _b11_v3b_extract_worker(item: tuple) -> dict[str, Any]:
                 },
                 f, protocol=pickle.HIGHEST_PROTOCOL,
             )
-        return {"wid": wid, "X_base": X_base, "y_base": y_base, "X_v3b": X_v3b, "X_emb": X_emb, "y_v3b": y_v3b}
+        return {"wid": wid, "X_base": X_base, "X_emb_base": X_emb_base, "y_base": y_base, "X_v3b": X_v3b, "y_v3b": y_v3b}
     finally:
         maps.clear()
         if img is not None:
@@ -443,25 +445,34 @@ def run_v3b_stopgate(
     b11_wids = [str(w) for w in b11_used_df["id"]]
 
     Xb = np.vstack([it["X_base"] for it in b11_items if len(it["X_base"]) > 0]).astype(np.float32)
+    X_emb_base_all = np.vstack([it["X_emb_base"] for it in b11_items if len(it["X_emb_base"]) > 0]).astype(np.float32)
+    Xb_plus_emb = np.hstack([Xb, X_emb_base_all]).astype(np.float32) if len(Xb) > 0 else np.zeros((0, len(EDGE_FEATURE_NAMES) + len(EMB_EDGE_FEATURE_NAMES)), dtype=np.float32)
     yb = np.concatenate([it["y_base"] for it in b11_items if len(it["y_base"]) > 0])
     gb = np.concatenate([np.full(len(it["y_base"]), it["wid"]) for it in b11_items if len(it["y_base"]) > 0])
 
     Xv = np.vstack([it["X_v3b"] for it in b11_items if len(it["X_v3b"]) > 0]).astype(np.float32)
-    X_emb_all = np.vstack([it["X_emb"] for it in b11_items if len(it["X_emb"]) > 0]).astype(np.float32)
     yv = np.concatenate([it["y_v3b"] for it in b11_items if len(it["y_v3b"]) > 0])
     gv = np.concatenate([np.full(len(it["y_v3b"]), it["wid"]) for it in b11_items if len(it["y_v3b"]) > 0])
 
     n_splits = min(5, max(2, len(used_wids)))
     linker_base = EdgeLinkerGBDT(seed=SEED)
     ep_base = linker_base.fit_oof(Xb, yb, gb, n_splits=n_splits)
+    linker_base_plus_emb = EdgeLinkerGBDT(seed=SEED)
+    ep_base_plus_emb = linker_base_plus_emb.fit_oof(Xb_plus_emb, yb, gb, n_splits=n_splits)
+
     linker_v3b = EdgeLinkerGBDT(seed=SEED)
     ep_v3b = linker_v3b.fit_oof(Xv, yv, gv, n_splits=n_splits)
 
+    # Gate (a): exact apples-to-apples comparison on identical `graph_base` crossing edges
     cross_b = (Xb[:, 0] > 0.5) | (Xb[:, 10] > 1.5) | (Xb[:, 11] > 1.5)
-    cross_v = (Xv[:, 0] > 0.5) | (Xv[:, 10] > 1.5) | (Xv[:, 11] > 1.5)
-    base_cross_auc = float(roc_auc_score(yb[cross_b], ep_base[cross_b])) if np.any(cross_b) and len(np.unique(yb[cross_b])) > 1 else float(roc_auc_score(yb, ep_base))
-    v3b_cross_auc = float(roc_auc_score(yv[cross_v], ep_v3b[cross_v])) if np.any(cross_v) and len(np.unique(yv[cross_v])) > 1 else float(roc_auc_score(yv, ep_v3b))
-    raw_emb_cos_auc = float(roc_auc_score(yv[cross_v], X_emb_all[cross_v, 0])) if np.any(cross_v) and len(np.unique(yv[cross_v])) > 1 else 0.5
+    if np.any(cross_b) and len(np.unique(yb[cross_b])) > 1:
+        base_cross_auc = float(roc_auc_score(yb[cross_b], ep_base[cross_b]))
+        v3b_cross_auc = float(roc_auc_score(yb[cross_b], ep_base_plus_emb[cross_b]))
+        raw_emb_cos_auc = float(roc_auc_score(yb[cross_b], X_emb_base_all[cross_b, 0]))
+    else:
+        base_cross_auc = float(roc_auc_score(yb, ep_base))
+        v3b_cross_auc = float(roc_auc_score(yb, ep_base_plus_emb))
+        raw_emb_cos_auc = float(roc_auc_score(yb, X_emb_base_all[:, 0])) if len(np.unique(yb)) > 1 else 0.5
 
     ep_b_map, ep_v_map = {}, {}
     ob, ov = 0, 0

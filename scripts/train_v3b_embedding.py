@@ -222,7 +222,10 @@ def train_v3b_embedding(
         len(rows), int(wells_per_epoch), int(epochs), WELL_CHUNK, CROPS_PER_WELL, int(micro_batch), int(grad_accum), n_gpus=1
     )
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, total_steps), eta_min=1e-6)
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    try:
+        scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    except AttributeError:
+        scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
 
     start_ep, global_step = 0, 0
     ckpt_p, ckpt = resolve_resume_checkpoint(out_p, explicit_resume=resume_ckpt, auto_resume=auto_resume)
