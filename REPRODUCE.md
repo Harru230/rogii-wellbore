@@ -9,8 +9,8 @@
 
 ## 2. Strict Data Split Isolation (Zero Leakage)
 1. **`b01..b10` (`4,987` wells):** Neural segmentation / multi-head training ONLY (`v1` and `v2`).
-2. **`b11` (`n=160–180` wells):** Strict out-of-fold (`5`-fold well-grouped `GroupKFold`) training & threshold selection for `Phase 4b` (`EdgeLinkerGBDT`, `tau_edge`, `WindowRanker2Round` R1/R2 + `(tau_first, tau_win, alpha_pq)`). Stage winner among candidate post-processors is selected strictly by `b11` OOF PQ.
-3. **`b12 dev280` (`seen80 + fresh200`):** Validation & paired-bootstrap gate vs `D4` (`P4B_1_d4_ens_ref`, requiring `delta_vs_d4 >= +0.0020` and `P > 0.95`).
+2. **`b11` (`n=160–180` wells):** Strict out-of-fold (`5`-fold well-grouped `GroupKFold`) training & threshold selection for `Phase 4b` (`EdgeLinkerGBDT`, `tau_edge`, `WindowRanker2Round` R1/R2 + `(tau_first, tau_win, alpha_pq)`). Stage winner among `CAND_SIMPLICITY_ORDER` is selected strictly by the `1-SE` parsimony rule (simplest stage within 1 paired bootstrap SE of best on `b11` OOF PQ).
+3. **`b12 dev280` (`seen80 + fresh200`):** Validation & paired-bootstrap gate vs `D4` (`P4B_1_d4_ens_ref`, requiring `delta_vs_d4 >= +0.0030` and `P > 0.95`).
 4. **`b12 holdout135` (`135` wells):** Strictly locked until final pre-freeze evaluation (`2026-12-18`).
 
 ## 3. Verified Model Checkpoints (`SHA-256`)
