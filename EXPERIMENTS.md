@@ -655,6 +655,36 @@ Run: Google Colab `G4` (`NVIDIA RTX PRO 6000 Blackwell`, `95.0 GB VRAM`, `176.9 
 | `P4B_1_d4_ens_ref` | `3641` | `0.7741` | `6560` | `0.7904` | `+0.0164` | `83.1%` |
 | `P4B_5_full_union_rank2r` | `3641` | `0.8472` | `6560` | `0.8722` | `+0.0250` | `82.7%` |
 
+---
+
+## `Phase 4b` 50-Well Eval-vs-Test Parity & 7-Bucket Missed / 6-Bucket Spurious Forensics (`2026-12-07`, `adamppal/rogii-phase4b-audit50`)
+- **Run:** Kaggle `2x T4` (`212.2 min`), `50` stratified `dev280` wells (`14 seen80 + 36 fresh200`, `holdout135` 100% untouched), `1,936` scoring windows (`GT/win=4.24`). Source: `work/kaggle_out/rogii-phase4b-audit50/phase4b_parity_and_errors_summary.json` & `phase4b_parity_and_errors_report.txt`.
+- **Parity (`eval` vs `kaggle_sub_phase4b._sub_p4b_worker`):** **`parity_pass = True`**, **`max_abs_pq_diff = 0.000000`**, **`exact_json_matches = 100/100`**, `max_local_vs_official_diff = 4.44e-16`.
+  - Poznámka ke vzorku: průměr na této `n=50` podkohortě (`0.8646` / `0.8681`) leží `+2.7 SE` nad plným `[b12-dev280-nested]` (`0.7909` / `0.7960`), zatímco párový rozdíl `P4B_5 - P4B_4 = +0.0035` je konzistentní a shoda `eval == sub` je 100/100 bitově přesná.
+- **Souhrn per-stage (`n=50`, `1,936` oken):**
+  - `P4B_4_c4b_dual_rank2r`: `eval_pq=0.8646 | sub_pq=0.8646 | PQ_if_matched_F1=1.0: 0.9047 | pred/win=3.69 | matched/win=3.48 | matched_F mean=0.9266 (p50=0.9972)`
+  - `P4B_5_full_union_rank2r`: `eval_pq=0.8681 | sub_pq=0.8681 | PQ_if_matched_F1=1.0: 0.9111 | pred/win=4.06 | matched/win=3.70 | matched_F mean=0.9161 (p50=0.9961)`
+
+### 7-Bucket `MISSED` & 6-Bucket `SPURIOUS` Breakdown (`1,936` windows)
+| Bucket | `P4B_4` Count (`Share`, `/win`) | `P4B_5` Count (`Share`, `/win`) | Implikace pro další vývoj |
+|---|---:|---:|---|
+| **MISSED total** | `1469` | `1039` | `P4B_5` snižuje `missed` o `29.3%` (`-430`) |
+| `1_neural_fn` | `31` (`2.1%`, `0.016`) | `31` (`3.0%`, `0.016`) | Neural detekce je prakticky saturovaná |
+| `2_hyst_thresh_fn` | `39` (`2.7%`, `0.020`) | `39` (`3.8%`, `0.020`) | Minimální ztráta na prahu hystereze |
+| `3_reeb_or_minlen_fn` | `5` (`0.3%`, `0.003`) | `5` (`0.5%`, `0.003`) | Zanedbatelné |
+| `4_ranker_filtered` | `343` (`23.3%`, `0.177`) | `244` (`23.5%`, `0.126`) | Ranker filtruje pravé dráhy |
+| `5_shared_stem_stolen` | `655` (`44.6%`, `0.338`) | `457` (`44.0%`, `0.236`) | Největší missed bucket -> `v3-B` embedding + `split_runs_by_embedding` |
+| `6_chimera_or_merged` | `318` (`21.6%`, `0.164`) | `198` (`19.1%`, `0.102`) | `[6a_multi_gt=194, 6b_non_gt=4]` -> `v3-B` rozdělení chimér |
+| `7_over_fragmented` | `78` (`5.3%`, `0.040`) | `65` (`6.3%`, `0.034`) | `[7a_linkable=0]` -> zbývající fragmentace bez triviálního linku |
+| **SPURIOUS total** | `413` | `699` | `P4B_5` přidává `+286` spurious (`+184` duplikátů!) |
+| `1_dup_of_matched_gt` | `111` (`26.9%`, `0.057`) | `295` (`42.2%`, `0.152`) | Největší spurious bucket v `P4B_5` -> `Phase 4b+` R2 cluster fusion |
+| `2_frag_of_unmatched_gt` | `19` (`4.6%`, `0.010`) | `29` (`4.1%`, `0.015`) | Malý podíl |
+| `3_mixed_multi_gt_chimera` | `152` (`36.8%`, `0.079`) | `224` (`32.0%`, `0.116`) | Přímý cíl pro `v3-B` embedding + `split_runs_by_embedding` |
+| `4_grid_line` | `13` (`3.1%`, `0.007`) | `12` (`1.7%`, `0.006`) | Prakticky vyřešeno |
+| `5_unannotated_ink` | `118` (`28.6%`, `0.061`) | `139` (`19.9%`, `0.072`) | Neanotovaný inkoust mimo GT |
+| `6_bg_noise` | `0` (`0.0%`, `0.000`) | `0` (`0.0%`, `0.000`) | Čisté pozadí |
+
+
 
 
 

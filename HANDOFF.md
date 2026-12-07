@@ -23,7 +23,11 @@
   - **`b11` OOF (`EdgeLinker ROC-AUC=0.9337`, `tau_edge=0.35`):** `P4B_2_mcf_k2=0.5926`, `P4B_3_c10_rank2r=0.8021`, **`P4B_4_c4b_dual_rank2r=0.8215`** (`1-SE` selected), **`P4B_5_full_union_rank2r=0.8235`**.
   - **`[b12-dev280-nested]`:** `P4B_1_d4_ens_ref=0.7304` -> `P4B_3_c10_rank2r=0.7738` (`+0.0434`, `spur/w=0.43`) -> **`P4B_4_c4b_dual_rank2r=0.7909`** (**`+0.0605` vs `D4`**, `P=1.0000`, `pairs/w=3.35`, `missed/w=1.20`, `spur/w=0.43`) -> **`P4B_5_full_union_rank2r=0.7960`** (**`+0.0657` vs `D4`**, `P=1.0000`, `pairs/w=3.60`, `missed/w=0.95`, `spur/w=0.62`; `fresh200=0.7986`).
   - **Jump-window diagnostika:** `jump_override=False` (`gap=+0.0250 < 0.05`, `jump_GT_recall=82.7%`). **`Branch A`** (`>= +0.0100 & P > 0.95`), `submit_gate_passed=True`.
-  - **Záloha:** Všechny 4 výstupy (`phase4b_dev280_summary.json`, `phase4b_dev280_report.txt`, `WINNING_STAGE_SELECTION.json`, `phase4b_trained_models.pkl`) jsou zazálohovány v privátním Kaggle datasetu `adamppal/rogii-phase4b-results`. Step 2/2 (`1,000` testovacích vrtů -> Public LB) čeká na spuštění v Safari / na `RTX A6000` / na `Kaggle 2x T4`.
+  - **50-well `eval`-vs-`sub` parita & forenzní rozpad (`adamppal/rogii-phase4b-audit50`, `2026-12-07`):**
+    - **`parity_pass = True`**, **`max_abs_pq_diff = 0.000000`**, **`exact_json_matches = 100/100`** (`P4B_4=0.8646`, `P4B_5=0.8681` na `n=50` podvzorku, `1,936` oken).
+    - `P4B_5` `MISSED=1039`: `5_shared_stem_stolen=457 (44.0%)`, `4_ranker_filtered=244 (23.5%)`, `6_chimera_or_merged=198 (19.1%)`, `7_over_fragmented=65 (6.3%)`, `1..3 neural/hyst/reeb=75 (7.2%)`.
+    - `P4B_5` `SPURIOUS=699`: `1_dup_of_matched_gt=295 (42.2%)`, `3_mixed_multi_gt_chimera=224 (32.0%)`, `5_unannotated_ink=139 (19.9%)`.
+  - **Záloha:** Všechny 4 výstupy (`phase4b_dev280_summary.json`, `phase4b_dev280_report.txt`, `WINNING_STAGE_SELECTION.json`, `phase4b_trained_models.pkl`) jsou zazálohovány v privátním Kaggle datasetu `adamppal/rogii-phase4b-results`. Kernel `adamppal/rogii-sub-phase4b-p4b4` běží na Kaggle pro finální `1,000`-well `P4B_4` submisi.
 
 ---
 
