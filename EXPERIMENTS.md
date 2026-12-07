@@ -689,3 +689,13 @@ Run: Google Colab `G4` (`NVIDIA RTX PRO 6000 Blackwell`, `95.0 GB VRAM`, `176.9 
 
 
 
+
+---
+
+## `Phase 4b-2` Live Public LB (`2026-12-07 18:23 UTC`)
+- **Submise:** `P4B_4_c4b_dual_rank2r` (`1-SE` parsimonie winner, `SubmissionStatus.COMPLETE`, `2026-12-07 18:23:15 UTC`).
+- **Live Public LB:** **`0.7828`** (**`+0.0682`** oproti `Phase 3d` `D2_v2_c10_c4b = 0.7146`, rozdíl vůči `[b12-dev280-nested] = 0.7909` činí `-0.0081`).
+- **Validace souboru `submission.csv.zip` (`276.3 MB`):** `rows=1000`, `unique_ids=1000`, `valid_json=1000/1000`, `non_empty=1000/1000`, `total_curves=5706`, `min/med/max_curves=1/5.0/26`.
+- **SHA-256:** `f9dfa9c19e96821a19f1753ef808a183d8c114fd65b760c5efbcfc643ebced65`.
+- **Dvoufázový běh na Kaggle `2x T4`:** Part 1 (`adamppal/rogii-sub-phase4b-p4b4`, `428/1000` největších vrtů za `11.4h`) -> Part 2 (`adamppal/rogii-sub-phase4b-p4b4-part2`, zbývajících `572/1000` vrtů za `212.1 min` / `3.54h`).
+- **Další spuštěný běh:** `Phase 4b+` 4-ramenná párová ablace (`adamppal/rogii-phase4b-plus-ablation`) na Kaggle `2x T4`.

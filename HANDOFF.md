@@ -1,4 +1,4 @@
-# ROGII Wellbore Curves Recognition — Session Handoff (`2026-12-04 20:10 CET`)
+# ROGII Wellbore Curves Recognition — Session Handoff (`2026-12-07 19:27 CET`)
 
 ## 1. Cíl, Deadliny & Striktní Pravidla
 - **Soutěž:** Kaggle `rogii-2-wellbore-curve-tracing` (`Curve-PQ`: `TAU=4.0 px`, `STEP=1.0 px`, `MIN_LEN=50 px`, `PAIR_F_MIN=0.5`, `WINDOW=1600`).
@@ -27,7 +27,8 @@
     - **`parity_pass = True`**, **`max_abs_pq_diff = 0.000000`**, **`exact_json_matches = 100/100`** (`P4B_4=0.8646`, `P4B_5=0.8681` na `n=50` podvzorku, `1,936` oken).
     - `P4B_5` `MISSED=1039`: `5_shared_stem_stolen=457 (44.0%)`, `4_ranker_filtered=244 (23.5%)`, `6_chimera_or_merged=198 (19.1%)`, `7_over_fragmented=65 (6.3%)`, `1..3 neural/hyst/reeb=75 (7.2%)`.
     - `P4B_5` `SPURIOUS=699`: `1_dup_of_matched_gt=295 (42.2%)`, `3_mixed_multi_gt_chimera=224 (32.0%)`, `5_unannotated_ink=139 (19.9%)`.
-  - **Záloha:** Všechny 4 výstupy (`phase4b_dev280_summary.json`, `phase4b_dev280_report.txt`, `WINNING_STAGE_SELECTION.json`, `phase4b_trained_models.pkl`) jsou zazálohovány v privátním Kaggle datasetu `adamppal/rogii-phase4b-results`. Kernel `adamppal/rogii-sub-phase4b-p4b4` běží na Kaggle pro finální `1,000`-well `P4B_4` submisi.
+  - **`Phase 4b-2` Live Public LB (`2026-12-07 18:23:15 UTC`):** **`0.7828` Live Public LB** (`P4B_4_c4b_dual_rank2r`, **`+0.0682`** vs `D2=0.7146`, gap vs `[b12-dev280-nested]=0.7909` je `-0.0081`; `non_empty=1000/1000`, `5706` křivek, `sha256=f9dfa9c19e96821a19f1753ef808a183d8c114fd65b760c5efbcfc643ebced65`).
+  - **Záloha & Další běh:** Všechny 4 výstupy (`phase4b_dev280_summary.json`, `phase4b_dev280_report.txt`, `WINNING_STAGE_SELECTION.json`, `phase4b_trained_models.pkl`) jsou zazálohovány v privátním Kaggle datasetu `adamppal/rogii-phase4b-results`. Dvoufázová submise `P4B_4` (`adamppal/rogii-sub-phase4b-p4b4` `428/1000` + `adamppal/rogii-sub-phase4b-p4b4-part2` `572/1000`) je kompletní a na Kaggle `2x T4` je spuštěna 4-arm ablace `Phase 4b+` (`adamppal/rogii-phase4b-plus-ablation`).
 
 ---
 
