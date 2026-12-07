@@ -60,6 +60,12 @@ from src.phase4_linker_ranker import (
     solve_dag_mcf_tracks,
 )
 from src.reeb_v9_fast import carve_valley_prob_u8, hysteresis_mask, slice_and_pack_window_slots
+from src.claude_diagnostics import (
+    aggregate_claude_diagnostics,
+    analyze_claude_well_diagnostics,
+    compute_window_chimera_split_oracle,
+    format_claude_diagnostics_report,
+)
 from src.v2_extra_infer import EXT_ALL_MAP_NAMES, predict_well_ext_maps
 from scripts.kaggle_phase4b_b11_dev280 import (
     EXPECTED_V1_SHA_PREFIX,
@@ -138,7 +144,11 @@ def _load_and_unlink_ext_maps(p_paths: dict[str, str]) -> dict[str, np.ndarray]:
     return maps
 
 
-def _extract_graph_plus_and_c4b_tracks(img: np.ndarray, maps: dict[str, np.ndarray]) -> dict[str, Any]:
+def _extract_graph_plus_and_c4b_tracks(
+    img: np.ndarray,
+    maps: dict[str, np.ndarray],
+    gt_curves_oracle: Any = None,
+) -> dict[str, Any]:
     v2_c10 = maps["v2_c10"]
     ens_mix = maps["ens_mix"]
     valley_u8 = maps["valley_u8"]
@@ -160,6 +170,29 @@ def _extract_graph_plus_and_c4b_tracks(img: np.ndarray, maps: dict[str, np.ndarr
         mult2_u8=mult2_u8,
         min_arc_len=12.0,
     )
+    graph_o1 = None
+    cand_edges_o1 = None
+    X_edge_o1 = None
+    if gt_curves_oracle is not None:
+        graph_o1 = extract_atomic_reeb_graph(
+            fg,
+            image=img,
+            prob_u8=v2_c10,
+            split_prob_u8=prob_eff,
+            ens_prob_u8=ens_mix,
+            valley_u8=valley_u8,
+            in_zone_u8=in_zone_u8,
+            mult2_u8=mult2_u8,
+            min_arc_len=12.0,
+            gt_curves_oracle=gt_curves_oracle,
+        )
+        cand_edges_o1, X_edge_o1 = enumerate_candidate_edges(
+            graph_o1,
+            image=img,
+            prob_u8=ens_mix,
+            valley_u8=valley_u8,
+            use_v2_extra=False,
+        )
     del fg, prob_eff
 
     cand_edges, X_edge_plus = enumerate_candidate_edges(
@@ -196,6 +229,9 @@ def _extract_graph_plus_and_c4b_tracks(img: np.ndarray, maps: dict[str, np.ndarr
         "cand_edges": cand_edges,
         "X_edge_base": X_edge_base,
         "X_edge_plus": X_edge_plus,
+        "graph_o1": graph_o1,
+        "cand_edges_o1": cand_edges_o1,
+        "X_edge_o1": X_edge_o1,
         "c10_tracks": c10_tracks,
         "ens_tracks": ens_tracks,
     }
@@ -211,8 +247,9 @@ def _b11_ext_extract_worker(item: tuple) -> dict[str, Any]:
         with Image.open(img_p) as im:
             img = np.asarray(im.convert("RGB"), dtype=np.uint8)
         W = int(img.shape[1])
-        ext = _extract_graph_plus_and_c4b_tracks(img, maps)
+        ext = _extract_graph_plus_and_c4b_tracks(img, maps, gt_curves_oracle=gt_c)
         y_edge = label_candidate_edges_gt(ext["graph"], ext["cand_edges"], gt_c)
+        y_edge_o1 = label_candidate_edges_gt(ext["graph_o1"], ext["cand_edges_o1"], gt_c)
         os.makedirs(b11_cache_dir, exist_ok=True)
         cache_p = os.path.join(b11_cache_dir, f"{wid}.pkl")
         with open(cache_p, "wb") as f:
@@ -222,6 +259,9 @@ def _b11_ext_extract_worker(item: tuple) -> dict[str, Any]:
                     "img_w": W,
                     "graph": ext["graph"],
                     "cand_edges": ext["cand_edges"],
+                    "graph_o1": ext["graph_o1"],
+                    "cand_edges_o1": ext["cand_edges_o1"],
+                    "y_edge_o1": y_edge_o1,
                     "c10_tracks": ext["c10_tracks"],
                     "ens_tracks": ext["ens_tracks"],
                     "gt_json": gt_c,
@@ -235,6 +275,8 @@ def _b11_ext_extract_worker(item: tuple) -> dict[str, Any]:
             "X_edge_base": ext["X_edge_base"],
             "X_edge_plus": ext["X_edge_plus"],
             "y_edge": y_edge,
+            "X_edge_o1": ext["X_edge_o1"],
+            "y_edge_o1": y_edge_o1,
         }
     finally:
         maps.clear()
@@ -245,7 +287,7 @@ def _b11_ext_extract_worker(item: tuple) -> dict[str, Any]:
 
 def _mcf_ext_track_worker(item: tuple) -> dict[str, Any]:
     warnings.filterwarnings("ignore", message="X does not have valid feature names.*")
-    wid, cache_p, ep_base, tau_base, ep_plus, tau_plus = item
+    wid, cache_p, ep_base, tau_base, ep_plus, tau_plus, ep_o1, tau_o1 = item
     with open(cache_p, "rb") as f:
         rec = pickle.load(f)
     img_w = int(rec["img_w"])
@@ -259,15 +301,25 @@ def _mcf_ext_track_worker(item: tuple) -> dict[str, Any]:
     tr_k2_plus = solve_dag_mcf_tracks(
         rec["graph"], rec["cand_edges"], ep_plus, tau_edge=tau_plus, enable_k2=True, backend="auto", min_track_len=80.0, dp_tol=1.0
     )
+    tr_k2_o1 = solve_dag_mcf_tracks(
+        rec["graph_o1"], rec["cand_edges_o1"], ep_o1, tau_edge=tau_o1, enable_k2=True, backend="auto", min_track_len=80.0, dp_tol=1.0
+    )
+    tr_k2_o2 = solve_dag_mcf_tracks(
+        rec["graph_o1"], rec["cand_edges_o1"], rec["y_edge_o1"].astype(np.float64), tau_edge=0.50, enable_k2=True, backend="auto", min_track_len=80.0, dp_tol=1.0
+    )
 
     _, _, wr_dual = build_window_training_data_for_well(c10_tracks + ens_tracks, img_w, gt_json, zone_json, wid)
     _, _, wr_union_base = build_window_training_data_for_well(tr_k2_base + c10_tracks + ens_tracks, img_w, gt_json, zone_json, wid)
     _, _, wr_union_plus = build_window_training_data_for_well(tr_k2_plus + c10_tracks + ens_tracks, img_w, gt_json, zone_json, wid)
+    _, _, wr_union_o1 = build_window_training_data_for_well(tr_k2_o1 + c10_tracks + ens_tracks, img_w, gt_json, zone_json, wid)
+    _, _, wr_union_o2 = build_window_training_data_for_well(tr_k2_o2 + c10_tracks + ens_tracks, img_w, gt_json, zone_json, wid)
     return {
         "wid": wid,
         "wr_dual": wr_dual,
         "wr_union_base": wr_union_base,
         "wr_union_plus": wr_union_plus,
+        "wr_union_o1": wr_union_o1,
+        "wr_union_o2": wr_union_o2,
     }
 
 
@@ -445,8 +497,17 @@ def _eval_b12_p4b_plus_worker(item: tuple) -> dict[str, Any]:
         ens_tracks = ext["ens_tracks"]
 
         ep_base = ctx["linker_base"].predict_proba(ext["X_edge_base"])
+        flow_info_base: dict[str, Any] = {}
         tr_k2_base = solve_dag_mcf_tracks(
-            graph, cand_edges, ep_base, tau_edge=float(ctx["tau_base"]), enable_k2=True, backend="auto", min_track_len=80.0, dp_tol=1.0
+            graph,
+            cand_edges,
+            ep_base,
+            tau_edge=float(ctx["tau_base"]),
+            enable_k2=True,
+            backend="auto",
+            min_track_len=80.0,
+            dp_tol=1.0,
+            out_flow_info=flow_info_base,
         )
         ep_plus = ctx["linker_plus"].predict_proba(ext["X_edge_plus"])
         tr_k2_plus = solve_dag_mcf_tracks(
@@ -458,6 +519,7 @@ def _eval_b12_p4b_plus_worker(item: tuple) -> dict[str, Any]:
         pool_union_plus = tr_k2_plus + pool_dual
 
         scores: dict[str, tuple[float, float, float, float] | None] = {}
+        diag_curves: dict[str, list[Any]] = {}
         arms_cfg = ctx["arms"]
         for arm_name in ARM_ORDER:
             use_v2_extra, _ = ARM_SPECS[arm_name]
@@ -469,7 +531,25 @@ def _eval_b12_p4b_plus_worker(item: tuple) -> dict[str, Any]:
                 tracks = pool_dual if pool_nm == "dual" else (pool_union_plus if use_v2_extra else pool_union_base)
                 curves = ranker.predict_and_pack_curves(tracks, img_w=W, tau_win=tw, tau_first=tf, alpha_pq=apq, round_decimals=0)
                 scores[key] = _score_one(sol_1, wid, curves, metric_mod)
-        return {"wid": wid, "scores": scores}
+                if key in ("ARM_0_base:union", "ARM_2_dup_clusters:union"):
+                    diag_curves[key] = curves
+
+        zone_use = gt_z if z_ok else json.dumps([[0.0, 0.0, float(W), float(H)]])
+        claude_diags = {
+            k: analyze_claude_well_diagnostics(
+                gt_c,
+                zone_use,
+                img,
+                maps,
+                graph,
+                tr_k2_base,
+                flow_info_base,
+                pool_union_base,
+                diag_curves[k],
+            )
+            for k in ("ARM_0_base:union", "ARM_2_dup_clusters:union")
+        }
+        return {"wid": wid, "scores": scores, "claude_diags": claude_diags}
     finally:
         maps.clear()
         if img is not None:
@@ -632,21 +712,37 @@ def run_phase4b_plus_ablation(
     else:
         auc_base_cross, auc_plus_cross = auc_base_all, auc_plus_all
 
+    Xo1_blocks = [it["X_edge_o1"] for it in b11_items if it.get("X_edge_o1") is not None and len(it["X_edge_o1"]) > 0]
+    yo1_blocks = [it["y_edge_o1"] for it in b11_items if it.get("y_edge_o1") is not None and len(it["y_edge_o1"]) > 0]
+    go1_blocks = [np.full(len(it["y_edge_o1"]), it["wid"]) for it in b11_items if it.get("y_edge_o1") is not None and len(it["y_edge_o1"]) > 0]
+    Xo1_all = np.vstack(Xo1_blocks).astype(np.float32) if Xo1_blocks else np.zeros((0, len(EDGE_FEATURE_NAMES)), dtype=np.float32)
+    yo1_all = np.concatenate(yo1_blocks) if yo1_blocks else np.zeros(0, dtype=np.int32)
+    go1_all = np.concatenate(go1_blocks) if go1_blocks else np.zeros(0, dtype=object)
+
+    linker_o1 = EdgeLinkerGBDT(seed=SEED)
+    oof_ep_o1 = linker_o1.fit_oof(Xo1_all, yo1_all, go1_all, n_splits=min(5, max(2, len(np.unique(go1_all)))) if len(go1_all) > 0 else 2)
+    linker_o1.set_single_thread_inference()
+    auc_o1_all = float(roc_auc_score(yo1_all, oof_ep_o1)) if len(np.unique(yo1_all)) > 1 else 0.5
+
     print(
         f"Step 2/4 EdgeLinker b11 OOF AUC: base={auc_base_all:.4f} (cross={auc_base_cross:.4f}) | "
-        f"v2_extra={auc_plus_all:.4f} (cross={auc_plus_cross:.4f})",
+        f"v2_extra={auc_plus_all:.4f} (cross={auc_plus_cross:.4f}) | O1_gt_split={auc_o1_all:.4f}",
         flush=True,
     )
 
-    ep_b_map, ep_p_map = {}, {}
+    ep_b_map, ep_p_map, ep_o1_map = {}, {}, {}
     off = 0
+    off_o1 = 0
     for it in b11_items:
         m = len(it["y_edge"])
         ep_b_map[it["wid"]] = oof_ep_base[off:off + m]
         ep_p_map[it["wid"]] = oof_ep_plus[off:off + m]
         off += m
+        mo1 = len(it["y_edge_o1"]) if it.get("y_edge_o1") is not None else 0
+        ep_o1_map[it["wid"]] = oof_ep_o1[off_o1:off_o1 + mo1]
+        off_o1 += mo1
 
-    def _sweep_tau(ep_map: dict[str, np.ndarray], tag: str) -> float:
+    def _sweep_tau(ep_map: dict[str, np.ndarray], tag: str, graph_key: str = "graph", edge_key: str = "cand_edges") -> float:
         sweep_df = b11_used_df.head(min(48, len(b11_used_df))).copy()
         best_te, best_pq = 0.45, -1.0
         for tau_e in (0.35, 0.45, 0.55):
@@ -654,7 +750,7 @@ def run_phase4b_plus_ablation(
             for w in sweep_df["id"].astype(str):
                 with open(os.path.join(b11_cache_dir, f"{w}.pkl"), "rb") as f:
                     rec = pickle.load(f)
-                trs = solve_dag_mcf_tracks(rec["graph"], rec["cand_edges"], ep_map[w], tau_edge=tau_e, enable_k2=True, backend="auto", min_track_len=80.0)
+                trs = solve_dag_mcf_tracks(rec[graph_key], rec[edge_key], ep_map[w], tau_edge=tau_e, enable_k2=True, backend="auto", min_track_len=80.0)
                 cs, _ = slice_and_pack_window_slots([t["poly"] for t in trs], eps_y=0.6, round_decimals=0) if trs else ([], 0)
                 preds_sw.append(_format_curves_json(cs))
             sub_sw = pd.DataFrame({"id": sweep_df["id"], "curves": preds_sw})
@@ -667,18 +763,21 @@ def run_phase4b_plus_ablation(
 
     tau_base = _sweep_tau(ep_b_map, "base")
     tau_plus = _sweep_tau(ep_p_map, "v2_extra")
+    tau_o1 = _sweep_tau(ep_o1_map, "O1_gt_split", graph_key="graph_o1", edge_key="cand_edges_o1")
 
-    print("Step 3/4: Building MCF k=2 & fitting 4-arm Ranker2R models on b11 OOF...", flush=True)
+    print("Step 3/4: Building MCF k=2 & fitting 4-arm Ranker2R + O1/O2 Chimera Oracle models on b11 OOF...", flush=True)
     mcf_tasks = [
-        (it["wid"], os.path.join(b11_cache_dir, f"{it['wid']}.pkl"), ep_b_map[it["wid"]], tau_base, ep_p_map[it["wid"]], tau_plus)
+        (it["wid"], os.path.join(b11_cache_dir, f"{it['wid']}.pkl"), ep_b_map[it["wid"]], tau_base, ep_p_map[it["wid"]], tau_plus, ep_o1_map[it["wid"]], tau_o1)
         for it in b11_items
     ]
-    wr_dual, wr_union_base, wr_union_plus = [], [], []
+    wr_dual, wr_union_base, wr_union_plus, wr_union_o1, wr_union_o2 = [], [], [], [], []
     with mp.get_context("spawn").Pool(processes=min(3, max(1, cpu_workers)), maxtasksperchild=12) as pool:
         for res in pool.imap(_mcf_ext_track_worker, mcf_tasks):
             wr_dual.extend(res["wr_dual"])
             wr_union_base.extend(res["wr_union_base"])
             wr_union_plus.extend(res["wr_union_plus"])
+            wr_union_o1.extend(res["wr_union_o1"])
+            wr_union_o2.extend(res["wr_union_o2"])
     shutil.rmtree(b11_cache_dir, ignore_errors=True)
 
     arms_trained: dict[str, dict[str, Any]] = {}
@@ -693,7 +792,46 @@ def run_phase4b_plus_ablation(
             arms_trained[arm_name][pool_nm] = {"ranker": ranker, "cfg": cfg}
             b11_oof_table[arm_name][pool_nm] = {"pq": pq_oof, "cfg": list(cfg), "pw": pw_oof}
 
-    del wr_dual, wr_union_base, wr_union_plus, Xb_all, Xp_all, y_all, g_all
+    # O1 / O2 / O3 Chimera Oracle upper bounds on b11 OOF
+    _, _, pq_o1, pw_o1 = _tune_ranker_oof_plus("O1_gt_run_split", wr_union_o1, b11_used_df, b11_wids, metric, use_dup_clusters=False)
+    _, _, pq_o2, pw_o2 = _tune_ranker_oof_plus("O2_gt_run_split_gt_edges", wr_union_o2, b11_used_df, b11_wids, metric, use_dup_clusters=False)
+
+    base_u_cfg = arms_trained["ARM_0_base"]["union"]["cfg"]
+    base_u_preds = _pack_oof_rank2_predictions(
+        wr_union_base, tau_first=float(base_u_cfg[0]), tau_win=float(base_u_cfg[1]), alpha_pq=float(base_u_cfg[2]), target_wids=b11_wids
+    )
+    pw_o3: dict[str, float] = {}
+    o3_chimeras_split = 0
+    for r in b11_used_df.itertuples(index=False):
+        wid_r = str(r.id)
+        pred_json = base_u_preds.get(wid_r, "[]")
+        o3_res = compute_window_chimera_split_oracle(r.curves, pred_json, r.zone)
+        o3_chimeras_split += int(o3_res["n_chimeras_split"])
+        if o3_res["well_pq_oracle"] is not None:
+            pw_o3[wid_r] = float(o3_res["well_pq_oracle"])
+    pq_o3 = float(np.mean(list(pw_o3.values()))) if pw_o3 else 0.0
+
+    ref_base_u_pw = b11_oof_table["ARM_0_base"]["union"]["pw"]
+    o1_boot = _paired_bootstrap(ref_base_u_pw, pw_o1, b11_wids, seed=SEED)
+    o2_boot = _paired_bootstrap(ref_base_u_pw, pw_o2, b11_wids, seed=SEED)
+    o3_boot = _paired_bootstrap(ref_base_u_pw, pw_o3, b11_wids, seed=SEED)
+    b11_oracle_summary: dict[str, Any] = {
+        "ARM_0_base_union": {"pq": float(b11_oof_table["ARM_0_base"]["union"]["pq"])},
+        "O1_gt_run_split": {"pq": float(pq_o1), "delta": float(o1_boot["delta"]), "p": float(o1_boot["p"]), "ci": o1_boot["ci"], "edge_auc": auc_o1_all},
+        "O2_gt_run_split_gt_edges": {"pq": float(pq_o2), "delta": float(o2_boot["delta"]), "p": float(o2_boot["p"]), "ci": o2_boot["ci"]},
+        "O3_window_chimera_split": {"pq": float(pq_o3), "delta": float(o3_boot["delta"]), "p": float(o3_boot["p"]), "ci": o3_boot["ci"], "n_chimeras_split": int(o3_chimeras_split)},
+        "v3b_oracle_gate": {
+            "threshold": 0.015,
+            "o1_delta": float(o1_boot["delta"]),
+            "o2_delta": float(o2_boot["delta"]),
+            "o3_delta": float(o3_boot["delta"]),
+            "o1_pass": bool(o1_boot["delta"] >= 0.015),
+            "o2_pass": bool(o2_boot["delta"] >= 0.015),
+            "v3b_pilot_recommended": bool(o2_boot["delta"] >= 0.015),
+        },
+    }
+
+    del wr_dual, wr_union_base, wr_union_plus, wr_union_o1, wr_union_o2, Xb_all, Xp_all, y_all, g_all, Xo1_all, yo1_all, go1_all
     gc.collect()
 
     b11_deltas: dict[str, dict[str, Any]] = {}
@@ -798,6 +936,16 @@ def run_phase4b_plus_ablation(
         pickle.dump(final_payload, f, protocol=pickle.HIGHEST_PROTOCOL)
     models_pkl_path.unlink(missing_ok=True)
 
+    dev280_diags_agg = {
+        k: aggregate_claude_diagnostics([r["claude_diags"][k] for r in b12_results if "claude_diags" in r and k in r["claude_diags"]])
+        for k in ("ARM_0_base:union", "ARM_2_dup_clusters:union")
+    }
+    claude_diag_payload = {
+        "b11_chimera_oracle": b11_oracle_summary,
+        "dev280_union": dev280_diags_agg,
+    }
+    claude_diag_txt = format_claude_diagnostics_report(b11_oracle_summary, dev280_diags_agg)
+
     summary = {
         "v1_sha": v1_sha,
         "v2_sha": v2_sha,
@@ -812,7 +960,7 @@ def run_phase4b_plus_ablation(
             "plus_all": auc_plus_all,
             "plus_cross": auc_plus_cross,
         },
-        "tau_edge": {"base": tau_base, "plus": tau_plus},
+        "tau_edge": {"base": tau_base, "plus": tau_plus, "o1": tau_o1},
         "b11_oof": {
             arm: {p: {"pq": b11_oof_table[arm][p]["pq"], "cfg": b11_oof_table[arm][p]["cfg"]} for p in POOL_NAMES}
             for arm in ARM_ORDER
@@ -822,6 +970,7 @@ def run_phase4b_plus_ablation(
         "acceptance": acceptance,
         "winning_arm": best_arm,
         "gate_passed": best_arm != "ARM_0_base",
+        "claude_diagnostics": claude_diag_payload,
         "elapsed_min": round((time.time() - t_global) / 60.0, 2),
     }
 
@@ -864,6 +1013,9 @@ def run_phase4b_plus_ablation(
 
     (out_p / "phase4b_plus_report.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
     (out_p / "phase4b_plus_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    (out_p / "claude_diagnostics_report.txt").write_text(claude_diag_txt, encoding="utf-8")
+    (out_p / "claude_diagnostics_summary.json").write_text(json.dumps(claude_diag_payload, indent=2) + "\n", encoding="utf-8")
+    print(claude_diag_txt, flush=True)
     print(f"Phase 4b+ DONE in {summary['elapsed_min']:.1f} min -> {out_p / 'phase4b_plus_report.txt'}", flush=True)
     return summary
 

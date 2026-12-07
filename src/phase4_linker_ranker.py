@@ -305,6 +305,7 @@ def extract_atomic_reeb_graph(
     max_valley_p: float = 0.86,
     min_arc_len: float = 12.0,
     emb_i8: np.ndarray | None = None,
+    gt_curves_oracle: Any = None,
 ) -> dict[str, Any]:
     """Extract non-destructive atomic Reeb arcs with shared-stem multiplicity & rich geometry."""
     run_y, run_x0, run_x1, row_ptr, y_min, H_sub = _extract_runs(fg)
@@ -325,6 +326,21 @@ def extract_atomic_reeb_graph(
             min_prom=min_prom,
             min_peak_p=min_peak_p,
             max_valley_p=max_valley_p,
+        )
+    if gt_curves_oracle is not None:
+        from src.claude_diagnostics import split_runs_by_gt_oracle
+
+        run_y, run_x0, run_x1, row_ptr, split_side, valley_x = split_runs_by_gt_oracle(
+            run_y,
+            run_x0,
+            run_x1,
+            row_ptr,
+            y_min,
+            H_sub,
+            gt_curves_oracle,
+            split_side=split_side,
+            valley_x=valley_x,
+            tau=4.0,
         )
     if emb_i8 is not None:
         from src.v3b_embedding import split_runs_by_embedding
@@ -1209,6 +1225,7 @@ def solve_dag_mcf_tracks(
     backend: str = "auto",
     min_track_len: float = 80.0,
     dp_tol: float = 1.0,
+    out_flow_info: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Solve global DAG min-cost flow (`SimpleMinCostFlow` + `k=2` clone) and trace stitched curves."""
     arcs = graph.get("arcs", [])
@@ -1306,6 +1323,9 @@ def solve_dag_mcf_tracks(
         f_tot = flows[prim_idxs[i]] + (flows[clone_idxs[i]] if clone_idxs[i] is not None else 0)
         arc_rem_flow.append(f_tot)
     arc_flow_tot = list(arc_rem_flow)
+    if out_flow_info is not None:
+        out_flow_info["arc_flow_tot"] = list(arc_flow_tot)
+        out_flow_info["arc_allow_k2"] = [bool(enable_k2 and int(a["stem_mult"]) >= 2) for a in arcs]
 
     # Pair (in_arc -> stem_i -> out_arc) when stem_i has multiplicity 2 via minimal continuity cost.
     paired_next: dict[tuple[int, int], tuple[int, int, float]] = {}  # (prev_or_-1, i) -> (j, etype, p)

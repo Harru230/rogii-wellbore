@@ -244,3 +244,7 @@ def test_run_phase4b_plus_ablation_synthetic_e2e(tmp_path: Path, monkeypatch: py
     assert (out_dir / "phase4b_plus_summary.json").is_file()
     assert (out_dir / "phase4b_plus_report.txt").is_file()
     assert (out_dir / "phase4b_plus_models.pkl").is_file()
+    assert (out_dir / "claude_diagnostics_summary.json").is_file()
+    assert (out_dir / "claude_diagnostics_report.txt").is_file()
+    assert "b11_chimera_oracle" in summary["claude_diagnostics"]
+    assert "ARM_0_base:union" in summary["claude_diagnostics"]["dev280_union"]
