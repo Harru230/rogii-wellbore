@@ -388,6 +388,10 @@ def _run_ext_gpu_pipeline(
     worker_initargs: tuple = (),
     log_every: int = 25,
     label: str = "Phase4b+",
+    max_elapsed_s: float | None = None,
+    t_global_start: float | None = None,
+    checkpoint_cb: Any = None,
+    checkpoint_every: int = 50,
 ) -> list[Any]:
     t_start = time.time()
     os.makedirs(tmp_prob_dir, exist_ok=True)
@@ -408,6 +412,9 @@ def _run_ext_gpu_pipeline(
 
     def _gpu_driver(gi: int) -> None:
         while not errors:
+            if max_elapsed_s is not None and t_global_start is not None and (time.time() - t_global_start) >= max_elapsed_s:
+                print(f"  [{label}] Runtime guard triggered at {(time.time() - t_global_start) / 60:.1f} min, stopping new wells.", flush=True)
+                break
             try:
                 wid, img_p, gt_c, gt_z = work_q.get_nowait()
             except queue.Empty:
@@ -422,13 +429,21 @@ def _run_ext_gpu_pipeline(
                 break
 
             def _on_done(res):
+                snap = None
                 with lock:
                     results.append(res)
                     done_cnt[0] += 1
                     c_done = done_cnt[0]
+                    if checkpoint_cb is not None and (c_done % checkpoint_every == 0 or c_done == len(rows)):
+                        snap = list(results)
                 sem.release()
                 if c_done <= 3 or c_done % log_every == 0 or c_done == len(rows):
                     print(f"  [{label}] {c_done}/{len(rows)} wells ({(time.time() - t_start) / 60:.1f} min)", flush=True)
+                if snap is not None:
+                    try:
+                        checkpoint_cb(snap)
+                    except Exception as cb_exc:
+                        print(f"  [{label}] WARN checkpoint_cb failed: {cb_exc}", flush=True)
 
             def _on_err(exc):
                 with lock:
@@ -817,17 +832,20 @@ def run_phase4b_plus_ablation(
     o3_boot = _paired_bootstrap(ref_base_u_pw, pw_o3, b11_wids, seed=SEED)
     b11_oracle_summary: dict[str, Any] = {
         "ARM_0_base_union": {"pq": float(b11_oof_table["ARM_0_base"]["union"]["pq"])},
-        "O1_gt_run_split": {"pq": float(pq_o1), "delta": float(o1_boot["delta"]), "p": float(o1_boot["p"]), "ci": o1_boot["ci"], "edge_auc": auc_o1_all},
-        "O2_gt_run_split_gt_edges": {"pq": float(pq_o2), "delta": float(o2_boot["delta"]), "p": float(o2_boot["p"]), "ci": o2_boot["ci"]},
-        "O3_window_chimera_split": {"pq": float(pq_o3), "delta": float(o3_boot["delta"]), "p": float(o3_boot["p"]), "ci": o3_boot["ci"], "n_chimeras_split": int(o3_chimeras_split)},
+        "O1_gt_run_split": {"tag": "[oracle]", "pq": float(pq_o1), "delta": float(o1_boot["delta"]), "se": float(o1_boot["se"]), "p": float(o1_boot["p"]), "ci": o1_boot["ci"], "edge_auc": auc_o1_all},
+        "O2_gt_run_split_gt_edges": {"tag": "[oracle]", "pq": float(pq_o2), "delta": float(o2_boot["delta"]), "se": float(o2_boot["se"]), "p": float(o2_boot["p"]), "ci": o2_boot["ci"]},
+        "O3_window_chimera_split": {"tag": "[oracle]", "pq": float(pq_o3), "delta": float(o3_boot["delta"]), "se": float(o3_boot["se"]), "p": float(o3_boot["p"]), "ci": o3_boot["ci"], "n_chimeras_split": int(o3_chimeras_split)},
         "v3b_oracle_gate": {
             "threshold": 0.015,
+            "deciding_oracle": "O1_gt_run_split",
             "o1_delta": float(o1_boot["delta"]),
+            "o1_se": float(o1_boot["se"]),
+            "o1_ci": o1_boot["ci"],
             "o2_delta": float(o2_boot["delta"]),
             "o3_delta": float(o3_boot["delta"]),
             "o1_pass": bool(o1_boot["delta"] >= 0.015),
             "o2_pass": bool(o2_boot["delta"] >= 0.015),
-            "v3b_pilot_recommended": bool(o2_boot["delta"] >= 0.015),
+            "v3b_pilot_recommended": bool(o1_boot["delta"] >= 0.015),
         },
     }
 
@@ -840,6 +858,46 @@ def run_phase4b_plus_ablation(
         b11_deltas[pool_nm] = {}
         for arm_name in ARM_ORDER[1:]:
             b11_deltas[pool_nm][arm_name] = _paired_bootstrap(ref_pw, b11_oof_table[arm_name][pool_nm]["pw"], b11_wids, seed=SEED)
+
+    # Incremental disk checkpoint right after b11 OOF & O1..O3 oracle (never lose if Step 4 times out)
+    b11_ckpt = {
+        "n_b11_train": len(b11_used_df),
+        "edge_oof_auc": {
+            "base_all": auc_base_all,
+            "base_cross": auc_base_cross,
+            "plus_all": auc_plus_all,
+            "plus_cross": auc_plus_cross,
+        },
+        "tau_edge": {"base": tau_base, "plus": tau_plus, "o1": tau_o1},
+        "b11_oof": {
+            arm: {p: {"pq": b11_oof_table[arm][p]["pq"], "cfg": b11_oof_table[arm][p]["cfg"]} for p in POOL_NAMES}
+            for arm in ARM_ORDER
+        },
+        "b11_deltas_vs_base": b11_deltas,
+        "b11_chimera_oracle": b11_oracle_summary,
+        "elapsed_min": round((time.time() - t_global) / 60.0, 2),
+    }
+    (out_p / "b11_stage_checkpoint.json").write_text(json.dumps(b11_ckpt, indent=2) + "\n", encoding="utf-8")
+    b11_txt_lines = [
+        f"=== B11 CHECKPOINT (n={len(b11_used_df)}, elapsed={b11_ckpt['elapsed_min']:.1f} min) ===",
+        format_claude_diagnostics_report(b11_oracle_summary, {}),
+        "--- b11 OOF ARM_0..3 (paired vs ARM_0_base) ---",
+    ]
+    for arm_name in ARM_ORDER:
+        d_pq = b11_oof_table[arm_name]["dual"]["pq"]
+        u_pq = b11_oof_table[arm_name]["union"]["pq"]
+        if arm_name == "ARM_0_base":
+            b11_txt_lines.append(f"  {arm_name:20s} | dual={d_pq:.4f} | union={u_pq:.4f}")
+        else:
+            dd = b11_deltas["dual"][arm_name]
+            ud = b11_deltas["union"][arm_name]
+            b11_txt_lines.append(
+                f"  {arm_name:20s} | dual={d_pq:.4f} ({dd['delta']:+.4f}, SE={dd['se']:.4f}, P={dd['p']:.4f}) | "
+                f"union={u_pq:.4f} ({ud['delta']:+.4f}, SE={ud['se']:.4f}, P={ud['p']:.4f})"
+            )
+    b11_txt = "\n".join(b11_txt_lines) + "\n"
+    (out_p / "b11_oracle_and_oof_report.txt").write_text(b11_txt, encoding="utf-8")
+    print(b11_txt, flush=True)
 
     models_pkl_path = out_p / "phase4b_plus_all_arms_tmp.pkl"
     with open(models_pkl_path, "wb") as f:
@@ -855,6 +913,38 @@ def run_phase4b_plus_ablation(
             protocol=pickle.HIGHEST_PROTOCOL,
         )
 
+    def _dev280_ckpt_cb(snap: list[dict[str, Any]]) -> None:
+        snap_by_wid = {r["wid"]: r["scores"] for r in snap}
+        snap_wids = list(snap_by_wid.keys())
+        snap_deltas: dict[str, Any] = {}
+        for pool_nm in POOL_NAMES:
+            ref_pw = {w: (snap_by_wid[w][f"ARM_0_base:{pool_nm}"][0] if snap_by_wid[w].get(f"ARM_0_base:{pool_nm}") is not None else None) for w in snap_wids}
+            snap_deltas[pool_nm] = {
+                arm_name: _paired_bootstrap(
+                    ref_pw,
+                    {w: (snap_by_wid[w][f"{arm_name}:{pool_nm}"][0] if snap_by_wid[w].get(f"{arm_name}:{pool_nm}") is not None else None) for w in snap_wids},
+                    snap_wids,
+                    seed=SEED,
+                )
+                for arm_name in ARM_ORDER[1:]
+            }
+        snap_diags = {
+            k: aggregate_claude_diagnostics([r["claude_diags"][k] for r in snap if "claude_diags" in r and k in r["claude_diags"]])
+            for k in ("ARM_0_base:union", "ARM_2_dup_clusters:union")
+        }
+        (out_p / "dev280_progress_checkpoint.json").write_text(
+            json.dumps(
+                {
+                    "n_done": len(snap_wids),
+                    "elapsed_min": round((time.time() - t_global) / 60.0, 2),
+                    "deltas_vs_base": snap_deltas,
+                    "dev280_union_diags": snap_diags,
+                },
+                indent=2,
+            ) + "\n",
+            encoding="utf-8",
+        )
+
     b12_rows = sort_rows_lpt([(str(r.id), os.path.join(b12_imgs, f"{r.id}.tif"), r.curves, r.zone) for r in dev280.itertuples(index=False)])
     print(f"Step 4/4: Evaluating 4 arms x 2 pools strictly [nested] on b12-dev280 (n={len(b12_rows)})...", flush=True)
     b12_results = _run_ext_gpu_pipeline(
@@ -864,6 +954,10 @@ def run_phase4b_plus_ablation(
         worker_init=_init_p4b_plus_eval_worker,
         worker_initargs=(str(models_pkl_path), metric_dir),
         log_every=25, label="b12_ext",
+        max_elapsed_s=11.2 * 3600.0,
+        t_global_start=t_global,
+        checkpoint_cb=_dev280_ckpt_cb,
+        checkpoint_every=50,
     )
 
     by_wid = {r["wid"]: r["scores"] for r in b12_results}

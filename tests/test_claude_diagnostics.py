@@ -130,6 +130,9 @@ def test_shared_stem_matched_f_and_ranker_filtered_diagnostics():
     assert agg["missed_buckets"]["4_ranker_filtered"]["count"] == 1
     assert agg["ranker_filtered"]["pos_loo_gt0"] == 1
     assert agg["ranker_filtered"]["mean_pos_delta_pq_per_win"] > 0.05
+    assert agg["ranker_filtered"]["joint_ge005_n_cands"] == 1
+    assert agg["ranker_filtered"]["joint_ge005_mean_delta_pq_per_win"] > 0.05
+    assert agg["ranker_filtered"]["joint_ge005_mean_delta_pq_per_well"] > 0.05
 
     assert agg["missed_buckets"]["5_shared_stem_stolen"]["count"] == 2
     assert agg["shared_stem_stolen"]["buckets"]["1_stem_not_detected_low_m2"]["count"] == 1
@@ -138,3 +141,38 @@ def test_shared_stem_matched_f_and_ranker_filtered_diagnostics():
     assert agg["matched_f"]["tail_lt_090_total"] == 2
     assert agg["matched_f"]["tail_causes"]["1_crossing_identity_swap"]["count"] == 1
     assert agg["matched_f"]["tail_causes"]["2_partial_coverage_truncation"]["count"] == 1
+
+
+def test_ranker_filtered_joint_loo_is_non_additive():
+    H, W = 250, 120
+    img = np.full((H, W, 3), 255, dtype=np.uint8)
+    v2_c10 = np.full((H, W), 230, dtype=np.uint8)
+    ens_mix = np.full((H, W), 230, dtype=np.uint8)
+    zone = [[0.0, 0.0, float(W), float(H)]]
+
+    # Two close GT curves missed via ranker_filtered, and two overlapping rejected candidates
+    g0 = _line_poly(30.0, 30.0, 20.0, 200.0, 181)
+    g1 = _line_poly(31.0, 31.0, 20.0, 200.0, 181)
+    g2 = _line_poly(90.0, 90.0, 20.0, 200.0, 181)
+    # Candidate r0 covers both g0 & g1; candidate r1 covers only g1 (overlapping r0!)
+    r0 = _line_poly(30.5, 30.5, 20.0, 200.0, 181)
+    r1 = _line_poly(31.0, 31.0, 20.0, 200.0, 181)
+    preds = [_line_poly(90.0, 90.0, 20.0, 200.0, 181)]
+    raw_pool = [{"poly": preds[0]}, {"poly": r0}, {"poly": r1}]
+
+    diag = analyze_claude_well_diagnostics(
+        gt_curves_raw=[g0, g1, g2],
+        zone_raw=zone,
+        img=img,
+        maps={"v2_c10": v2_c10, "ens_mix": ens_mix, "mult2_u8": np.zeros((H, W), dtype=np.uint8)},
+        graph={"arcs": []},
+        tr_k2=[],
+        mcf_flow_info={"arc_flow_tot": [], "arc_allow_k2": []},
+        raw_pool_tracks=raw_pool,
+        pred_curves_raw=preds,
+    )
+    agg = aggregate_claude_diagnostics([diag])
+    rf = agg["ranker_filtered"]
+    assert rf["pos_loo_ge005"] == 2
+    assert rf["joint_ge005_n_cands"] >= 1
+    assert rf["joint_ge005_mean_delta_pq_per_win"] < rf["mean_pos_delta_pq_per_win"]

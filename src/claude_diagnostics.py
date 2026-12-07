@@ -444,6 +444,8 @@ def _empty_well_diag() -> dict[str, Any]:
             "pos_loo_ge005": 0,
             "sum_pos_delta_pq": 0.0,
             "sum_all_delta_pq": 0.0,
+            "joint_ge005_n_cands": 0,
+            "joint_ge005_sum_delta_pq": 0.0,
         },
     }
 
@@ -606,6 +608,7 @@ def analyze_claude_well_diagnostics(
         ]
 
         # 2. Disjoint 7-bucket missed waterfall + sub-diagnostics
+        rf_ge005_raw_idxs: list[int] = []
         for gi, gt_pts in enumerate(g_pts_list):
             if gi in g_to_p:
                 continue
@@ -643,6 +646,8 @@ def analyze_claude_well_diagnostics(
                     rf["sum_pos_delta_pq"] += d_pq
                 if d_pq >= 0.05:
                     rf["pos_loo_ge005"] += 1
+                    if best_r not in rf_ge005_raw_idxs:
+                        rf_ge005_raw_idxs.append(best_r)
                 continue
 
             if len(Pw) > 0 and max_f_pred >= PAIR_F_MIN:
@@ -703,6 +708,12 @@ def analyze_claude_well_diagnostics(
                 continue
 
             diag["missed"]["7_over_fragmented"] += 1
+
+        if rf_ge005_raw_idxs:
+            F_joint = np.vstack([F, F_raw[rf_ge005_raw_idxs]]) if len(Pw) > 0 else F_raw[rf_ge005_raw_idxs]
+            pq_joint, _, _, _, _ = _window_pq_from_F(F_joint, len(Gw), len(Pw) + len(rf_ge005_raw_idxs))
+            diag["ranker_filtered"]["joint_ge005_n_cands"] += len(rf_ge005_raw_idxs)
+            diag["ranker_filtered"]["joint_ge005_sum_delta_pq"] += (pq_joint - w_pq)
 
         # 3. Disjoint 6-bucket spurious breakdown
         for pi, p_pts in enumerate(p_pts_list):
@@ -822,6 +833,13 @@ def aggregate_claude_diagnostics(well_diags: list[dict[str, Any]]) -> dict[str, 
     rf_ge005 = sum(int(d["ranker_filtered"]["pos_loo_ge005"]) for d in well_diags)
     rf_sum_pos = sum(float(d["ranker_filtered"]["sum_pos_delta_pq"]) for d in well_diags)
     rf_sum_all = sum(float(d["ranker_filtered"]["sum_all_delta_pq"]) for d in well_diags)
+    rf_joint_n = sum(int(d["ranker_filtered"].get("joint_ge005_n_cands", 0)) for d in well_diags)
+    rf_joint_sum = sum(float(d["ranker_filtered"].get("joint_ge005_sum_delta_pq", 0.0)) for d in well_diags)
+    rf_joint_well_means = [
+        float(d["ranker_filtered"].get("joint_ge005_sum_delta_pq", 0.0)) / float(d["n_windows"])
+        for d in well_diags
+        if int(d["n_windows"]) > 0
+    ]
 
     n_s = sum(int(d["n_single_gt_win"]) for d in well_diags)
     n_m = sum(int(d["n_multi_gt_win"]) for d in well_diags)
@@ -866,6 +884,9 @@ def aggregate_claude_diagnostics(well_diags: list[dict[str, Any]]) -> dict[str, 
             "pos_loo_ge005_frac": rf_ge005 / max(1, rf_tot),
             "mean_pos_delta_pq_per_win": rf_sum_pos / nw_safe,
             "mean_all_delta_pq_per_win": rf_sum_all / nw_safe,
+            "joint_ge005_n_cands": rf_joint_n,
+            "joint_ge005_mean_delta_pq_per_win": rf_joint_sum / nw_safe,
+            "joint_ge005_mean_delta_pq_per_well": float(np.mean(rf_joint_well_means)) if rf_joint_well_means else 0.0,
         },
     }
 
@@ -883,13 +904,19 @@ def format_claude_diagnostics_report(
             continue
         rec = b11_oracle_summary[key]
         if "delta" in rec:
-            L.append(f"  {key:26s} | pq={rec['pq']:.4f} | delta={rec['delta']:+.4f} (P={rec.get('p', 0.0):.4f})")
+            ci = rec.get("ci", [0.0, 0.0])
+            se = rec.get("se", 0.0)
+            tag = rec.get("tag", "[oracle]")
+            L.append(
+                f"  {tag} {key:26s} | pq={rec['pq']:.4f} | "
+                f"delta={rec['delta']:+.4f} (SE={se:.4f}, 95% CI [{ci[0]:+.4f}, {ci[1]:+.4f}], P={rec.get('p', 0.0):.4f})"
+            )
         else:
-            L.append(f"  {key:26s} | pq={rec['pq']:.4f}")
+            L.append(f"  [ref]    {key:26s} | pq={rec['pq']:.4f}")
     L.append(
-        f"  v3-B Oracle Gate (>= +{gate.get('threshold', 0.015):.3f}): "
-        f"O1_pass={gate.get('o1_pass')} O2_pass={gate.get('o2_pass')} -> "
-        f"v3b_pilot_recommended={gate.get('v3b_pilot_recommended')}"
+        f"  v3-B Oracle Gate (O1 ONLY, >= +{gate.get('threshold', 0.015):.3f}): "
+        f"O1_pass={gate.get('o1_pass')} -> v3b_pilot_recommended={gate.get('v3b_pilot_recommended')} "
+        f"(O2/O3 are upper-bound diagnostics only)"
     )
 
     for stage_name, agg in dev280_diags.items():
@@ -930,7 +957,10 @@ def format_claude_diagnostics_report(
             f"  Ranker Filtered LOO (total={rf['total']}): "
             f"pos_LOO>0={rf['pos_loo_gt0']} ({100.0 * rf['pos_loo_gt0_frac']:5.1f}%), "
             f"pos_LOO>=0.05={rf['pos_loo_ge005']} ({100.0 * rf['pos_loo_ge005_frac']:5.1f}%), "
-            f"sum_pos_delta_pq/w={rf['mean_pos_delta_pq_per_win']:+.4f}"
+            f"naive_additive_pos/w={rf['mean_pos_delta_pq_per_win']:+.4f} | "
+            f"joint_add_all_ge005 (n={rf.get('joint_ge005_n_cands', 0)}): "
+            f"delta_pq/w={rf.get('joint_ge005_mean_delta_pq_per_win', 0.0):+.4f} "
+            f"(well={rf.get('joint_ge005_mean_delta_pq_per_well', 0.0):+.4f})"
         )
         L.append(f"  MISSED={agg['missed_total']} | SPURIOUS={agg['spur_total']}")
     return "\n".join(L) + "\n"
