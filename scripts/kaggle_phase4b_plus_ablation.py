@@ -286,9 +286,9 @@ def _b11_ext_extract_worker(item: tuple) -> dict[str, Any]:
         gc.collect()
 
 
-def _mcf_ext_track_worker(item: tuple) -> dict[str, Any]:
+def _build_single_pool_wr_worker(item: tuple) -> list[dict[str, Any]]:
     warnings.filterwarnings("ignore", message="X does not have valid feature names.*")
-    wid, cache_p, ep_base, tau_base, ep_plus, tau_plus, ep_o1, tau_o1 = item
+    wid, cache_p, pool_mode, ep, tau = item
     with open(cache_p, "rb") as f:
         rec = pickle.load(f)
     img_w = int(rec["img_w"])
@@ -296,32 +296,28 @@ def _mcf_ext_track_worker(item: tuple) -> dict[str, Any]:
     c10_tracks = rec["c10_tracks"]
     ens_tracks = rec["ens_tracks"]
 
-    tr_k2_base = solve_dag_mcf_tracks(
-        rec["graph"], rec["cand_edges"], ep_base, tau_edge=tau_base, enable_k2=True, backend="auto", min_track_len=80.0, dp_tol=1.0
-    )
-    tr_k2_plus = solve_dag_mcf_tracks(
-        rec["graph"], rec["cand_edges"], ep_plus, tau_edge=tau_plus, enable_k2=True, backend="auto", min_track_len=80.0, dp_tol=1.0
-    )
-    tr_k2_o1 = solve_dag_mcf_tracks(
-        rec["graph_o1"], rec["cand_edges_o1"], ep_o1, tau_edge=tau_o1, enable_k2=True, backend="auto", min_track_len=80.0, dp_tol=1.0
-    )
-    tr_k2_o2 = solve_dag_mcf_tracks(
-        rec["graph_o1"], rec["cand_edges_o1"], rec["y_edge_o1"].astype(np.float64), tau_edge=0.50, enable_k2=True, backend="auto", min_track_len=80.0, dp_tol=1.0
-    )
+    if pool_mode == "dual":
+        tracks = c10_tracks + ens_tracks
+    elif pool_mode in ("union_base", "union_plus"):
+        tr_k2 = solve_dag_mcf_tracks(
+            rec["graph"], rec["cand_edges"], ep, tau_edge=tau, enable_k2=True, backend="auto", min_track_len=80.0, dp_tol=1.0
+        )
+        tracks = tr_k2 + c10_tracks + ens_tracks
+    elif pool_mode == "union_o1":
+        tr_k2 = solve_dag_mcf_tracks(
+            rec["graph_o1"], rec["cand_edges_o1"], ep, tau_edge=tau, enable_k2=True, backend="auto", min_track_len=80.0, dp_tol=1.0
+        )
+        tracks = tr_k2 + c10_tracks + ens_tracks
+    elif pool_mode == "union_o2":
+        tr_k2 = solve_dag_mcf_tracks(
+            rec["graph_o1"], rec["cand_edges_o1"], rec["y_edge_o1"].astype(np.float64), tau_edge=0.50, enable_k2=True, backend="auto", min_track_len=80.0, dp_tol=1.0
+        )
+        tracks = tr_k2 + c10_tracks + ens_tracks
+    else:
+        raise ValueError(f"Unknown pool_mode={pool_mode!r}")
 
-    _, _, wr_dual = build_window_training_data_for_well(c10_tracks + ens_tracks, img_w, gt_json, zone_json, wid)
-    _, _, wr_union_base = build_window_training_data_for_well(tr_k2_base + c10_tracks + ens_tracks, img_w, gt_json, zone_json, wid)
-    _, _, wr_union_plus = build_window_training_data_for_well(tr_k2_plus + c10_tracks + ens_tracks, img_w, gt_json, zone_json, wid)
-    _, _, wr_union_o1 = build_window_training_data_for_well(tr_k2_o1 + c10_tracks + ens_tracks, img_w, gt_json, zone_json, wid)
-    _, _, wr_union_o2 = build_window_training_data_for_well(tr_k2_o2 + c10_tracks + ens_tracks, img_w, gt_json, zone_json, wid)
-    return {
-        "wid": wid,
-        "wr_dual": wr_dual,
-        "wr_union_base": wr_union_base,
-        "wr_union_plus": wr_union_plus,
-        "wr_union_o1": wr_union_o1,
-        "wr_union_o2": wr_union_o2,
-    }
+    _, _, wr = build_window_training_data_for_well(tracks, img_w, gt_json, zone_json, wid)
+    return wr
 
 
 def _tune_ranker_oof_plus(
@@ -751,16 +747,24 @@ def run_phase4b_plus_ablation(
     )
 
     ep_b_map, ep_p_map, ep_o1_map = {}, {}, {}
+    b11_item_wids: list[str] = []
     off = 0
     off_o1 = 0
     for it in b11_items:
+        wid_i = str(it["wid"])
+        b11_item_wids.append(wid_i)
         m = len(it["y_edge"])
-        ep_b_map[it["wid"]] = oof_ep_base[off:off + m]
-        ep_p_map[it["wid"]] = oof_ep_plus[off:off + m]
+        ep_b_map[wid_i] = oof_ep_base[off:off + m]
+        ep_p_map[wid_i] = oof_ep_plus[off:off + m]
         off += m
         mo1 = len(it["y_edge_o1"]) if it.get("y_edge_o1") is not None else 0
-        ep_o1_map[it["wid"]] = oof_ep_o1[off_o1:off_o1 + mo1]
+        ep_o1_map[wid_i] = oof_ep_o1[off_o1:off_o1 + mo1]
         off_o1 += mo1
+
+    # Free edge feature matrices before tau sweep & Step 3 Ranker2R fitting to prevent OOM
+    del b11_items, Xb_blocks, Xp_blocks, y_blocks, g_blocks, Xb_all, Xp_all, y_all, g_all
+    del Xo1_blocks, yo1_blocks, go1_blocks, Xo1_all, yo1_all, go1_all, oof_ep_base, oof_ep_plus, oof_ep_o1
+    gc.collect()
 
     def _sweep_tau(ep_map: dict[str, np.ndarray], tag: str, graph_key: str = "graph", edge_key: str = "cand_edges") -> float:
         sweep_df = b11_used_df.head(min(48, len(b11_used_df))).copy()
@@ -785,51 +789,82 @@ def run_phase4b_plus_ablation(
     tau_plus = _sweep_tau(ep_p_map, "v2_extra")
     tau_o1 = _sweep_tau(ep_o1_map, "O1_gt_split", graph_key="graph_o1", edge_key="cand_edges_o1")
 
-    print("Step 3/4: Building MCF k=2 & fitting 4-arm Ranker2R + O1/O2 Chimera Oracle models on b11 OOF...", flush=True)
-    mcf_tasks = [
-        (it["wid"], os.path.join(b11_cache_dir, f"{it['wid']}.pkl"), ep_b_map[it["wid"]], tau_base, ep_p_map[it["wid"]], tau_plus, ep_o1_map[it["wid"]], tau_o1)
-        for it in b11_items
-    ]
-    wr_dual, wr_union_base, wr_union_plus, wr_union_o1, wr_union_o2 = [], [], [], [], []
-    with mp.get_context("spawn").Pool(processes=min(3, max(1, cpu_workers)), maxtasksperchild=12) as pool:
-        for res in pool.imap(_mcf_ext_track_worker, mcf_tasks):
-            wr_dual.extend(res["wr_dual"])
-            wr_union_base.extend(res["wr_union_base"])
-            wr_union_plus.extend(res["wr_union_plus"])
-            wr_union_o1.extend(res["wr_union_o1"])
-            wr_union_o2.extend(res["wr_union_o2"])
-    shutil.rmtree(b11_cache_dir, ignore_errors=True)
+    print("Step 3/4: Building MCF k=2 & fitting 4-arm Ranker2R + O1/O2 Chimera Oracle sequentially...", flush=True)
 
-    arms_trained: dict[str, dict[str, Any]] = {}
-    b11_oof_table: dict[str, dict[str, Any]] = {}
-    for arm_name in ARM_ORDER:
-        use_v2_extra, use_dup_clusters = ARM_SPECS[arm_name]
-        arms_trained[arm_name] = {}
-        b11_oof_table[arm_name] = {}
-        for pool_nm in POOL_NAMES:
-            wr_src = wr_dual if pool_nm == "dual" else (wr_union_plus if use_v2_extra else wr_union_base)
-            ranker, cfg, pq_oof, pw_oof = _tune_ranker_oof_plus(f"{arm_name}:{pool_nm}", wr_src, b11_used_df, b11_wids, metric, use_dup_clusters=use_dup_clusters)
-            arms_trained[arm_name][pool_nm] = {"ranker": ranker, "cfg": cfg}
-            b11_oof_table[arm_name][pool_nm] = {"pq": pq_oof, "cfg": list(cfg), "pw": pw_oof}
+    def _collect_wr_pool(pool_mode: str, ep_map: dict[str, np.ndarray] | None, tau: float) -> list[dict[str, Any]]:
+        tasks = [
+            (wid_i, os.path.join(b11_cache_dir, f"{wid_i}.pkl"), pool_mode, ep_map[wid_i] if ep_map is not None else None, tau)
+            for wid_i in b11_item_wids
+        ]
+        wr_out: list[dict[str, Any]] = []
+        with mp.get_context("spawn").Pool(processes=min(3, max(1, cpu_workers)), maxtasksperchild=12) as pool:
+            for wr in pool.imap(_build_single_pool_wr_worker, tasks):
+                wr_out.extend(wr)
+        return wr_out
 
-    # O1 / O2 / O3 Chimera Oracle upper bounds on b11 OOF
-    _, _, pq_o1, pw_o1 = _tune_ranker_oof_plus("O1_gt_run_split", wr_union_o1, b11_used_df, b11_wids, metric, use_dup_clusters=False)
-    _, _, pq_o2, pw_o2 = _tune_ranker_oof_plus("O2_gt_run_split_gt_edges", wr_union_o2, b11_used_df, b11_wids, metric, use_dup_clusters=False)
+    arms_trained: dict[str, dict[str, Any]] = {arm: {} for arm in ARM_ORDER}
+    b11_oof_table: dict[str, dict[str, Any]] = {arm: {} for arm in ARM_ORDER}
 
-    base_u_cfg = arms_trained["ARM_0_base"]["union"]["cfg"]
+    # Pool 1: dual (shared by ARM_0/ARM_1 and ARM_2/ARM_3)
+    wr_dual = _collect_wr_pool("dual", None, 0.0)
+    rk_d0, cfg_d0, pq_d0, pw_d0 = _tune_ranker_oof_plus("ARM_0_base:dual", wr_dual, b11_used_df, b11_wids, metric, use_dup_clusters=False)
+    for arm_n in ("ARM_0_base", "ARM_1_v2_extra"):
+        arms_trained[arm_n]["dual"] = {"ranker": rk_d0, "cfg": cfg_d0}
+        b11_oof_table[arm_n]["dual"] = {"pq": pq_d0, "cfg": list(cfg_d0), "pw": pw_d0}
+    rk_d2, cfg_d2, pq_d2, pw_d2 = _tune_ranker_oof_plus("ARM_2_dup_clusters:dual", wr_dual, b11_used_df, b11_wids, metric, use_dup_clusters=True)
+    for arm_n in ("ARM_2_dup_clusters", "ARM_3_both"):
+        arms_trained[arm_n]["dual"] = {"ranker": rk_d2, "cfg": cfg_d2}
+        b11_oof_table[arm_n]["dual"] = {"pq": pq_d2, "cfg": list(cfg_d2), "pw": pw_d2}
+    del wr_dual
+    gc.collect()
+
+    # Pool 2: union_base + O3 chimera split oracle (must run before ARM_2 overwrites oof_r2)
+    wr_ub = _collect_wr_pool("union_base", ep_b_map, tau_base)
+    rk_u0, cfg_u0, pq_u0, pw_u0 = _tune_ranker_oof_plus("ARM_0_base:union", wr_ub, b11_used_df, b11_wids, metric, use_dup_clusters=False)
+    arms_trained["ARM_0_base"]["union"] = {"ranker": rk_u0, "cfg": cfg_u0}
+    b11_oof_table["ARM_0_base"]["union"] = {"pq": pq_u0, "cfg": list(cfg_u0), "pw": pw_u0}
+
     base_u_preds = _pack_oof_rank2_predictions(
-        wr_union_base, tau_first=float(base_u_cfg[0]), tau_win=float(base_u_cfg[1]), alpha_pq=float(base_u_cfg[2]), target_wids=b11_wids
+        wr_ub, tau_first=float(cfg_u0[0]), tau_win=float(cfg_u0[1]), alpha_pq=float(cfg_u0[2]), target_wids=b11_wids
     )
     pw_o3: dict[str, float] = {}
     o3_chimeras_split = 0
     for r in b11_used_df.itertuples(index=False):
         wid_r = str(r.id)
-        pred_json = base_u_preds.get(wid_r, "[]")
-        o3_res = compute_window_chimera_split_oracle(r.curves, pred_json, r.zone)
+        o3_res = compute_window_chimera_split_oracle(r.curves, base_u_preds.get(wid_r, "[]"), r.zone)
         o3_chimeras_split += int(o3_res["n_chimeras_split"])
         if o3_res["well_pq_oracle"] is not None:
             pw_o3[wid_r] = float(o3_res["well_pq_oracle"])
     pq_o3 = float(np.mean(list(pw_o3.values()))) if pw_o3 else 0.0
+
+    rk_u2, cfg_u2, pq_u2, pw_u2 = _tune_ranker_oof_plus("ARM_2_dup_clusters:union", wr_ub, b11_used_df, b11_wids, metric, use_dup_clusters=True)
+    arms_trained["ARM_2_dup_clusters"]["union"] = {"ranker": rk_u2, "cfg": cfg_u2}
+    b11_oof_table["ARM_2_dup_clusters"]["union"] = {"pq": pq_u2, "cfg": list(cfg_u2), "pw": pw_u2}
+    del wr_ub, base_u_preds
+    gc.collect()
+
+    # Pool 3: union_plus
+    wr_up = _collect_wr_pool("union_plus", ep_p_map, tau_plus)
+    rk_u1, cfg_u1, pq_u1, pw_u1 = _tune_ranker_oof_plus("ARM_1_v2_extra:union", wr_up, b11_used_df, b11_wids, metric, use_dup_clusters=False)
+    arms_trained["ARM_1_v2_extra"]["union"] = {"ranker": rk_u1, "cfg": cfg_u1}
+    b11_oof_table["ARM_1_v2_extra"]["union"] = {"pq": pq_u1, "cfg": list(cfg_u1), "pw": pw_u1}
+    rk_u3, cfg_u3, pq_u3, pw_u3 = _tune_ranker_oof_plus("ARM_3_both:union", wr_up, b11_used_df, b11_wids, metric, use_dup_clusters=True)
+    arms_trained["ARM_3_both"]["union"] = {"ranker": rk_u3, "cfg": cfg_u3}
+    b11_oof_table["ARM_3_both"]["union"] = {"pq": pq_u3, "cfg": list(cfg_u3), "pw": pw_u3}
+    del wr_up
+    gc.collect()
+
+    # Pool 4 & 5: O1 and O2 Chimera Oracles
+    wr_o1 = _collect_wr_pool("union_o1", ep_o1_map, tau_o1)
+    _, _, pq_o1, pw_o1 = _tune_ranker_oof_plus("O1_gt_run_split", wr_o1, b11_used_df, b11_wids, metric, use_dup_clusters=False)
+    del wr_o1
+    gc.collect()
+
+    wr_o2 = _collect_wr_pool("union_o2", None, 0.50)
+    _, _, pq_o2, pw_o2 = _tune_ranker_oof_plus("O2_gt_run_split_gt_edges", wr_o2, b11_used_df, b11_wids, metric, use_dup_clusters=False)
+    del wr_o2, ep_b_map, ep_p_map, ep_o1_map
+    shutil.rmtree(b11_cache_dir, ignore_errors=True)
+    gc.collect()
 
     ref_base_u_pw = b11_oof_table["ARM_0_base"]["union"]["pw"]
     o1_boot = _paired_bootstrap(ref_base_u_pw, pw_o1, b11_wids, seed=SEED)
@@ -854,7 +889,6 @@ def run_phase4b_plus_ablation(
         },
     }
 
-    del wr_dual, wr_union_base, wr_union_plus, wr_union_o1, wr_union_o2, Xb_all, Xp_all, y_all, g_all, Xo1_all, yo1_all, go1_all
     gc.collect()
 
     b11_deltas: dict[str, dict[str, Any]] = {}
