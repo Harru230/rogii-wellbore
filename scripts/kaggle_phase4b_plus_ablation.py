@@ -13,6 +13,7 @@ Evaluates Claude-endorsed Phase 4b+ additions with zero neural retraining:
 from __future__ import annotations
 
 import argparse
+import copy
 import gc
 import importlib
 import json
@@ -641,8 +642,8 @@ def run_phase4b_plus_ablation(
         devices = ["cpu"]
 
     if m1_override is not None and m2_override is not None:
-        v1_nets = [m1_override.to(d).eval() for d in devices]
-        v2_nets = [m2_override.to(d).eval() for d in devices]
+        v1_nets = [copy.deepcopy(m1_override).to(d).eval() for d in devices]
+        v2_nets = [copy.deepcopy(m2_override).to(d).eval() for d in devices]
         v1_sha, v2_sha = "override", "override"
     else:
         v1_path = Path(v1_weights) if v1_weights else Path(find("resnet34d_b01_b10_ema.pt", data_root_str))
@@ -655,18 +656,22 @@ def run_phase4b_plus_ablation(
             assert v2_sha.startswith(EXPECTED_V2_SHA_PREFIX), f"v2 SHA mismatch: {v2_sha}"
 
         ck1 = torch.load(v1_path, map_location="cpu", weights_only=False)
-        base_v1 = build_resnet34d_unet(pretrained=False)
-        base_v1.load_state_dict(ck1["model"] if (isinstance(ck1, dict) and "model" in ck1) else ck1)
-        base_v1.eval()
-        v1_nets = [base_v1.to(d).eval() for d in devices]
-        del ck1
+        sd1 = ck1["model"] if (isinstance(ck1, dict) and "model" in ck1) else ck1
+        v1_nets = []
+        for d in devices:
+            m1 = build_resnet34d_unet(pretrained=False)
+            m1.load_state_dict(sd1)
+            v1_nets.append(m1.to(d).eval())
+        del ck1, sd1
 
         ck2 = torch.load(v2_path, map_location="cpu", weights_only=False)
-        base_v2 = build_convnext_v2_unet(pretrained=False)
-        base_v2.load_state_dict(ck2["model"] if (isinstance(ck2, dict) and "model" in ck2) else ck2)
-        base_v2.eval()
-        v2_nets = [base_v2.to(d).eval() for d in devices]
-        del ck2
+        sd2 = ck2["model"] if (isinstance(ck2, dict) and "model" in ck2) else ck2
+        v2_nets = []
+        for d in devices:
+            m2 = build_convnext_v2_unet(pretrained=False)
+            m2.load_state_dict(sd2)
+            v2_nets.append(m2.to(d).eval())
+        del ck2, sd2
         gc.collect()
 
     b11_csv = find("train_curves_b11.csv", data_root_str)
