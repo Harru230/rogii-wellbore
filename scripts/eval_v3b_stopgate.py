@@ -6,6 +6,7 @@ Gate (b): End-to-end `b11` OOF PQ gain vs `P4B_5` baseline (`delta >= +0.010` an
 from __future__ import annotations
 
 import argparse
+import atexit
 import contextlib
 import gc
 import json
@@ -15,6 +16,7 @@ import pickle
 import queue
 import shutil
 import sys
+import tempfile
 import threading
 import time
 import warnings
@@ -366,10 +368,12 @@ def run_v3b_stopgate(
     out_p = Path(out_dir)
     out_p.mkdir(parents=True, exist_ok=True)
     data_root_str = str(data_root)
-    tmp_prob_str = _pick_fast_scratch_dir("_v3b_sg_prob", str(out_p / "_v3b_sg_prob"))
-    cache_dir = _pick_fast_scratch_dir("_v3b_sg_cache", str(out_p / "_v3b_sg_cache"))
+    tmp_prob_str = os.path.join(tempfile.gettempdir(), f"_v3b_sg_prob_{os.getpid()}")
+    cache_dir = os.path.join(tempfile.gettempdir(), f"_v3b_sg_cache_{os.getpid()}")
     shutil.rmtree(cache_dir, ignore_errors=True)
     shutil.rmtree(tmp_prob_str, ignore_errors=True)
+    atexit.register(shutil.rmtree, cache_dir, True)
+    atexit.register(shutil.rmtree, tmp_prob_str, True)
 
     metric_dir = _prepare_metric_dir_plus(data_root_str)
     if metric_dir not in sys.path:
@@ -410,6 +414,19 @@ def run_v3b_stopgate(
     b11_items: list[dict[str, Any]] = []
     errors: list[BaseException] = []
 
+    def _on_sg_done(res):
+        with lock:
+            b11_items.append(res)
+            c_done = len(b11_items)
+        sem.release()
+        if c_done <= 3 or c_done % 25 == 0 or c_done == len(b11_rows):
+            print(f"  [v3b_sg] {c_done}/{len(b11_rows)} wells ({(time.time() - t_start) / 60:.1f} min)", flush=True)
+
+    def _on_sg_err(exc):
+        with lock:
+            errors.append(exc)
+        sem.release()
+
     def _driver() -> None:
         while not errors:
             try:
@@ -427,8 +444,8 @@ def run_v3b_stopgate(
             cpu_pool.apply_async(
                 _b11_v3b_extract_worker,
                 ((wid, img_p, gt_c, gt_z, p_paths, cache_dir),),
-                callback=lambda res: (lock.acquire(), b11_items.append(res), lock.release(), sem.release()),
-                error_callback=lambda exc: (lock.acquire(), errors.append(exc), lock.release(), sem.release()),
+                callback=_on_sg_done,
+                error_callback=_on_sg_err,
             )
 
     th = threading.Thread(target=_driver, daemon=True)
@@ -483,17 +500,8 @@ def run_v3b_stopgate(
         ob += mb
         ov += mv
 
-    wr_base, wr_v3b = [], []
-    for wid in b11_wids:
-        with open(os.path.join(cache_dir, f"{wid}.pkl"), "rb") as f:
-            rec = pickle.load(f)
-        tr_b = solve_dag_mcf_tracks(rec["graph_base"], rec["ce_base"], ep_b_map[wid], tau_edge=0.45, enable_k2=True, backend="auto", min_track_len=80.0, dp_tol=1.0)
-        tr_v = solve_dag_mcf_tracks(rec["graph_v3b"], rec["ce_v3b"], ep_v_map[wid], tau_edge=0.45, enable_k2=True, backend="auto", min_track_len=80.0, dp_tol=1.0)
-        _, _, wb = build_window_training_data_for_well(tr_b + rec["c10_tracks"] + rec["ens_tracks"], rec["img_w"], rec["gt_json"], rec["zone_json"], wid)
-        _, _, wv = build_window_training_data_for_well(tr_v + rec["c10_tracks"] + rec["ens_tracks"], rec["img_w"], rec["gt_json"], rec["zone_json"], wid)
-        wr_base.extend(wb)
-        wr_v3b.extend(wv)
-    shutil.rmtree(cache_dir, ignore_errors=True)
+    del b11_items, Xb, X_emb_base_all, Xb_plus_emb, yb, gb, Xv, yv, gv, ep_base, ep_base_plus_emb, ep_v3b
+    gc.collect()
 
     def _fit_eval_union(win_recs):
         rk = WindowRanker2Round(seed=SEED, accept_train_delta=0.38)
@@ -505,11 +513,37 @@ def run_v3b_stopgate(
                 off += 1
         pred_map = _pack_oof_rank2_predictions(win_recs, tau_first=0.16, tau_win=0.28, alpha_pq=0.0, target_wids=b11_wids)
         sub_w = pd.DataFrame({"id": b11_wids, "curves": [pred_map[w] for w in b11_wids]})
-        det = metric.score_per_well(b11_used_df, sub_w, "id", details=True, n_jobs=min(8, os.cpu_count() or 1))
+        det = metric.score_per_well(b11_used_df, sub_w, "id", details=True, n_jobs=min(4, os.cpu_count() or 1))
         return {w: (float(det[w][0]) if det.get(w) is not None else None) for w in b11_wids}
 
+    wr_base: list[dict[str, Any]] = []
+    for wid in b11_wids:
+        with open(os.path.join(cache_dir, f"{wid}.pkl"), "rb") as f:
+            rec = pickle.load(f)
+        tr_b = solve_dag_mcf_tracks(rec["graph_base"], rec["ce_base"], ep_b_map[wid], tau_edge=0.45, enable_k2=True, backend="auto", min_track_len=80.0, dp_tol=1.0)
+        _, _, wb = build_window_training_data_for_well(tr_b + rec["c10_tracks"] + rec["ens_tracks"], rec["img_w"], rec["gt_json"], rec["zone_json"], wid)
+        for wr_rec in wb:
+            for cand in wr_rec.get("cands", []):
+                cand.pop("tree", None)
+        wr_base.extend(wb)
     pw_base = _fit_eval_union(wr_base)
+    del wr_base, ep_b_map
+    gc.collect()
+
+    wr_v3b: list[dict[str, Any]] = []
+    for wid in b11_wids:
+        with open(os.path.join(cache_dir, f"{wid}.pkl"), "rb") as f:
+            rec = pickle.load(f)
+        tr_v = solve_dag_mcf_tracks(rec["graph_v3b"], rec["ce_v3b"], ep_v_map[wid], tau_edge=0.45, enable_k2=True, backend="auto", min_track_len=80.0, dp_tol=1.0)
+        _, _, wv = build_window_training_data_for_well(tr_v + rec["c10_tracks"] + rec["ens_tracks"], rec["img_w"], rec["gt_json"], rec["zone_json"], wid)
+        for wr_rec in wv:
+            for cand in wr_rec.get("cands", []):
+                cand.pop("tree", None)
+        wr_v3b.extend(wv)
+    shutil.rmtree(cache_dir, ignore_errors=True)
     pw_v3b = _fit_eval_union(wr_v3b)
+    del wr_v3b, ep_v_map
+    gc.collect()
     boot = _paired_bootstrap(pw_base, pw_v3b, b11_wids, seed=SEED)
 
     dec = evaluate_v3b_stopgate_decision(

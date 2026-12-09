@@ -288,35 +288,33 @@ def _find_best_emb_split_1d(
     cos_split_thr: float,
     min_half_coh: float,
 ) -> tuple[int, float] | None:
-    """Exact O(w * D) prefix-sum 1D 2-means cosine split on `(w, D)` unit embeddings."""
+    """Exact vectorized O(w * D) prefix-sum 1D 2-means cosine split on `(w, D)` unit embeddings."""
     w = int(E.shape[0])
     if w < 4:
         return None
     csum = np.cumsum(E, axis=0)
     tot = csum[-1]
-    best_obj = -1.0
-    best_s = -1
-    for s in range(2, w - 1):
-        sL = csum[s - 1]
-        sR = tot - sL
-        nL = float(np.linalg.norm(sL))
-        nR = float(np.linalg.norm(sR))
-        if nL < 1e-6 or nR < 1e-6:
-            continue
-        cohL = nL / float(s)
-        cohR = nR / float(w - s)
-        if min(cohL, cohR) < float(min_half_coh):
-            continue
-        cos_lr = float(np.dot(sL, sR)) / (nL * nR)
-        if cos_lr > float(cos_split_thr):
-            continue
-        obj = nL + nR  # == s * cohL + (w - s) * cohR
-        if obj > best_obj:
-            best_obj = obj
-            best_s = s
-    if best_s < 0:
+    sL = csum[1:w - 2]  # corresponds to split s in 2..w-2
+    sR = tot[None, :] - sL
+    nL = np.linalg.norm(sL, axis=1)
+    nR = np.linalg.norm(sR, axis=1)
+    lenL = np.arange(2, w - 1, dtype=np.float64)
+    lenR = float(w) - lenL
+    cohL = nL / lenL
+    cohR = nR / lenR
+    min_coh_f = float(min_half_coh)
+    valid = (nL >= 1e-6) & (nR >= 1e-6) & (cohL >= min_coh_f) & (cohR >= min_coh_f)
+    if not np.any(valid):
         return None
-    return best_s, best_obj
+    v_idx = np.flatnonzero(valid)
+    dots = np.einsum("ij,ij->i", sL[v_idx], sR[v_idx])
+    cos_lr = dots / (nL[v_idx] * nR[v_idx])
+    ok = v_idx[cos_lr <= float(cos_split_thr)]
+    if len(ok) == 0:
+        return None
+    objs = nL[ok] + nR[ok]
+    best_i = int(np.argmax(objs))
+    return int(ok[best_i]) + 2, float(objs[best_i])
 
 
 def split_runs_by_embedding(
@@ -337,7 +335,7 @@ def split_runs_by_embedding(
 ):
     """Split chimera horizontal runs by 12D embedding before Reeb graph DAG construction."""
     n_runs = len(run_y)
-    if emb_i8 is None or n_runs == 0:
+    if emb_i8 is None or n_runs == 0 or H_sub <= 0:
         return run_y, run_x0, run_x1, row_ptr, split_side, valley_x
 
     scale = (1.0 / 127.0) if np.issubdtype(emb_i8.dtype, np.integer) else 1.0
@@ -346,71 +344,91 @@ def split_runs_by_embedding(
     if len(cand_idx) == 0:
         return run_y, run_x0, run_x1, row_ptr, split_side, valley_x
 
-    cand_set = set(cand_idx.tolist())
-    new_ry: list[int] = []
-    new_x0: list[int] = []
-    new_x1: list[int] = []
-    new_side: list[int] = []
-    new_vx: list[int] = []
-    any_split = False
-
     def _split_interval(ry: int, a: int, b: int, depth: int) -> list[tuple[int, int]]:
         w = b - a + 1
         if depth >= int(max_splits_per_run) or w < int(min_width):
             return [(a, b)]
         E = (emb_i8[:, ry, a:b + 1].astype(np.float64) * scale).T  # (w, D)
         norms = np.linalg.norm(E, axis=1, keepdims=True)
-        valid = norms[:, 0] > 1e-4
-        if not np.all(valid):
+        if not np.all(norms[:, 0] > 1e-4):
             return [(a, b)]
         E = E / norms
         res = _find_best_emb_split_1d(E, cos_split_thr=cos_split_thr, min_half_coh=min_half_coh)
         if res is None:
             return [(a, b)]
         s, _ = res
-        left = _split_interval(ry, a, a + s - 1, depth + 1)
-        right = _split_interval(ry, a + s, b, depth + 1)
-        return left + right
+        return _split_interval(ry, a, a + s - 1, depth + 1) + _split_interval(ry, a + s, b, depth + 1)
 
-    for idx in range(n_runs):
+    replacements: dict[int, list[tuple[int, int, int, float]]] = {}
+    for idx in cand_idx.tolist():
         ry = int(run_y[idx])
         xa = int(run_x0[idx])
         xb = int(run_x1[idx])
-        old_s = int(split_side[idx]) if split_side is not None else 0
-        old_v = int(valley_x[idx]) if valley_x is not None else -1
-
-        segs = _split_interval(ry, xa, xb, 0) if idx in cand_set else [(xa, xb)]
-        if len(segs) == 1:
-            new_ry.append(ry)
-            new_x0.append(xa)
-            new_x1.append(xb)
-            new_side.append(old_s)
-            new_vx.append(old_v)
+        segs = _split_interval(ry, xa, xb, 0)
+        if len(segs) <= 1:
             continue
-
-        any_split = True
+        rep_segs: list[tuple[int, int, int, float]] = []
+        n_segs = len(segs)
         for k_seg, (sa, sb) in enumerate(segs):
-            new_ry.append(ry)
-            new_x0.append(sa)
-            new_x1.append(sb)
             if k_seg == 0:
-                new_side.append(1 if old_s in (0, 1) else old_s)
-                new_vx.append(sb + 1)
-            elif k_seg == len(segs) - 1:
-                new_side.append(2)
-                new_vx.append(sa)
+                side, vx = -1, float(sb) + 0.5
+            elif k_seg == n_segs - 1:
+                side, vx = 1, float(sa) - 0.5
             else:
-                new_side.append(2)
-                new_vx.append(sa)
+                side, vx = 2, float(sa) - 0.5
+            rep_segs.append((sa, sb, side, vx))
+        replacements[idx] = rep_segs
 
-    if not any_split:
+    if not replacements:
         return run_y, run_x0, run_x1, row_ptr, split_side, valley_x
 
-    ry_out = np.asarray(new_ry, dtype=np.int32)
-    x0_out = np.asarray(new_x0, dtype=np.int32)
-    x1_out = np.asarray(new_x1, dtype=np.int32)
-    side_out = np.asarray(new_side, dtype=np.int8)
-    vx_out = np.asarray(new_vx, dtype=np.int32)
+    has_existing = split_side is not None and valley_x is not None
+    y_chunks: list[np.ndarray] = []
+    x0_chunks: list[np.ndarray] = []
+    x1_chunks: list[np.ndarray] = []
+    side_chunks: list[np.ndarray] = []
+    vx_chunks: list[np.ndarray] = []
+
+    prev = 0
+    for idx in sorted(replacements.keys()):
+        if idx > prev:
+            y_chunks.append(run_y[prev:idx])
+            x0_chunks.append(run_x0[prev:idx])
+            x1_chunks.append(run_x1[prev:idx])
+            if has_existing:
+                side_chunks.append(split_side[prev:idx])
+                vx_chunks.append(valley_x[prev:idx].astype(np.float64, copy=False))
+            else:
+                k_unchanged = idx - prev
+                side_chunks.append(np.zeros(k_unchanged, dtype=np.int8))
+                vx_chunks.append(np.full(k_unchanged, -1.0, dtype=np.float64))
+        segs = replacements[idx]
+        y_val = int(run_y[idx])
+        n_s = len(segs)
+        y_chunks.append(np.full(n_s, y_val, dtype=np.int32))
+        x0_chunks.append(np.asarray([s[0] for s in segs], dtype=np.int32))
+        x1_chunks.append(np.asarray([s[1] for s in segs], dtype=np.int32))
+        side_chunks.append(np.asarray([s[2] for s in segs], dtype=np.int8))
+        vx_chunks.append(np.asarray([s[3] for s in segs], dtype=np.float64))
+        prev = idx + 1
+
+    if prev < n_runs:
+        y_chunks.append(run_y[prev:n_runs])
+        x0_chunks.append(run_x0[prev:n_runs])
+        x1_chunks.append(run_x1[prev:n_runs])
+        if has_existing:
+            side_chunks.append(split_side[prev:n_runs])
+            vx_chunks.append(valley_x[prev:n_runs].astype(np.float64, copy=False))
+        else:
+            k_unchanged = n_runs - prev
+            side_chunks.append(np.zeros(k_unchanged, dtype=np.int8))
+            vx_chunks.append(np.full(k_unchanged, -1.0, dtype=np.float64))
+
+    ry_out = np.concatenate(y_chunks).astype(np.int32, copy=False)
+    x0_out = np.concatenate(x0_chunks).astype(np.int32, copy=False)
+    x1_out = np.concatenate(x1_chunks).astype(np.int32, copy=False)
+    side_out = np.concatenate(side_chunks).astype(np.int8, copy=False)
+    vx_out = np.concatenate(vx_chunks).astype(np.float64, copy=False)
     counts = np.bincount(ry_out - int(y_min), minlength=int(H_sub))
     rp_out = np.concatenate([[0], np.cumsum(counts)]).astype(np.int32)
     return ry_out, x0_out, x1_out, rp_out, side_out, vx_out
