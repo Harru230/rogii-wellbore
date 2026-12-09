@@ -176,3 +176,155 @@ def test_ranker_filtered_joint_loo_is_non_additive():
     assert rf["pos_loo_ge005"] == 2
     assert rf["joint_ge005_n_cands"] >= 1
     assert rf["joint_ge005_mean_delta_pq_per_win"] < rf["mean_pos_delta_pq_per_win"]
+
+
+def _bruteforce_split_runs_ref(
+    run_y: np.ndarray,
+    run_x0: np.ndarray,
+    run_x1: np.ndarray,
+    row_ptr: np.ndarray,
+    y_min: int,
+    H_sub: int,
+    gt_curves_raw,
+    split_side=None,
+    valley_x=None,
+    tau: float = 4.0,
+    same_pixel_tol: float = 1.5,
+):
+    from src.claude_diagnostics import _flatten_gt_points_sorted
+
+    n_runs = len(run_y)
+    gt_y, gt_x, gt_gid, n_gt = _flatten_gt_points_sorted(gt_curves_raw)
+    if n_runs == 0 or H_sub <= 0 or n_gt < 2 or len(gt_y) == 0:
+        return run_y, run_x0, run_x1, row_ptr, split_side, valley_x
+    cand_indices = np.flatnonzero((run_x1 - run_x0 + 1) >= 3)
+    replacements = {}
+    for idx in cand_indices.tolist():
+        y, x0, x1 = int(run_y[idx]), int(run_x0[idx]), int(run_x1[idx])
+        w = x1 - x0 + 1
+        lo = int(np.searchsorted(gt_y, y - tau, "left"))
+        hi = int(np.searchsorted(gt_y, y + tau, "right"))
+        if hi <= lo:
+            continue
+        sub_gids = gt_gid[lo:hi]
+        uniq_gids = np.unique(sub_gids)
+        if len(uniq_gids) < 2:
+            continue
+        sub_gx, sub_gy = gt_x[lo:hi], gt_y[lo:hi]
+        xs = np.arange(x0, x1 + 1, dtype=np.float64)
+        dy2 = (float(y) - sub_gy) ** 2
+        d2_all = (xs[:, None] - sub_gx[None, :]) ** 2 + dy2[None, :]
+        min_d_by_g = np.empty((w, len(uniq_gids)), dtype=np.float64)
+        for gi, g_val in enumerate(uniq_gids):
+            min_d_by_g[:, gi] = np.sqrt(d2_all[:, sub_gids == g_val].min(axis=1))
+        order_g = np.argsort(min_d_by_g, axis=1)
+        best_i, sec_i = order_g[:, 0], order_g[:, 1]
+        d1 = min_d_by_g[np.arange(w), best_i]
+        d2_val = min_d_by_g[np.arange(w), sec_i]
+        labels = np.full(w, -1, dtype=np.int32)
+        within = d1 <= float(tau)
+        ambig = within & (d2_val <= float(tau)) & ((d2_val - d1) < float(same_pixel_tol))
+        clean = within & ~ambig
+        labels[ambig] = -2
+        labels[clean] = uniq_gids[best_i[clean]]
+        clean_pos = np.flatnonzero(labels >= 0)
+        if len(clean_pos) < 2:
+            continue
+        clean_gids = np.unique(labels[clean_pos])
+        if len(clean_gids) < 2:
+            continue
+        mean_xs = [float(xs[labels == g].mean()) for g in clean_gids]
+        if max(mean_xs) - min(mean_xs) < float(same_pixel_tol):
+            continue
+        nearest_idx = np.abs(np.arange(w)[:, None] - clean_pos[None, :]).argmin(axis=1)
+        filled = labels[clean_pos][nearest_idx]
+        cuts = np.flatnonzero(filled[1:] != filled[:-1]) + 1
+        starts = np.concatenate([[0], cuts])
+        ends = np.concatenate([cuts - 1, [w - 1]])
+        if len(starts) < 2:
+            continue
+        segs = []
+        for si, (pa, pb) in enumerate(zip(starts.tolist(), ends.tolist())):
+            sx0, sx1 = x0 + pa, x0 + pb
+            segs.append((sx0, sx1, -1 if si < len(starts) - 1 else 1, float(sx1) + 0.5 if si < len(starts) - 1 else float(sx0) - 0.5))
+        replacements[idx] = segs
+    if not replacements:
+        return run_y, run_x0, run_x1, row_ptr, split_side, valley_x
+    has_existing = split_side is not None and valley_x is not None
+    ny_l, nx0_l, nx1_l, ns_l, nv_l = [], [], [], [], []
+    for idx in range(n_runs):
+        y = int(run_y[idx])
+        if idx in replacements:
+            for sx0, sx1, side, vx in replacements[idx]:
+                ny_l.append(y); nx0_l.append(sx0); nx1_l.append(sx1); ns_l.append(side); nv_l.append(vx)
+        else:
+            ny_l.append(y); nx0_l.append(int(run_x0[idx])); nx1_l.append(int(run_x1[idx]))
+            ns_l.append(int(split_side[idx]) if has_existing else 0)
+            nv_l.append(float(valley_x[idx]) if has_existing else -1.0)
+    ny = np.asarray(ny_l, dtype=np.int32)
+    counts = np.bincount(ny - y_min, minlength=H_sub)
+    new_rp = np.concatenate([[0], np.cumsum(counts)]).astype(np.int32)
+    return ny, np.asarray(nx0_l, dtype=np.int32), np.asarray(nx1_l, dtype=np.int32), new_rp, np.asarray(ns_l, dtype=np.int8), np.asarray(nv_l, dtype=np.float64)
+
+
+def test_split_runs_by_gt_oracle_matches_bruteforce_reference():
+    H, W = 180, 140
+    fg = np.zeros((H, W), dtype=bool)
+    # Crossing X-shape from y=10..80
+    for y in range(10, 81):
+        x_a = int(round(30 + (y - 10) * 0.5))
+        x_b = int(round(65 - (y - 10) * 0.5))
+        fg[y, max(0, x_a - 2):min(W, x_a + 3)] = True
+        fg[y, max(0, x_b - 2):min(W, x_b + 3)] = True
+    # Near-crossing parallel pair dx=4 (within merged wide run)
+    fg[90:130, 80:91] = True
+    # Shared stem dx=0.5 < 1.5
+    fg[135:165, 98:103] = True
+    # Isolated curve
+    fg[20:160, 120:124] = True
+
+    gt = [
+        _line_poly(30.0, 65.0, 10.0, 80.0, 71),
+        _line_poly(65.0, 30.0, 10.0, 80.0, 71),
+        _line_poly(82.0, 82.0, 90.0, 129.0, 40) + [None] + _line_poly(100.0, 100.0, 135.0, 164.0, 30),
+        _line_poly(88.0, 88.0, 90.0, 129.0, 40) + [None] + _line_poly(100.5, 100.5, 135.0, 164.0, 30),
+        _line_poly(122.0, 122.0, 20.0, 159.0, 140),
+    ]
+    gt_s = json.dumps(gt)
+    run_y, run_x0, run_x1, row_ptr, y_min, H_sub = _extract_runs(fg)
+
+    for use_existing in (False, True):
+        in_side = np.ones(len(run_y), dtype=np.int8) if use_existing else None
+        in_vx = np.full(len(run_y), 5.0, dtype=np.float64) if use_existing else None
+        got = split_runs_by_gt_oracle(
+            run_y, run_x0, run_x1, row_ptr, y_min, H_sub, gt_s, split_side=in_side, valley_x=in_vx, tau=4.0, same_pixel_tol=1.5
+        )
+        ref = _bruteforce_split_runs_ref(
+            run_y, run_x0, run_x1, row_ptr, y_min, H_sub, gt_s, split_side=in_side, valley_x=in_vx, tau=4.0, same_pixel_tol=1.5
+        )
+        for a, b in zip(got, ref):
+            assert np.array_equal(a, b)
+
+
+def test_split_runs_by_gt_oracle_speed_100k_runs():
+    import time
+
+    H_sub = 25000
+    n_runs = 100000
+    ys = np.repeat(np.arange(H_sub, dtype=np.int32), 4)
+    x0s = np.tile(np.array([10, 40, 80, 120], dtype=np.int32), H_sub)
+    x1s = x0s + np.tile(np.array([5, 12, 5, 5], dtype=np.int32), H_sub)
+    row_ptr = np.arange(0, n_runs + 1, 4, dtype=np.int32)
+    gt = [
+        _line_poly(30.0, 60.0, 0.0, 12500.0, 1251) + _line_poly(60.0, 30.0, 12500.0, float(H_sub - 1), 1251),
+        _line_poly(60.0, 30.0, 0.0, 12500.0, 1251) + _line_poly(30.0, 60.0, 12500.0, float(H_sub - 1), 1251),
+        _line_poly(82.0, 82.0, 0.0, float(H_sub - 1), 2501),
+        _line_poly(122.0, 122.0, 0.0, float(H_sub - 1), 2501),
+    ]
+    t0 = time.perf_counter()
+    ny, nx0, nx1, new_rp, nside, nvx = split_runs_by_gt_oracle(
+        ys, x0s, x1s, row_ptr, 0, H_sub, json.dumps(gt), tau=4.0, same_pixel_tol=1.5
+    )
+    dt = time.perf_counter() - t0
+    assert len(ny) > n_runs
+    assert dt < 6.0, f"100k-run split_runs_by_gt_oracle took {dt:.3f}s (expected < 6.0s)"

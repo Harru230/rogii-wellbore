@@ -128,8 +128,21 @@ def split_runs_by_gt_oracle(
     if n_runs == 0 or H_sub <= 0:
         return run_y, run_x0, run_x1, row_ptr, split_side, valley_x
 
-    gt_y, gt_x, gt_gid, n_gt = _flatten_gt_points_sorted(gt_curves_raw)
-    if n_gt < 2 or len(gt_y) == 0:
+    parsed = _parse_curves(gt_curves_raw, ValueError, "gt")
+    if len(parsed) < 2:
+        return run_y, run_x0, run_x1, row_ptr, split_side, valley_x
+
+    curves_info: list[tuple[int, float, float, float, float, cKDTree]] = []
+    for gid, arrays in enumerate(parsed):
+        pts, _ = _sample_curve(arrays)
+        if len(pts) == 0:
+            continue
+        xmin = float(pts[:, 0].min())
+        xmax = float(pts[:, 0].max())
+        ymin = float(pts[:, 1].min())
+        ymax = float(pts[:, 1].max())
+        curves_info.append((gid, xmin, xmax, ymin, ymax, cKDTree(pts, balanced_tree=False, compact_nodes=False)))
+    if len(curves_info) < 2:
         return run_y, run_x0, run_x1, row_ptr, split_side, valley_x
 
     widths = run_x1 - run_x0 + 1
@@ -137,73 +150,139 @@ def split_runs_by_gt_oracle(
     if len(cand_indices) == 0:
         return run_y, run_x0, run_x1, row_ptr, split_side, valley_x
 
-    tau2 = float(tau) * float(tau)
+    tau_f = float(tau)
+    cy = run_y[cand_indices].astype(np.float64)
+    cx0 = run_x0[cand_indices].astype(np.float64)
+    cx1 = run_x1[cand_indices].astype(np.float64)
+    cw = cx1 - cx0
+    cxm = 0.5 * (cx0 + cx1)
+    max_rad = 0.5 * cw + tau_f + 1e-6
+    mids = np.column_stack([cxm, cy])
+
+    hit_cnt = np.zeros(len(cand_indices), dtype=np.int32)
+    hits_per_curve: list[tuple[int, np.ndarray]] = []
+
+    for c_idx, (_, xmin, xmax, ymin, ymax, tree_g) in enumerate(curves_info):
+        in_bb = (cy >= ymin - tau_f) & (cy <= ymax + tau_f) & (cx1 >= xmin - tau_f) & (cx0 <= xmax + tau_f)
+        sub_pos = np.flatnonzero(in_bb)
+        if len(sub_pos) == 0:
+            continue
+        is_narrow = cw[sub_pos] <= 32.0
+        matched_parts: list[np.ndarray] = []
+        if np.any(is_narrow):
+            narrow_pos = sub_pos[is_narrow]
+            d_n, _ = tree_g.query(mids[narrow_pos], distance_upper_bound=16.0 + tau_f + 1e-6)
+            hit_n = narrow_pos[d_n <= max_rad[narrow_pos]]
+            if len(hit_n) > 0:
+                matched_parts.append(hit_n)
+        if np.any(~is_narrow):
+            wide_pos = sub_pos[~is_narrow]
+            ub_w = float(max_rad[wide_pos].max())
+            d_w, _ = tree_g.query(mids[wide_pos], distance_upper_bound=ub_w)
+            hit_w = wide_pos[d_w <= max_rad[wide_pos]]
+            if len(hit_w) > 0:
+                matched_parts.append(hit_w)
+        if matched_parts:
+            hit_pos = np.concatenate(matched_parts) if len(matched_parts) > 1 else matched_parts[0]
+            hit_cnt[hit_pos] += 1
+            hits_per_curve.append((c_idx, hit_pos))
+
+    multi_pos = np.flatnonzero(hit_cnt >= 2)
+    if len(multi_pos) == 0:
+        return run_y, run_x0, run_x1, row_ptr, split_side, valley_x
+
+    multi_curves: list[tuple[int, np.ndarray]] = []
+    for c_idx, hit_pos in hits_per_curve:
+        loc = np.searchsorted(multi_pos, hit_pos)
+        valid = (loc < len(multi_pos)) & (multi_pos[np.minimum(loc, len(multi_pos) - 1)] == hit_pos)
+        if np.any(valid):
+            multi_curves.append((c_idx, loc[valid]))
+
+    if not multi_curves:
+        return run_y, run_x0, run_x1, row_ptr, split_side, valley_x
+
+    M = len(multi_pos)
+    m_idx = cand_indices[multi_pos]
+    m_y = run_y[m_idx]
+    m_x0 = run_x0[m_idx]
+    m_x1 = run_x1[m_idx]
+    m_w = (m_x1 - m_x0 + 1).astype(np.int64)
+    offsets = np.cumsum(m_w) - m_w
+    total_pix = int(m_w.sum())
+
+    pix_run = np.repeat(np.arange(M, dtype=np.int32), m_w)
+    pix_x = (np.arange(total_pix, dtype=np.int64) - offsets[pix_run] + m_x0[pix_run]).astype(np.float64)
+    pix_y = m_y[pix_run].astype(np.float64)
+    all_px = np.column_stack([pix_x, pix_y])
+
+    best_d1 = np.full(total_pix, np.inf, dtype=np.float64)
+    best_d2 = np.full(total_pix, np.inf, dtype=np.float64)
+    best_g1 = np.full(total_pix, -1, dtype=np.int32)
+    q_bound = tau_f + 1e-9
+
+    for c_idx, row_is in multi_curves:
+        gid, _, _, _, _, tree_g = curves_info[c_idx]
+        row_mask = np.zeros(M, dtype=bool)
+        row_mask[row_is] = True
+        pix_mask = row_mask[pix_run]
+        d_c, _ = tree_g.query(all_px[pix_mask], distance_upper_bound=q_bound)
+
+        cur_d1 = best_d1[pix_mask]
+        cur_d2 = best_d2[pix_mask]
+        cur_g1 = best_g1[pix_mask]
+
+        lt1 = d_c < cur_d1
+        lt2 = (~lt1) & (d_c < cur_d2)
+        new_d2 = np.where(lt1, cur_d1, np.where(lt2, d_c, cur_d2))
+        new_d1 = np.where(lt1, d_c, cur_d1)
+        new_g1 = np.where(lt1, gid, cur_g1)
+
+        best_d1[pix_mask] = new_d1
+        best_d2[pix_mask] = new_d2
+        best_g1[pix_mask] = new_g1
+
+    within = best_d1 <= tau_f
+    both_fin = within & (best_d2 <= tau_f)
+    ambig = np.zeros(total_pix, dtype=bool)
+    if np.any(both_fin):
+        ambig[both_fin] = (best_d2[both_fin] - best_d1[both_fin]) < float(same_pixel_tol)
+    clean = within & ~ambig
+    all_labels = np.full(total_pix, -1, dtype=np.int32)
+    all_labels[ambig] = -2
+    all_labels[clean] = best_g1[clean]
+
     replacements: dict[int, list[tuple[int, int, int, float]]] = {}
+    same_tol_f = float(same_pixel_tol)
 
-    for idx in cand_indices.tolist():
-        y = int(run_y[idx])
-        x0 = int(run_x0[idx])
-        x1 = int(run_x1[idx])
-        w = x1 - x0 + 1
-
-        lo = int(np.searchsorted(gt_y, y - tau, "left"))
-        hi = int(np.searchsorted(gt_y, y + tau, "right"))
-        if hi <= lo:
-            continue
-        sub_gids = gt_gid[lo:hi]
-        uniq_gids = np.unique(sub_gids)
-        if len(uniq_gids) < 2:
-            continue
-
-        sub_gx = gt_x[lo:hi]
-        sub_gy = gt_y[lo:hi]
-        xs = np.arange(x0, x1 + 1, dtype=np.float64)
-        dy2 = (float(y) - sub_gy) ** 2
-        d2_all = (xs[:, None] - sub_gx[None, :]) ** 2 + dy2[None, :]
-
-        # Minimum Euclidean distance from each run pixel to each candidate GT curve
-        k_g = len(uniq_gids)
-        min_d_by_g = np.empty((w, k_g), dtype=np.float64)
-        for gi, g_val in enumerate(uniq_gids):
-            cols = sub_gids == g_val
-            min_d_by_g[:, gi] = np.sqrt(d2_all[:, cols].min(axis=1))
-
-        order_g = np.argsort(min_d_by_g, axis=1)
-        best_i = order_g[:, 0]
-        sec_i = order_g[:, 1]
-        d1 = min_d_by_g[np.arange(w), best_i]
-        d2_val = min_d_by_g[np.arange(w), sec_i]
-
-        labels = np.full(w, -1, dtype=np.int32)
-        within = d1 <= float(tau)
-        ambig = within & (d2_val <= float(tau)) & ((d2_val - d1) < float(same_pixel_tol))
-        clean = within & ~ambig
-        labels[ambig] = -2
-        labels[clean] = uniq_gids[best_i[clean]]
-
+    for row_i in range(M):
+        s_off = int(offsets[row_i])
+        w = int(m_w[row_i])
+        labels = all_labels[s_off:s_off + w]
         clean_pos = np.flatnonzero(labels >= 0)
         if len(clean_pos) < 2:
             continue
-        clean_gids = np.unique(labels[clean_pos])
-        if len(clean_gids) < 2:
+        clean_vals = labels[clean_pos]
+        if np.all(clean_vals == clean_vals[0]):
             continue
+        clean_gids = np.unique(clean_vals)
 
         # Require actual spatial separation between clean GT curves along the run
-        mean_xs = [float(xs[labels == g].mean()) for g in clean_gids]
-        if max(mean_xs) - min(mean_xs) < float(same_pixel_tol):
+        mean_xs = [float(clean_pos[clean_vals == g].mean()) for g in clean_gids]
+        if max(mean_xs) - min(mean_xs) < same_tol_f:
             continue
 
         # Fill gaps (-1/-2) with nearest clean label to produce contiguous sub-runs
-        clean_vals = labels[clean_pos]
         nearest_idx = np.abs(np.arange(w)[:, None] - clean_pos[None, :]).argmin(axis=1)
         filled = clean_vals[nearest_idx]
 
         cuts = np.flatnonzero(filled[1:] != filled[:-1]) + 1
+        if len(cuts) == 0:
+            continue
         starts = np.concatenate([[0], cuts])
         ends = np.concatenate([cuts - 1, [w - 1]])
-        if len(starts) < 2:
-            continue
 
+        x0 = int(m_x0[row_i])
+        idx = int(m_idx[row_i])
         segs: list[tuple[int, int, int, float]] = []
         n_segs = len(starts)
         for si, (p_a, p_b) in enumerate(zip(starts.tolist(), ends.tolist())):
@@ -222,33 +301,52 @@ def split_runs_by_gt_oracle(
         return run_y, run_x0, run_x1, row_ptr, split_side, valley_x
 
     has_existing = split_side is not None and valley_x is not None
-    ny_l: list[int] = []
-    nx0_l: list[int] = []
-    nx1_l: list[int] = []
-    nside_l: list[int] = []
-    nvx_l: list[float] = []
+    y_chunks: list[np.ndarray] = []
+    x0_chunks: list[np.ndarray] = []
+    x1_chunks: list[np.ndarray] = []
+    side_chunks: list[np.ndarray] = []
+    vx_chunks: list[np.ndarray] = []
 
-    for idx in range(n_runs):
-        y = int(run_y[idx])
-        if idx in replacements:
-            for sx0, sx1, side, vx in replacements[idx]:
-                ny_l.append(y)
-                nx0_l.append(sx0)
-                nx1_l.append(sx1)
-                nside_l.append(side)
-                nvx_l.append(vx)
+    prev = 0
+    for idx in sorted(replacements.keys()):
+        if idx > prev:
+            y_chunks.append(run_y[prev:idx])
+            x0_chunks.append(run_x0[prev:idx])
+            x1_chunks.append(run_x1[prev:idx])
+            if has_existing:
+                side_chunks.append(split_side[prev:idx])
+                vx_chunks.append(valley_x[prev:idx])
+            else:
+                k_unchanged = idx - prev
+                side_chunks.append(np.zeros(k_unchanged, dtype=np.int8))
+                vx_chunks.append(np.full(k_unchanged, -1.0, dtype=np.float64))
+        segs = replacements[idx]
+        y_val = int(run_y[idx])
+        n_s = len(segs)
+        y_chunks.append(np.full(n_s, y_val, dtype=np.int32))
+        x0_chunks.append(np.asarray([s[0] for s in segs], dtype=np.int32))
+        x1_chunks.append(np.asarray([s[1] for s in segs], dtype=np.int32))
+        side_chunks.append(np.asarray([s[2] for s in segs], dtype=np.int8))
+        vx_chunks.append(np.asarray([s[3] for s in segs], dtype=np.float64))
+        prev = idx + 1
+
+    if prev < n_runs:
+        y_chunks.append(run_y[prev:n_runs])
+        x0_chunks.append(run_x0[prev:n_runs])
+        x1_chunks.append(run_x1[prev:n_runs])
+        if has_existing:
+            side_chunks.append(split_side[prev:n_runs])
+            vx_chunks.append(valley_x[prev:n_runs])
         else:
-            ny_l.append(y)
-            nx0_l.append(int(run_x0[idx]))
-            nx1_l.append(int(run_x1[idx]))
-            nside_l.append(int(split_side[idx]) if has_existing else 0)
-            nvx_l.append(float(valley_x[idx]) if has_existing else -1.0)
+            k_unchanged = n_runs - prev
+            side_chunks.append(np.zeros(k_unchanged, dtype=np.int8))
+            vx_chunks.append(np.full(k_unchanged, -1.0, dtype=np.float64))
 
-    ny = np.asarray(ny_l, dtype=np.int32)
-    nx0 = np.asarray(nx0_l, dtype=np.int32)
-    nx1 = np.asarray(nx1_l, dtype=np.int32)
-    nside = np.asarray(nside_l, dtype=np.int8)
-    nvx = np.asarray(nvx_l, dtype=np.float64)
+    ny = np.concatenate(y_chunks).astype(np.int32, copy=False)
+    nx0 = np.concatenate(x0_chunks).astype(np.int32, copy=False)
+    nx1 = np.concatenate(x1_chunks).astype(np.int32, copy=False)
+    nside = np.concatenate(side_chunks).astype(np.int8, copy=False)
+    nvx = np.concatenate(vx_chunks).astype(np.float64, copy=False)
     counts = np.bincount(ny - y_min, minlength=H_sub)
     new_row_ptr = np.concatenate([[0], np.cumsum(counts)]).astype(np.int32)
     return ny, nx0, nx1, new_row_ptr, nside, nvx

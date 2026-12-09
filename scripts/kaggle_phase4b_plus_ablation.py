@@ -13,6 +13,7 @@ Evaluates Claude-endorsed Phase 4b+ additions with zero neural retraining:
 from __future__ import annotations
 
 import argparse
+import atexit
 import copy
 import gc
 import importlib
@@ -317,6 +318,9 @@ def _build_single_pool_wr_worker(item: tuple) -> list[dict[str, Any]]:
         raise ValueError(f"Unknown pool_mode={pool_mode!r}")
 
     _, _, wr = build_window_training_data_for_well(tracks, img_w, gt_json, zone_json, wid)
+    for wr_rec in wr:
+        for cand in wr_rec.get("cands", []):
+            cand.pop("tree", None)
     return wr
 
 
@@ -361,7 +365,7 @@ def _tune_ranker_oof_plus(
     for prox_pq, tf, tw, apq in proxy_ranked[:3]:
         pred_map = _pack_oof_rank2_predictions(win_recs, tau_first=tf, tau_win=tw, alpha_pq=apq, target_wids=b11_wids)
         sub_w = pd.DataFrame({"id": b11_wids, "curves": [pred_map[w] for w in b11_wids]})
-        det_w = metric_mod.score_per_well(b11_used_df, sub_w, "id", details=True, n_jobs=min(16, os.cpu_count() or 1))
+        det_w = metric_mod.score_per_well(b11_used_df, sub_w, "id", details=True, n_jobs=min(4, os.cpu_count() or 1))
         pq_w = float(np.mean([v[0] for v in det_w.values() if v is not None])) if det_w else 0.0
         if pq_w > best_pq:
             best_pq, best_cfg = pq_w, (float(tf), float(tw), float(apq))
@@ -620,10 +624,12 @@ def run_phase4b_plus_ablation(
     out_p = Path(out_dir)
     out_p.mkdir(parents=True, exist_ok=True)
     data_root_str = str(data_root)
-    tmp_prob_str = _pick_fast_scratch_dir("_p4b_plus_prob", str(out_p / "_p4b_plus_prob"))
-    b11_cache_dir = _pick_fast_scratch_dir("_p4b_plus_b11_cache", str(out_p / "_p4b_plus_b11_cache"))
+    tmp_prob_str = os.path.join(tempfile.gettempdir(), f"_p4b_plus_prob_{os.getpid()}")
+    b11_cache_dir = os.path.join(tempfile.gettempdir(), f"_p4b_plus_b11_cache_{os.getpid()}")
     shutil.rmtree(b11_cache_dir, ignore_errors=True)
     shutil.rmtree(tmp_prob_str, ignore_errors=True)
+    atexit.register(shutil.rmtree, b11_cache_dir, True)
+    atexit.register(shutil.rmtree, tmp_prob_str, True)
 
     metric_dir = _prepare_metric_dir_plus(data_root_str)
     if metric_dir not in sys.path:
@@ -797,8 +803,8 @@ def run_phase4b_plus_ablation(
             for wid_i in b11_item_wids
         ]
         wr_out: list[dict[str, Any]] = []
-        with mp.get_context("spawn").Pool(processes=min(3, max(1, cpu_workers)), maxtasksperchild=12) as pool:
-            for wr in pool.imap(_build_single_pool_wr_worker, tasks):
+        with mp.get_context("spawn").Pool(processes=min(2, max(1, cpu_workers)), maxtasksperchild=6) as pool:
+            for wr in pool.imap(_build_single_pool_wr_worker, tasks, chunksize=1):
                 wr_out.extend(wr)
         return wr_out
 

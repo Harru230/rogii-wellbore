@@ -1886,7 +1886,11 @@ def _compute_r2_row_against_kept(
         is_k2_sib_flag = False
         exact_arc_dup = False
         for kc in kept_cands:
-            dists, _ = kc["tree"].query(pts, distance_upper_bound=TAU + 1e-6)
+            kc_tree = kc.get("tree")
+            if kc_tree is None:
+                kc_tree = cKDTree(kc["pts_sampled"], balanced_tree=False, compact_nodes=False)
+                kc["tree"] = kc_tree
+            dists, _ = kc_tree.query(pts, distance_upper_bound=TAU + 1e-6)
             hit = np.isfinite(dists)
             cov_cnt += hit.astype(np.int32)
             min_d = np.minimum(min_d, dists)
@@ -2033,16 +2037,21 @@ def _build_r2_features_and_prior_kept(
     top_iz = float(cands_ordered[0].get("win_mean_iz", cands_ordered[0]["mean_in_zone"]))
     kept_cands: list[dict[str, Any]] = []
     kept_indices: list[int] = []
-    for rank, cand in enumerate(cands_ordered):
-        prior_kept_per_rank.append(list(kept_indices))
-        X_r2[rank, :n_base] = _compute_r2_row_against_kept(cand, rank, m, r1_scores, top_iz, kept_cands)
-        s_r1 = float(r1_scores[rank])
-        cap_avail = float(X_r2[rank, cap_idx])
-        if (rank == 0 and s_r1 >= 0.14) or (s_r1 >= 0.24 and cap_avail >= 0.22):
-            kept_cands.append(cand)
-            kept_indices.append(rank)
-    if use_dup_clusters:
-        X_r2[:, n_base:] = _compute_window_dup_cluster_features(cands_ordered, r1_scores)
+    missing_tree = [c for c in cands_ordered if c.get("tree") is None]
+    try:
+        for rank, cand in enumerate(cands_ordered):
+            prior_kept_per_rank.append(list(kept_indices))
+            X_r2[rank, :n_base] = _compute_r2_row_against_kept(cand, rank, m, r1_scores, top_iz, kept_cands)
+            s_r1 = float(r1_scores[rank])
+            cap_avail = float(X_r2[rank, cap_idx])
+            if (rank == 0 and s_r1 >= 0.14) or (s_r1 >= 0.24 and cap_avail >= 0.22):
+                kept_cands.append(cand)
+                kept_indices.append(rank)
+        if use_dup_clusters:
+            X_r2[:, n_base:] = _compute_window_dup_cluster_features(cands_ordered, r1_scores)
+    finally:
+        for c in missing_tree:
+            c.pop("tree", None)
     return X_r2, prior_kept_per_rank
 
 
