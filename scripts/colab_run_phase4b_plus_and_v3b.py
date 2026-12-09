@@ -173,6 +173,7 @@ def run_orchestrator(
 ) -> None:
     run_dir = out_dir or (drive_root / "runs" / "phase4b_plus")
     run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "CRASH_TRACEBACK.txt").unlink(missing_ok=True)
     if (drive_root / ".secrets" / "kaggle.json").is_file():
         _install_kaggle_credentials()
     _ensure_packages_and_rustc()
