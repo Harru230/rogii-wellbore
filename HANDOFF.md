@@ -13,6 +13,7 @@
   - Pouze komerčně čisté open-source licence (`Apache-2.0` / `MIT` / `BSD`) a **`in1k`-only** váhy (žádné `in22k`).
   - Všechny Kaggle datasety/kernely a GitHub repo (`https://github.com/Harru230/rogii-wellbore.git`) držet striktně **`is_private: true`**.
   - **Striktní pravidlo `0 Kč`:** Nikdy neklikat Pay-As-You-Go, dokup Compute Units ani placené upgrady.
+  - **Povinné průběžné zálohy & smoke test před GPU během:** Mezivýsledky žádné dlouhé fáze nesmí zůstat jen v `/tmp` nebo `/dev/shm` — resume checkpoint se musí ukládat na trvalé úložiště (`out_dir` / Drive) každých `<= 25–50` položek nebo `<= 15–20 min`. Nikdy nespouštět hodinový cloud/Colab běh bez předchozího změření času na nejtěžším vstupu (`H=120k × W=3500` nebo 3–5 vrtů); pro těžké běhy preferovat domácí **RTX A6000** (`0 Kč`, `0 CU`).
 
 ---
 
