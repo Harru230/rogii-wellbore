@@ -211,10 +211,23 @@ def test_decode_and_score_near_perfect_window() -> None:
     ridge = np.exp(-((xx - centres) ** 2) / (2.0 * 1.1**2)).astype(np.float32)
     gt = [_diag(h - 10, x0=40.0, slope=0.4)]
     mask = ridge > 0.5
-    curves = decode_masks_to_curves([mask], ridge, mask_thr=0.5)
+    curves = decode_masks_to_curves([mask], ridge, mask_stride=1, mask_thr=0.5)
     assert len(curves) == 1
     pq = score_window_pq([gt], curves, h, w)
     assert pq is not None and pq > 0.95
+
+
+def test_decode_stride4_mask_backmaps_to_full_resolution() -> None:
+    h, w = 240, 200
+    yy, xx = np.mgrid[0:h, 0:w]
+    centres = 40.0 + 0.4 * yy
+    ridge = np.exp(-((xx - centres) ** 2) / (2.0 * 1.1**2)).astype(np.float32)
+    gt = [_diag(h - 10, x0=40.0, slope=0.4)]
+    m4 = (ridge > 0.5)[::4, ::4]
+    curves = decode_masks_to_curves([m4], ridge, mask_stride=4, mask_thr=0.5)
+    assert len(curves) == 1
+    pq = score_window_pq([gt], curves, h, w)
+    assert pq is not None and pq > 0.90
 
 
 def test_score_window_pq_returns_none_without_gt() -> None:

@@ -223,38 +223,45 @@ def _window_arrays(
 
 
 def _to_torch(batch_x: list[np.ndarray], tgts: list[dict[str, Any]], device: Any) -> tuple[Any, dict[str, Any]]:
+    """Pad one window to a `x32` multiple so backbone strides and GT masks align.
+
+    ConvNeXt's stem uses `floor(H/4)`, so an unpadded odd width would give
+    `floor(W/4) != ceil(W/4)` masks and the loss/dice einsum would crash.
+    """
     import torch
 
+    if len(batch_x) != 1:
+        raise ValueError("Phase 5 training runs one 1600px window per step; batch padding is not supported")
     h = max(x.shape[1] for x in batch_x)
     w = max(x.shape[2] for x in batch_x)
-    x_pad = np.zeros((len(batch_x), len(INPUT_CHANNEL_NAMES), h, w), dtype=np.float32)
-    for i, x in enumerate(batch_x):
-        x_pad[i, :, : x.shape[1], : x.shape[2]] = x
+    pad_h = int(math.ceil(h / 32.0)) * 32
+    pad_w = int(math.ceil(w / 32.0)) * 32
+    x_pad = np.zeros((1, len(INPUT_CHANNEL_NAMES), pad_h, pad_w), dtype=np.float32)
+    x_pad[0, :, :h, :w] = batch_x[0]
+    h4, w4 = pad_h // MASK_STRIDE, pad_w // MASK_STRIDE
     gt_masks, gt_obj, overlap, valid = [], [], [], []
-    h4, w4 = int(math.ceil(h / MASK_STRIDE)), int(math.ceil(w / MASK_STRIDE))
     for t in tgts:
-        m = np.zeros((1, max(1, t["masks"].shape[0]), h4, w4), dtype=np.float16)
-        k = t["masks"].shape[0]
+        k = int(t["masks"].shape[0])
+        m = np.zeros((1, max(1, k), h4, w4), dtype=np.float16)
         if k:
             m[0, :k, : t["masks"].shape[1], : t["masks"].shape[2]] = t["masks"]
         gt_masks.append(m)
-        gt_obj.append(t["objectness"])
+        gt_obj.append(np.asarray(t["objectness"], dtype=np.float32).reshape(-1))
         ov = np.zeros((1, h4, w4), dtype=np.float16)
         ov[0, : t["overlap"].shape[0], : t["overlap"].shape[1]] = t["overlap"]
         overlap.append(ov)
         va = np.zeros((1, h4, w4), dtype=np.float16)
         va[0, : t["valid"].shape[0], : t["valid"].shape[1]] = t["valid"]
         valid.append(va)
-    if len(batch_x) != 1:
-        raise ValueError("Phase 5 training runs one 1600px window per step; batch padding is not supported")
     x_t = torch.from_numpy(x_pad).to(device)
     gt = {
         "masks": torch.from_numpy(np.concatenate(gt_masks, axis=0)).to(device),
         "obj": torch.from_numpy(np.concatenate(gt_obj, axis=0)).to(device),
         "overlap": torch.from_numpy(np.concatenate(overlap, axis=0)).to(device),
         "valid": torch.from_numpy(np.concatenate(valid, axis=0)).to(device),
+        "orig_hw": (h, w),
     }
-    return x_t[:1], gt
+    return x_t, gt
 
 
 # --- Evaluation -------------------------------------------------------------
@@ -282,8 +289,13 @@ def evaluate_windows(
             x_t, _ = _to_torch([x7], [tgt], device)
             with torch.autocast("cuda", dtype=torch.bfloat16) if str(device).startswith("cuda") else _nullctx():
                 pred = model(x_t)
-            masks = select_query_masks(pred, obj_thr=obj_thr, mask_thr=mask_thr)
-            curves = decode_masks_to_curves(masks, ridge, mask_thr=mask_thr)
+            masks = select_query_masks(
+                pred,
+                obj_thr=obj_thr,
+                mask_thr=mask_thr,
+                crop_hw=(int(win.height), int(well["width"])),
+            )
+            curves = decode_masks_to_curves(masks, ridge, mask_stride=MASK_STRIDE, mask_thr=mask_thr)
             zone = np.asarray(json.loads(well["zone"]), dtype=np.float64).reshape(-1, 4)
             zone_local = local_zone_rects(zone, win, int(well["width"]))
             gt_local = localize_curves([split_parts(c) for c in json.loads(well["curves"])], win.y_ctx0)
@@ -485,13 +497,13 @@ def run_phase5(
 
     if mode == "smoke":
         picks = _select_overfit_samples(wells, idx, int(smoke_windows))
+        # `HANDOFF.md`: the smoke benchmark must include the highest well.
         tallest = max(range(len(wells)), key=lambda wi: wells[wi]["height"])
-        if not any(wells[idx["well_ids"][i]]["wid"] == wells[tallest]["wid"] for i in range(idx["n_windows"])):
-            raise RuntimeError("tallest well has no valid window")
-        tall_i = next(i for i in range(idx["n_windows"]) if idx["well_ids"][i] == tallest)
-        tall = (wells[tallest], int(idx["ya"][tall_i]), int(idx["yb"][tall_i]))
-        if all(p[0]["wid"] != tall[0]["wid"] for p in picks):
-            picks = picks[:-1] + [tall]
+        tall_rows = [i for i in range(idx["n_windows"]) if idx["well_ids"][i] == tallest]
+        if tall_rows and all(p[0]["wid"] != wells[tallest]["wid"] for p in picks):
+            ti = tall_rows[0]
+            tall = (wells[tallest], int(idx["ya"][ti]), int(idx["yb"][ti]))
+            picks = (picks[: max(0, len(picks) - 1)] or [tall]) + [tall]
         if use_cuda:
             torch.cuda.reset_peak_memory_stats()
         t0 = time.time()

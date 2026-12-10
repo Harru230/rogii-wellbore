@@ -80,6 +80,39 @@ def test_hungarian_pairs_are_one_to_one() -> None:
     assert len({kj for _, kj in pairs}) == 3
 
 
+def test_padded_window_keeps_model_and_gt_masks_aligned() -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("timm")
+    from scripts.train_phase5_query_inst import _to_torch
+
+    model = build_window_query_segmenter(pretrained=False, n_queries=6).eval()
+    x = np.random.rand(len(INPUT_CHANNEL_NAMES), 250, 310).astype(np.float32)
+    tgt = {
+        "masks": np.zeros((2, 63, 78), dtype=np.float16),
+        "objectness": np.ones(2, dtype=np.float32),
+        "overlap": np.zeros((63, 78), dtype=np.float16),
+        "valid": np.ones((63, 78), dtype=np.float16),
+    }
+    x_t, gt = _to_torch([x], [tgt], "cpu")
+    assert x_t.shape[-2:] == (256, 320)
+    with torch.no_grad():
+        out = model(x_t)
+    assert out["mask_logits"].shape == gt["masks"].shape
+    loss, parts = window_query_loss(out, gt["masks"], gt["obj"], gt["overlap"], gt["valid"])
+    assert np.isfinite(parts["loss"])
+
+
+def test_select_query_masks_crops_padding() -> None:
+    torch = pytest.importorskip("torch")
+    pred = {
+        "mask_logits": torch.full((1, 2, 10, 10), 10.0),
+        "objectness_logits": torch.full((1, 2), 5.0),
+    }
+    masks = select_query_masks(pred, obj_thr=0.5, mask_thr=0.5, min_area=1, crop_hw=(21, 21))
+    assert len(masks) == 2
+    assert masks[0].shape == (6, 6)
+
+
 def test_select_query_masks_respects_thresholds() -> None:
     torch = pytest.importorskip("torch")
     pred = {
@@ -101,7 +134,7 @@ def test_compute_frozen_v2_maps_shape_and_range() -> None:
         p.requires_grad_(False)
     rgb = np.full((96, 160, 3), 240, dtype=np.uint8)
     rx = np.rint(np.linspace(0.0, 255.0, 160)).astype(np.uint8)
-    maps = compute_frozen_v2_maps(v2, rgb, rx, "cpu", tile_h=64, overlap=16, amp_dtype="")
+    maps = compute_frozen_v2_maps(v2, rgb, rx, "cpu", tile_h=64, context=16, amp_dtype="")
     assert maps.shape == (3, 96, 160)
     assert maps.dtype == np.float16
     assert float(maps.min()) >= 0.0 and float(maps.max()) <= 1.0

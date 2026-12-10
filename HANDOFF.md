@@ -278,3 +278,17 @@ Bez jakéhokoliv GPU běhu; lokálně na Macu (`python3.9`, bez `torch`) `162 pa
 1. `scripts/eval_phase5_dev280.py` — `b11` OOF + `[b12-dev280-nested]` párový bootstrap proti `P4B_5` (`P > 0.95`); bez tohoto nelze rozhodnout o fúzi.
 2. `scripts/sub_phase5_union.py` — 4-stream Union (`Phase5 + MCF_k2 + c4b_c10 + c4b_ens`) s přetrénovaným `WindowRanker2Round` a inkrementálním zápisem po 25 vrtech.
 3. Přenos Phase 5 vah do soukromého Kaggle datasetu + SHA-256 manifest (až po prvním úspěšném běhu).
+
+### 7.4 Předletová Revize Phase 5 (bez GPU, `2026-12-10` pozdě večer)
+
+Statická revize odhalila tři chyby, které by první GPU běh shodily nebo tiše znehodnotily. Vše opraveno **před** jakýmkoliv během na A6000:
+
+1. **Padding na násobek 32** (`scripts/train_phase5_query_inst.py::_to_torch`): ConvNeXt stem počítá `floor(H/4)`, ale GT masky se stavěly jako `ceil(H/4)`. Při liché šířce by loss/dice einsum spadl na neshodě tvarů. Vstup se nyní zarovnává na `ceil(H/32)*32`, GT masky na `pad/4`, a `gt["orig_hw"]` nese původní rozměr okna.
+2. **Škálování masek ze `stride 4`** (`decode_masks_to_curves(..., mask_stride=MASK_STRIDE)`): `select_query_masks` vrací masky v rozlišení `1/4`, ale tracing je zpracovával jako `stride 1` → souřadnice byly 4× menší. Nyní se body po tracingu násobí `mask_stride` **před** subpixel snapem na plné rozlišení `v2_c10`; prahy `max_dx`, `wide_run_px`, `min_points` se dělí stejnou konstantou, takže se chování v pixelech nemění.
+3. **Ořez paddingu v decode** (`select_query_masks(..., crop_hw=(h, w))`): predikce v nulovém `x32` paddingu se zahazují, aby na okraj nedorazila fantomová křivka z metrických dat.
+4. **Paměť cross-attention**: query decoder už neattenduje `stride 16` (~24k tokenů, ~9 GB/layer na plné šířce), ale `stride 32` (`mem_proj(feats[-1])`, ~6k tokenů). Masky se dál skládají z `stride 4` features, takže rozlišení zůstává.
+5. **`compute_frozen_v2_maps`**: tiling přepsán na context-crop (každá řádka z jednoho forwardu, žádné dvojité výšky ani cosine blending); parametr `overlap` → `context`.
+
+Testy: `163 passed, 10 skipped` (`~5 min` na Macu; torch části skip). Přidány: `test_decode_stride4_mask_backmaps_to_full_resolution`, `test_padded_window_keeps_model_and_gt_masks_aligned`, `test_select_query_masks_crops_padding`.
+
+**Zbývá před během:** potvrdit na A6000, že `smoke` projde (peak VRAM, `s/okno`), a teprve pak pustit `overfit` gate na 16 nejtěžších oknech (train PQ > `0.90`).

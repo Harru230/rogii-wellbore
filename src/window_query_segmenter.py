@@ -525,18 +525,33 @@ def decode_masks_to_curves(
     masks: Iterable[np.ndarray],
     ridge: np.ndarray,
     *,
+    mask_stride: int = MASK_STRIDE,
     mask_thr: float = 0.45,
     tau: float = TAU,
     min_len: float = MIN_LEN,
 ) -> list[list[Any]]:
-    """Binary masks -> curves ready for `score_well` / the submission writer."""
+    """Binary masks at `1/mask_stride` -> full-resolution curves for `score_well`.
+
+    The query decoder runs at `stride 4`; tracing happens at that cheap
+    resolution and every point is scaled by `mask_stride` before the subpixel
+    snap onto the full-resolution `v2_c10` ridge, so the back-mapping to
+    window/metric pixels stays exact.
+    """
+    s = float(max(1, int(mask_stride)))
     curves: list[list[Any]] = []
     for m in masks:
         arr = np.asarray(m)
         binary = arr if arr.dtype == bool else (arr > float(mask_thr))
         if not binary.any():
             continue
-        parts = trace_mask_polylines(binary)
+        parts = trace_mask_polylines(
+            binary,
+            max_dx=220.0 / s,
+            wide_run_px=max(8, int(round(48.0 / s))),
+            min_points=max(3, int(round(6.0 / s))),
+        )
+        if s != 1.0:
+            parts = [np.asarray(p, dtype=np.float64) * s for p in parts]
         parts = snap_parts_to_ridge(parts, ridge, tau=tau)
         curve = parts_to_curve(parts, min_len=min_len)
         if curve is not None:
@@ -666,52 +681,50 @@ def compute_frozen_v2_maps(
     device: Any,
     *,
     tile_h: int = 512,
-    overlap: int = 64,
+    context: int = 64,
     amp_dtype: str = "bfloat16",
 ) -> np.ndarray:
     """Tiled, no-grad `v2` pass -> `[c10, valley, mult2]` float16 maps in `[0, 1]`.
 
-    Cached maps are only worth it for the overfit/smoke subsets; the full
-    `~120k` window training run recomputes them on the fly (float16 maps for a
-    `1664 x 3500` window are ~35 MB, so a cache would need several TB).
+    Each tile is computed with `context` rows of real context above/below and
+    only its centre is written back, so every output row comes from exactly one
+    forward pass (no blend bookkeeping, no doubled-height crops). Cached maps
+    are only worth it for the smoke/overfit subsets; the full training run
+    recomputes them on the fly (a `1664 x 3500` float16 map triple is ~35 MB,
+    so a full cache would need several TB).
     """
     import torch
 
     img = np.asarray(rgb_u8, dtype=np.uint8)
     h, w = img.shape[:2]
-    gx = np.asarray(rel_x_u8, dtype=np.uint8).reshape(1, w)
+    gx = np.asarray(rel_x_u8, dtype=np.uint8).reshape(w)
     th = int(max(64, tile_h))
-    ov = int(max(0, min(overlap, th // 2)))
-    out = np.zeros((3, h, w), dtype=np.float32)
-    wsum = np.zeros((h, 1), dtype=np.float32)
+    ctx = int(max(0, min(context, th)))
     dtype = getattr(torch, amp_dtype) if amp_dtype else None
-    y0 = 0
-    while y0 < h:
+    use_amp = str(device).startswith("cuda") and dtype is not None
+    out = np.zeros((3, h, w), dtype=np.float32)
+    for y0 in range(0, h, th):
         y1 = min(h, y0 + th)
-        ry0, ry1 = max(0, y1 - th), min(h, y0 + th)
-        crop = img[ry0:ry1]
+        cy0, cy1 = max(0, y0 - ctx), min(h, y1 + ctx)
+        crop = img[cy0:cy1]
         ch, cw = crop.shape[:2]
         x4 = np.empty((1, ch, cw, 4), dtype=np.uint8)
         x4[0, :, :, :3] = crop
-        x4[0, :, :, 3] = gx[0, :cw][None, :]
+        x4[0, :, :, 3] = gx[:cw][None, :]
         t = torch.from_numpy(x4).to(device).permute(0, 3, 1, 2).float() * (1.0 / 255.0)
         with torch.inference_mode():
-            ctx = torch.autocast("cuda", dtype=dtype) if (str(device).startswith("cuda") and dtype is not None) else _nullctx()
-            with ctx:
+            with (torch.autocast("cuda", dtype=dtype) if use_amp else _nullctx()):
                 logits = v2_model(t)[0]
         probs = torch.sigmoid(logits.float()).cpu().numpy()
-        wy = _cos_ramp(ch, top=(ry0 > 0), bot=(ry1 < h), ramp=ov)
+        lo = y0 - cy0
+        hi = lo + (y1 - y0)
         for k, chidx in enumerate(V2_FROZEN_CHANNELS):
-            out[k, ry0:ry1] += probs[chidx] * wy[:, None]
-        wsum[ry0:ry1, 0] += wy
-        if y1 >= h:
-            break
-        y0 = y1 - ov
-    out /= np.maximum(wsum[:, 0][None, :], 1e-6)
+            out[k, y0:y1] = probs[chidx, lo:hi]
     return np.clip(out, 0.0, 1.0).astype(np.float16)
 
 
 def _cos_ramp(n: int, top: bool, bot: bool, ramp: int) -> np.ndarray:
+    """Cosine edge ramp retained for callers that still blend tiles manually."""
     w = np.ones(int(n), dtype=np.float32)
     if ramp <= 0:
         return w
@@ -780,9 +793,12 @@ def build_window_query_segmenter(
             chs = list(self.encoder.feature_info.channels())
             reds = list(self.encoder.feature_info.reduction())
             self.strides = tuple(int(r) for r in reds)
-            self.lat = nn.ModuleList([nn.Conv2d(c, decoder_ch, 1) for c in chs])
-            self.smooth = nn.ModuleList([nn.Conv2d(decoder_ch, decoder_ch, 3, padding=1) for _ in chs])
-            self.to_d = nn.Conv2d(decoder_ch, d_model, 1)
+            self.lat = nn.ModuleList([nn.Conv2d(chs[i], decoder_ch, 1) for i in (0, 1, 2)])
+            self.smooth = nn.ModuleList([nn.Conv2d(decoder_ch, decoder_ch, 3, padding=1) for _ in (0, 1, 2)])
+            # Query cross-attention runs on the stride-32 level: a full 1600 px
+            # window is ~6k tokens there vs ~24k at stride 16, which turns the
+            # attention matrix from ~9 GB into a few hundred MB (`I3` safety).
+            self.mem_proj = nn.Conv2d(chs[-1], d_model, 1)
             self.query = nn.Embedding(int(n_queries), d_model)
             self.dec = nn.TransformerDecoder(
                 nn.TransformerDecoderLayer(d_model, int(n_heads), dim_feedforward=4 * d_model, dropout=0.0, batch_first=True, norm_first=True),
@@ -811,8 +827,9 @@ def build_window_query_segmenter(
             s8 = self._merge(feats, 1, s16)
             s4 = self._merge(feats, 0, s8)
             q = self.query.weight.unsqueeze(0).expand(x.shape[0], -1, -1)
-            mem = self.to_d(s16).flatten(2).transpose(1, 2)
-            mem = mem + _sincos_2d(s16.shape[-2], s16.shape[-1], mem.shape[-1], mem.dtype, mem.device)
+            s32 = feats[-1]
+            mem = self.mem_proj(s32).flatten(2).transpose(1, 2)
+            mem = mem + _sincos_2d(s32.shape[-2], s32.shape[-1], mem.shape[-1], mem.dtype, mem.device)
             if self.grad_ckpt and self.training:
                 q = ckpt_fn(lambda qq: self.dec(qq, mem), q, use_reentrant=False)
             else:
@@ -929,11 +946,10 @@ def window_query_loss(
         dice_loss = dice_loss / n_pairs
 
     if k:
-        tgt = torch.zeros_like(obj_logits[0])
-        tgt[gi[0][matched[0]]] = 1.0
-        tgt = tgt.unsqueeze(0)
+        tgt = torch.zeros((b, q), dtype=torch.float32, device=obj_logits.device)
+        tgt[0, gi[0][matched[0]]] = 1.0
     else:
-        tgt = torch.zeros_like(obj_logits)
+        tgt = torch.zeros((b, q), dtype=torch.float32, device=obj_logits.device)
     cls_focal = _focal_bce(obj_logits, tgt)
 
     total = float(w_dice) * dice_loss + float(w_focal) * focal + float(w_cls) * cls_focal
@@ -962,9 +978,14 @@ def select_query_masks(
     *,
     obj_thr: float = 0.5,
     mask_thr: float = 0.45,
-    min_area: int = 24,
+    min_area: int = 12,
+    crop_hw: tuple[int, int] | None = None,
 ) -> list[np.ndarray]:
-    """`N` independent sigmoid masks -> list of boolean masks (no softmax, no NMS)."""
+    """`N` independent sigmoid masks -> boolean masks at `1/MASK_STRIDE` (no softmax, no NMS).
+
+    `crop_hw = (h, w)` drops predictions inside the `x32` input padding so no
+    phantom curve can enter the metric from a zero-padded border.
+    """
     import torch
 
     logits = pred["mask_logits"]
@@ -972,10 +993,14 @@ def select_query_masks(
     out: list[np.ndarray] = []
     probs = torch.sigmoid(logits)[0].float().cpu().numpy()
     objs = obj[0].float().cpu().numpy()
+    h_keep, w_keep = probs.shape[1], probs.shape[2]
+    if crop_hw is not None:
+        h_keep = min(h_keep, int(math.ceil(int(crop_hw[0]) / MASK_STRIDE)))
+        w_keep = min(w_keep, int(math.ceil(int(crop_hw[1]) / MASK_STRIDE)))
     for qi in range(probs.shape[0]):
         if float(objs[qi]) < float(obj_thr):
             continue
-        m = probs[qi] > float(mask_thr)
+        m = probs[qi, :h_keep, :w_keep] > float(mask_thr)
         if int(m.sum()) < int(min_area):
             continue
         out.append(m)
