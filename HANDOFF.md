@@ -247,3 +247,34 @@ Bezpodmínečně dodržuj tato pravidla:
 - `adamppal/rogii-phase4b-results` -> `phase4b_trained_models.pkl` (obsahuje natrénované `P4B_4` [`0.7828` LB] i neodeslané `P4B_5` [`0.7960` `dev280`]), `phase4b_dev280_report.txt`, `phase4b_dev280_summary.json`
 - `adamppal/rogii-phase4b-plus-code` -> `rogii_phase4b_plus_repo.tgz.bin` (`sha256` prefix: **`450d9b48`**)
 - `adamppal/rogii-phase4b-plus-results` -> cílový privátní dataset pro nahrání reportů z běhů
+
+---
+
+## 7. Změny Kódu `2026-12-10` (večer): Step-Based Checkpointy `v3-B` + Phase 5 Skelet
+
+Bez jakéhokoliv GPU běhu; lokálně na Macu (`python3.9`, bez `torch`) `162 passed, 8 skipped` (`~4 min`).
+
+### 7.1 `v3-B` — Oprava Porušení Zálohovacího Pravidla
+- **Problém:** `scripts/train_v3b_embedding.py` ukládal checkpoint jen na konci epochy (2 epochy × 400 vrtů = hodiny bez zálohy), což porušuje pravidlo `HANDOFF.md` §1.3 bod 2.
+- **Fix:** nový sdílený modul `src/ckpt_resume.py` (`ResumeCursor`, `resolve_resume_cursor`, `should_checkpoint`, `chunks_to_run`, `build_ckpt_payload`) + mid-epoch save po každém well-chunku, jakmile se naplní **`--save-every-steps 1000`** nebo **`--save-every-min 15`**. Checkpoint nese `epoch_index` (0-based), `chunk_pos` (dokončené chunky) a `in_epoch`; legacy checkpointy bez `in_epoch` se čtou postaru (`epoch` = dokončené epochy), takže staré běhy jdou resumeovat.
+- **Nové soubory:** `v3b_heartbeat.json` (epoch/chunk/step/čas), `last.pt` atomic + `last_prev.pt` + `epoch_N.pt`.
+- **Testy:** `tests/test_ckpt_resume.py` (8 testů: legacy resume, mid-epoch resume, časový/step budget, `chunks_to_run`, signatura `train_v3b_embedding`).
+
+### 7.2 Phase 5 — Kód Napsán (jádro + trénink), Zatím Bez Běhu
+- **`src/window_query_segmenter.py`:**
+  - Okna přesně dle metriky (`plan_scoring_windows`, `y = 1600*k`, `±64 px` kontext, řez jen přes `zone`).
+  - Přesné zpětné mapování `x_global == x_local`, `y_global == y_local + y_ctx0` (`globalize_parts` / `localize_curves`).
+  - GT instance targety na `stride 4` (`build_window_instance_targets`): `masks`, `objectness`, `overlap` (pixely, kde se 2+ křivky překrývají do `TAU`), `valid`.
+  - Dekodér maska → polyline: row-run tracking, sdílený kmen může držet víc tracků současně, široký běh (jumping line) se emituje jako přímý seam a spojuje se se střapci **bez `None`** (`_join_adjacent_parts`, invariant `I1`).
+  - Subpixel snap na `v2_c10` (vektorizovaný parabolický refine v `x` i `y`, `±TAU`), `parts_to_curve` (None jen mezi skutečnými částmi).
+  - `score_window_pq` volá nezměněný `src/curve_pq.score_well`; `overfit_gate_decision` (default `0.90` na `>= 10` oknech).
+  - Torch část: `build_window_query_segmenter` (`convnext_base.fb_in1k` MIT, `7` vstupních kanálů, FPN `stride 4`, `36` queries, **nezávislý sigmoid**, žádný softmax), `sincos` 2D pozice, `window_query_loss` (hungarian + Dice + focal, `overlap` váha `3.0`), `select_query_masks`, `compute_frozen_v2_maps` (tiled bf16 `no_grad`, jen `c10/valley/mult2`).
+- **`scripts/train_phase5_query_inst.py`:** režimy `smoke` / `overfit` / `train`; okna z `b01..b10` (`validate_train_batches` odmítne `b11/b12`), weighted sampling dle počtu křivek, `--v2-cache-dir` jen pro smoke/overfit (plný běh počítá v2 on-the-fly), resume přes `src/ckpt_resume.py`, `phase5_heartbeat.json`, reporty `phase5_smoke_report.json` / `phase5_overfit_report.json` / `phase5_run_report.json`.
+  - **Povinný gate:** `--mode overfit` (default `16` oken, `300` kroků) skončí exitem `3`, pokud train `Curve-PQ` nepřekročí `0.90`.
+  - **Smoke** vždy zahrne nejvyšší vrt (`max H`) a měří `s/okno`, peak VRAM a odhad plného běhu.
+- **Testy:** `tests/test_window_query_segmenter.py` (20 numpy testů: okna, targety, crossing/X, wrap seam, snap, scoring), `tests/test_train_phase5_query_inst.py` (4 testy indexu/cache/sampleru), `tests/test_window_query_segmenter_torch.py` (5 torch testů — na Macu skip, na A6000 běží).
+
+### 7.3 Co Zatím Chybí (otevřené, až po zeleném overfit gate)
+1. `scripts/eval_phase5_dev280.py` — `b11` OOF + `[b12-dev280-nested]` párový bootstrap proti `P4B_5` (`P > 0.95`); bez tohoto nelze rozhodnout o fúzi.
+2. `scripts/sub_phase5_union.py` — 4-stream Union (`Phase5 + MCF_k2 + c4b_c10 + c4b_ens`) s přetrénovaným `WindowRanker2Round` a inkrementálním zápisem po 25 vrtech.
+3. Přenos Phase 5 vah do soukromého Kaggle datasetu + SHA-256 manifest (až po prvním úspěšném běhu).

@@ -1,0 +1,982 @@
+"""Phase 5 — Per-Window Query Instance Curve Segmenter (`1600 px` scoring windows).
+
+Why this module exists
+----------------------
+`Phase 4a.2` showed the pixel/Reeb/MCF pipeline caps out at `0.8835` even on
+perfect GT PNG masks: any bottom-up connected-component bottleneck merges
+shared stems and crossings *before* the graph is built. `Curve-PQ` on the
+other hand scores every global window `[1600*k, 1600*(k+1)]` completely
+independently (`I1`, `I3`, `I5` in `STRATEGY_SYNTHESIS.md`). Phase 5 therefore
+works directly in metric units:
+
+* input  = one `1600`-row window with `+/- CONTEXT_PX` context, `7` channels
+  `[R, G, B, rel_x] + frozen [v2_c10, v2_valley, v2_mult2]`,
+* output = `N_QUERIES` independent instance masks (one sigmoid per query,
+  never a softmax across queries) so two or more queries may legitimately
+  paint the same shared stem (`I4`) and keep their own branch identity,
+* decode = per-query mask -> polyline parts -> subpixel snap onto the `v2_c10`
+  ridge -> `None`-separated parts packed per query.
+
+Coordinate contract
+-------------------
+Windows are cut as `[y_ctx0, y_ctx1)` rows of the full-resolution image and
+always keep the full image width `W`, so `x_global == x_local` and
+`y_global == y_local + y_ctx0`. `globalize_parts` is the only place that adds
+the offset, which makes the back-mapping exact for the submission writer.
+
+This module is import-safe without PyTorch: every torch symbol is imported
+inside the function that needs it, so the numpy half (windowing, targets,
+tracing, snapping, scoring, overfit gate) runs and is tested on CPU-only hosts.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any, Iterable, Sequence
+
+import cv2
+import numpy as np
+
+from src.curve_pq import score_well
+
+# --- Metric constants (must match `src/curve_pq.py`) -------------------------
+WINDOW_H = 1600
+STEP = 1.0
+TAU = 4.0
+MIN_LEN = 50.0
+
+# --- Phase 5 constants ------------------------------------------------------
+CONTEXT_PX = 64
+N_QUERIES = 36
+MASK_STRIDE = 4
+GT_MASK_RADIUS = 2.5
+INPUT_CHANNEL_NAMES: tuple[str, ...] = (
+    "r",
+    "g",
+    "b",
+    "rel_x",
+    "v2_c10",
+    "v2_valley",
+    "v2_mult2",
+)
+V2_FROZEN_CHANNELS: tuple[int, int, int] = (0, 2, 3)  # logits -> c10, valley, mult2
+
+
+@dataclass(frozen=True)
+class ScoringWindow:
+    """One metric window; `y_score*` is scored, `y_ctx*` is fed to the model."""
+
+    index: int
+    y_score0: int
+    y_score1: int
+    y_ctx0: int
+    y_ctx1: int
+
+    @property
+    def height(self) -> int:
+        return self.y_ctx1 - self.y_ctx0
+
+    @property
+    def score_offset(self) -> int:
+        return self.y_score0 - self.y_ctx0
+
+
+# --- Windowing & coordinate mapping ----------------------------------------
+
+def _as_zone_rects(zone: Any) -> np.ndarray:
+    z = np.asarray(zone, dtype=np.float64)
+    if z.ndim == 1:
+        z = z.reshape(1, -1)
+    if z.ndim != 2 or z.shape[1] != 4:
+        raise ValueError(f"zone must be [x0, y0, x1, y1] rects, got shape {z.shape}")
+    return z
+
+
+def plan_scoring_windows(
+    height: int,
+    zone: Any,
+    window_h: int = WINDOW_H,
+    context: int = CONTEXT_PX,
+) -> list[ScoringWindow]:
+    """Metric windows touching the plot zone, cut exactly at `1600*k` (`I3`)."""
+    h = int(height)
+    if h <= 0:
+        return []
+    rects = _as_zone_rects(zone)
+    y_lo, y_hi = float(rects[:, 1].min()), float(rects[:, 3].max())
+    out: list[ScoringWindow] = []
+    for k, ya in enumerate(range(0, h, int(window_h))):
+        yb = min(h, ya + int(window_h))
+        if yb <= ya:
+            break
+        if y_hi <= ya or y_lo >= yb:
+            continue
+        out.append(
+            ScoringWindow(
+                index=len(out),
+                y_score0=int(ya),
+                y_score1=int(yb),
+                y_ctx0=int(max(0, ya - int(context))),
+                y_ctx1=int(min(h, yb + int(context))),
+            )
+        )
+    return out
+
+
+def rel_x_values(width: int, dtype: np.dtype | type = np.float32) -> np.ndarray:
+    """Normalized track x in `[0, 1]` (same convention as the `v2` 4th channel)."""
+    w = int(width)
+    if w <= 1:
+        return np.zeros(max(1, w), dtype=dtype)
+    return np.linspace(0.0, 1.0, w, dtype=dtype)
+
+
+def globalize_parts(parts: Sequence[np.ndarray], y_offset: int) -> list[np.ndarray]:
+    """Local window polylines -> full-image coordinates (exact, no rescaling)."""
+    out: list[np.ndarray] = []
+    for p in parts:
+        a = np.asarray(p, dtype=np.float64)
+        if a.size == 0:
+            continue
+        b = a.copy()
+        b[:, 1] += float(y_offset)
+        out.append(b)
+    return out
+
+
+# --- GT instance targets ---------------------------------------------------
+
+def zone_mask(
+    zone: Any,
+    win: ScoringWindow,
+    width: int,
+    stride: int = MASK_STRIDE,
+) -> np.ndarray:
+    """Boolean plot-zone mask at decoder resolution for one window."""
+    h4 = max(1, int(math.ceil(win.height / stride)))
+    w4 = max(1, int(math.ceil(int(width) / stride)))
+    out = np.zeros((h4, w4), dtype=bool)
+    rects = _as_zone_rects(zone)
+    for x0, y0, x1, y1 in rects:
+        ya, yb = max(float(y0), win.y_ctx0), min(float(y1), win.y_ctx1)
+        if yb <= ya:
+            continue
+        c0 = max(0, int(math.floor(x0 / stride)))
+        c1 = min(w4, int(math.ceil(x1 / stride)) + 1)
+        r0 = max(0, int(math.floor((ya - win.y_ctx0) / stride)))
+        r1 = min(h4, int(math.ceil((yb - win.y_ctx0) / stride)) + 1)
+        if c1 > c0 and r1 > r0:
+            out[r0:r1, c0:c1] = True
+    return out
+
+
+def rasterize_parts(
+    parts: Sequence[np.ndarray],
+    height: int,
+    width: int,
+    stride: int = MASK_STRIDE,
+    radius: float = GT_MASK_RADIUS,
+) -> np.ndarray:
+    """Rasterize a curve (list of parts) into a boolean band mask at `1/stride`."""
+    h4 = max(1, int(math.ceil(height / stride)))
+    w4 = max(1, int(math.ceil(width / stride)))
+    acc = np.zeros((h4, w4), dtype=np.uint8)
+    if radius > 0 and stride > 0:
+        thick = max(1, int(round(2.0 * float(radius) / float(stride))))
+    else:
+        thick = 1
+    for p in parts:
+        a = np.asarray(p, dtype=np.float64)
+        if a.ndim != 2 or a.shape[0] < 1 or a.shape[1] != 2:
+            continue
+        pts = np.empty_like(a)
+        pts[:, 0] = a[:, 0] / float(stride)
+        pts[:, 1] = (a[:, 1]) / float(stride)
+        if not np.isfinite(pts).all():
+            continue
+        if len(pts) == 1:
+            cv2.circle(acc, (int(round(pts[0, 0])), int(round(pts[0, 1]))), max(0, thick // 2), 1, -1)
+            continue
+        cv2.polylines(
+            acc,
+            [np.round(pts).astype(np.int32)],
+            isClosed=False,
+            color=1,
+            thickness=thick,
+            lineType=cv2.LINE_8,
+        )
+    return acc.astype(bool)
+
+
+def build_window_instance_targets(
+    parsed_curves: Sequence[Sequence[np.ndarray]],
+    zone: Any,
+    win: ScoringWindow,
+    width: int,
+    stride: int = MASK_STRIDE,
+    radius: float = GT_MASK_RADIUS,
+) -> dict[str, Any]:
+    """GT instance masks (`K, h/stride, w/stride`) + objectness + overlap + valid.
+
+    `parsed_curves` uses the repo convention (`src/train_a100_convnext_v2.split_parts`):
+    a list of curves, each curve a list of `(n, 2)` polyline parts.
+    """
+    valid = zone_mask(zone, win, width, stride=stride)
+    band0 = int(max(0, math.floor((win.y_score0 - win.y_ctx0) / stride)))
+    band1 = int(max(band0 + 1, math.ceil((win.y_score1 - win.y_ctx0) / stride)))
+    rects = _as_zone_rects(zone)
+    masks: list[np.ndarray] = []
+    for curve_parts in parsed_curves:
+        local = []
+        for p in curve_parts:
+            a = np.asarray(p, dtype=np.float64)
+            if a.ndim == 2 and a.shape[0] >= 2:
+                local.append(a - np.array([0.0, float(win.y_ctx0)]))
+        if not local:
+            continue
+        mask = rasterize_parts(local, win.height, width, stride=stride, radius=radius)
+        if not mask.any():
+            continue
+        # curve must touch the scored band *and* the plot zone
+        if not mask[band0:min(band1, mask.shape[0])].any():
+            continue
+        ys, xs = np.nonzero(mask)
+        gx = xs.astype(np.float64) * stride
+        gy = ys.astype(np.float64) * stride + win.y_ctx0
+        in_zone = np.zeros(len(gx), dtype=bool)
+        for x0, y0, x1, y1 in rects:
+            in_zone |= (gx >= x0) & (gx <= x1) & (gy >= y0) & (gy <= y1)
+        if not in_zone.any():
+            continue
+        masks.append(mask)
+    if masks:
+        stack = np.stack(masks, axis=0).astype(np.float16)
+    else:
+        stack = np.zeros((0, max(1, int(math.ceil(win.height / stride))), max(1, int(math.ceil(width / stride)))), dtype=np.float16)
+    overlap = np.zeros(stack.shape[1:], dtype=bool)
+    if len(masks) >= 2:
+        counts = np.zeros(stack.shape[1:], dtype=np.uint8)
+        kern = np.ones((3, 3), dtype=np.uint8)
+        for m in masks:
+            counts += cv2.dilate(m.astype(np.uint8), kern, iterations=1)
+        overlap = counts >= 2
+    if masks:
+        grown = cv2.dilate(stack.max(axis=0).astype(np.uint8), np.ones((5, 5), np.uint8), iterations=1)
+    else:
+        grown = np.zeros(stack.shape[1:], dtype=np.uint8)
+    return {
+        "masks": stack,
+        "objectness": np.ones(len(masks), dtype=np.float32),
+        "overlap": overlap.astype(np.float16),
+        "valid": (valid | grown.astype(bool)).astype(np.float16),
+        "n_curves": int(len(masks)),
+        "score_band": (band0, min(band1, stack.shape[1])),
+    }
+
+
+# --- Mask -> polylines -----------------------------------------------------
+
+def _row_runs(row: np.ndarray) -> list[tuple[int, int]]:
+    idx = np.flatnonzero(row)
+    if idx.size == 0:
+        return []
+    splits = np.flatnonzero(np.diff(idx) > 1)
+    starts = np.concatenate(([idx[0]], idx[splits + 1]))
+    ends = np.concatenate((idx[splits], [idx[-1]]))
+    return [(int(s), int(e)) for s, e in zip(starts, ends)]
+
+
+def trace_mask_polylines(
+    mask: np.ndarray,
+    *,
+    max_row_gap: int = 4,
+    max_dx: float = 220.0,
+    wide_run_px: int = 48,
+    min_points: int = 6,
+) -> list[np.ndarray]:
+    """Connected row-run tracing of a binary mask into polyline parts.
+
+    Handles crossings: a wide merged run may be claimed by several tracks at
+    once (their x is clamped into the run), so identity survives a junction.
+    Wide runs (a near-horizontal jump) are additionally emitted as their own
+    straight part, which keeps the `I1` transition segment in the prediction.
+    """
+    m = np.asarray(mask).astype(bool)
+    if m.ndim != 2 or not m.any():
+        return []
+    h, w = m.shape
+    tracks: list[dict[str, Any]] = []  # {"pts": [(x, y), ...], "x": float, "y": int}
+    horizontal: list[np.ndarray] = []
+    rows = np.flatnonzero(m.any(axis=1))
+
+    for y in rows:
+        y = int(y)
+        runs = _row_runs(m[y])
+        if not runs:
+            continue
+        for s, e in runs:
+            if (e - s + 1) >= int(wide_run_px):
+                horizontal.append(np.array([[float(s), float(y)], [float(e), float(y)]], dtype=np.float64))
+        narrow = [(s, e) for s, e in runs if (e - s + 1) < int(wide_run_px)]
+        live = [t for t in tracks if y - int(t["y"]) <= int(max_row_gap)]
+        if not narrow:
+            # keep live tracks straight through a pure-jump row
+            for t in live:
+                t["pts"].append((float(t["x"]), float(y)))
+                t["y"] = y
+            continue
+
+        if not live:
+            for s, e in narrow:
+                tracks.append({"pts": [(0.5 * (s + e), float(y))], "x": 0.5 * (s + e), "y": y})
+            continue
+
+        cost = np.full((len(live), len(narrow)), 1e6, dtype=np.float64)
+        for i, t in enumerate(live):
+            for j, (s, e) in enumerate(narrow):
+                if s <= t["x"] <= e:
+                    d = 0.0
+                else:
+                    d = min(abs(t["x"] - s), abs(t["x"] - e))
+                if d <= float(max_dx):
+                    cost[i, j] = d
+        rows_i, cols_j = _assign(cost, forbid=1e6)
+        used: set[int] = set()
+        matched_i: set[int] = set()
+        for i, j in zip(rows_i, cols_j):
+            s, e = narrow[j]
+            x = float(min(max(live[i]["x"], s), e))
+            live[i]["pts"].append((x, float(y)))
+            live[i]["x"] = x
+            live[i]["y"] = y
+            used.add(int(j))
+            matched_i.add(int(i))
+        # merged crossing run: any other live track inside it keeps its identity too
+        for j, (s, e) in enumerate(narrow):
+            if (e - s + 1) < 6:
+                continue
+            for i, t in enumerate(live):
+                if i in matched_i:
+                    continue
+                if s <= t["x"] <= e:
+                    t["pts"].append((float(t["x"]), float(y)))
+                    t["y"] = y
+                    matched_i.add(i)
+        for j, (s, e) in enumerate(narrow):
+            if j not in used:
+                tracks.append({"pts": [(0.5 * (s + e), float(y))], "x": 0.5 * (s + e), "y": y})
+
+    parts = [np.asarray(t["pts"], dtype=np.float64) for t in tracks if len(t["pts"]) >= int(min_points)]
+    parts.extend(horizontal)
+    return _join_adjacent_parts(parts, max_dy=2.0, max_dx=24.0)
+
+
+def _assign(cost: np.ndarray, forbid: float) -> tuple[list[int], list[int]]:
+    from scipy.optimize import linear_sum_assignment
+
+    c = np.asarray(cost, dtype=np.float64)
+    c = np.where(np.isfinite(c) & (c < forbid), c, 1e9)
+    r, col = linear_sum_assignment(c)
+    keep = c[r, col] < 1e8
+    return [int(x) for x in r[keep]], [int(x) for x in col[keep]]
+
+
+def _join_adjacent_parts(
+    parts: list[np.ndarray],
+    *,
+    max_dy: float = 2.0,
+    max_dx: float = 24.0,
+    max_rounds: int = 64,
+) -> list[np.ndarray]:
+    """Concatenate truly adjacent parts (a wide jump seam and its stubs, `I1`).
+
+    Only endpoint-continuous pairs are joined: a real wrap-around seam emitted
+    by the wide-run branch sits `<= max_dy` rows and `<= max_dx` columns from
+    each stub, so the joined curve keeps the straight transition segment and
+    never inserts a `None` into it. Unrelated curves that merely end far apart
+    in x (an `X` crossing) are never joined.
+    """
+    out = [np.asarray(p, dtype=np.float64) for p in parts if len(np.asarray(p)) >= 1]
+    for _ in range(int(max_rounds)):
+        best: tuple[float, float, int, int, bool, bool] | None = None
+        for i, a in enumerate(out):
+            for j, b in enumerate(out):
+                if i == j or len(a) < 1 or len(b) < 1:
+                    continue
+                for rev_a in (False, True):
+                    for rev_b in (False, True):
+                        ea = a[-1] if not rev_a else a[0]
+                        sb = b[0] if not rev_b else b[-1]
+                        dy = abs(float(sb[1] - ea[1]))
+                        dx = abs(float(sb[0] - ea[0]))
+                        if dy > float(max_dy) or dx > float(max_dx):
+                            continue
+                        cand = (dy, dx, i, j, rev_a, rev_b)
+                        if best is None or cand[:2] < best[:2]:
+                            best = cand
+        if best is None:
+            break
+        _, _, i, j, rev_a, rev_b = best
+        a = out[i] if not rev_a else out[i][::-1]
+        b = out[j] if not rev_b else out[j][::-1]
+        merged = np.concatenate([a, b], axis=0)
+        out = [out[k] for k in range(len(out)) if k not in (i, j)] + [merged]
+    return out
+
+
+
+
+def snap_parts_to_ridge(
+    parts: Sequence[np.ndarray],
+    ridge: np.ndarray,
+    tau: float = TAU,
+    min_prob: float = 1e-6,
+) -> list[np.ndarray]:
+    """Pull every polyline point onto the local subpixel maximum of `ridge`.
+
+    Vectorized per part: one `(n_rows, 2*tau+1)` gather on the ridge, then a
+    parabolic refinement in x and y. `x` stays inside the visible track, so the
+    global back-mapping (`x_global == x_local`) is preserved.
+    """
+    r = np.asarray(ridge, dtype=np.float32)
+    if r.ndim != 2:
+        raise ValueError("ridge must be a 2D probability map")
+    h, w = r.shape
+    k = int(max(1, math.floor(float(tau))))
+    offs = np.arange(-k, k + 1, dtype=np.int64)
+    out: list[np.ndarray] = []
+    for p in parts:
+        a = np.asarray(p, dtype=np.float64)
+        if a.ndim != 2 or a.shape[0] == 0:
+            continue
+        b = a.copy()
+        rows = np.clip(np.rint(b[:, 1]).astype(np.int64), 0, h - 1)
+        cols = np.rint(b[:, 0]).astype(np.int64)
+        idx = np.clip(cols[:, None] + offs[None, :], 0, w - 1)
+        vals = r[rows[:, None], idx]
+        best = np.argmax(vals, axis=1)
+        peak = vals[np.arange(len(best)), best]
+        jj = idx[np.arange(len(best)), best]
+        dx = np.zeros(len(best), dtype=np.float64)
+        inner = (jj > 0) & (jj < w - 1)
+        if inner.any():
+            c = jj[inner]
+            lm = r[rows[inner], c - 1].astype(np.float64)
+            cm = r[rows[inner], c].astype(np.float64)
+            rm = r[rows[inner], c + 1].astype(np.float64)
+            denom = lm - 2.0 * cm + rm
+            ok = denom < -1e-9
+            dxv = np.zeros_like(denom)
+            dxv[ok] = 0.5 * (lm[ok] - rm[ok]) / denom[ok]
+            dx[inner] = np.clip(dxv, -0.5, 0.5)
+        dy = np.zeros(len(best), dtype=np.float64)
+        inner_y = (rows > 0) & (rows < h - 1)
+        if inner_y.any():
+            ry = rows[inner_y]
+            cx = jj[inner_y]
+            um = r[ry - 1, cx].astype(np.float64)
+            cm = r[ry, cx].astype(np.float64)
+            dm = r[ry + 1, cx].astype(np.float64)
+            denom = um - 2.0 * cm + dm
+            ok = denom < -1e-9
+            dyv = np.zeros_like(denom)
+            dyv[ok] = 0.5 * (um[ok] - dm[ok]) / denom[ok]
+            dy[inner_y] = np.clip(dyv, -0.5, 0.5)
+        keep = peak > float(min_prob)
+        b[:, 0] = np.where(keep, jj + dx, b[:, 0])
+        b[:, 1] = np.where(keep, rows + dy, b[:, 1])
+        out.append(b)
+    return out
+
+
+def polyline_length(parts: Sequence[np.ndarray]) -> float:
+    total = 0.0
+    for p in parts:
+        a = np.asarray(p, dtype=np.float64)
+        if len(a) >= 2:
+            total += float(np.hypot(*np.diff(a, axis=0).T).sum())
+    return total
+
+
+def parts_to_curve(
+    parts: Sequence[np.ndarray],
+    *,
+    min_len: float = MIN_LEN,
+    round_decimals: int | None = None,
+) -> list[Any] | None:
+    """One prediction curve = its parts separated by `None` (no cross-gap link)."""
+    kept = [np.asarray(p, dtype=np.float64) for p in parts if len(np.asarray(p)) >= 2]
+    if not kept or polyline_length(kept) < float(min_len):
+        return None
+    curve: list[Any] = []
+    for idx, p in enumerate(kept):
+        if idx:
+            curve.append(None)
+        if round_decimals is not None:
+            for x, y in p:
+                curve.append([int(round(float(x))), int(round(float(y)))])
+        else:
+            for x, y in p:
+                curve.append([float(x), float(y)])
+    return curve
+
+
+def decode_masks_to_curves(
+    masks: Iterable[np.ndarray],
+    ridge: np.ndarray,
+    *,
+    mask_thr: float = 0.45,
+    tau: float = TAU,
+    min_len: float = MIN_LEN,
+) -> list[list[Any]]:
+    """Binary masks -> curves ready for `score_well` / the submission writer."""
+    curves: list[list[Any]] = []
+    for m in masks:
+        arr = np.asarray(m)
+        binary = arr if arr.dtype == bool else (arr > float(mask_thr))
+        if not binary.any():
+            continue
+        parts = trace_mask_polylines(binary)
+        parts = snap_parts_to_ridge(parts, ridge, tau=tau)
+        curve = parts_to_curve(parts, min_len=min_len)
+        if curve is not None:
+            curves.append(curve)
+    return curves
+
+
+# --- Window scoring & overfit gate -----------------------------------------
+
+def _normalize_metric_curves(curves: Sequence[Any]) -> list[list[np.ndarray]]:
+    """Accept both repo-internal (`list[list[array]]`) and submission (`list[list[x, y] | None]`) curves."""
+    out: list[list[np.ndarray]] = []
+    for c in curves:
+        if isinstance(c, np.ndarray):
+            out.append([np.asarray(c, dtype=np.float64)])
+            continue
+        items = list(c)
+        if items and all(isinstance(x, np.ndarray) for x in items):
+            out.append([np.asarray(x, dtype=np.float64) for x in items])
+            continue
+        parts: list[np.ndarray] = []
+        buf: list[Any] = []
+        for item in items:
+            if item is None:
+                if len(buf) >= 2:
+                    parts.append(np.asarray(buf, dtype=np.float64))
+                buf = []
+            else:
+                buf.append(item)
+        if len(buf) >= 2:
+            parts.append(np.asarray(buf, dtype=np.float64))
+        if parts:
+            out.append(parts)
+    return out
+
+
+def score_window_pq(
+    gt_parts: Sequence[Any],
+    pred_curves: Sequence[Any],
+    height: int,
+    width: int,
+    zone: Any | None = None,
+) -> float | None:
+    """`Curve-PQ` of one window using the unmodified official metric."""
+    if zone is None:
+        z = np.array([[0.0, 0.0, float(width), float(height)]], dtype=np.float64)
+    else:
+        z = np.asarray(zone, dtype=np.float64).reshape(-1, 4)
+    return score_well(_normalize_metric_curves(gt_parts), _normalize_metric_curves(pred_curves), z)
+
+
+
+def local_zone_rects(zone: Any, win: ScoringWindow, width: int) -> np.ndarray:
+    """Plot-zone rects clipped to the scored band of `win`, in window-local y."""
+    band0 = float(win.y_score0)
+    band1 = float(win.y_score1)
+    out: list[list[float]] = []
+    for x0, y0, x1, y1 in _as_zone_rects(zone):
+        ya, yb = max(float(y0), band0), min(float(y1), band1)
+        if yb <= ya:
+            continue
+        out.append(
+            [
+                float(max(0.0, min(float(width), x0))),
+                ya - float(win.y_ctx0),
+                float(max(0.0, min(float(width), x1))),
+                yb - float(win.y_ctx0),
+            ]
+        )
+    return np.asarray(out, dtype=np.float64) if out else np.zeros((0, 4), dtype=np.float64)
+
+
+def localize_curves(parsed_curves: Sequence[Sequence[np.ndarray]], y_offset: int) -> list[list[np.ndarray]]:
+    """GT curves in full-image coords -> window-local polylines (inverse of `globalize_parts`)."""
+    out: list[list[np.ndarray]] = []
+    for curve in parsed_curves:
+        parts = []
+        for p in curve:
+            a = np.asarray(p, dtype=np.float64)
+            if a.ndim == 2 and a.shape[0] >= 2:
+                parts.append(a - np.array([0.0, float(y_offset)]))
+        if parts:
+            out.append(parts)
+    return out
+
+
+
+def overfit_gate_decision(
+    pq_by_window: Sequence[float | None],
+    *,
+    threshold: float = 0.90,
+    min_windows: int = 10,
+) -> dict[str, Any]:
+    """Overfit sanity gate: mean train PQ on the tiny subset must clear `threshold`."""
+    vals = [float(v) for v in pq_by_window if v is not None and np.isfinite(v)]
+    mean = float(np.mean(vals)) if vals else 0.0
+    return {
+        "n_windows": len(vals),
+        "mean_pq": mean,
+        "threshold": float(threshold),
+        "min_windows": int(min_windows),
+        "passed": bool(len(vals) >= int(min_windows) and mean >= float(threshold)),
+    }
+
+
+# --- Torch: frozen v2 channels, model, loss, decode -----------------------
+
+def load_frozen_v2_model(v2_weights: str, device: Any = "cuda"):
+    """Load the `v2 convnext_tiny` EMA net as a frozen probability-map extractor."""
+    import torch
+    from scripts.train_a100_convnext_v2 import build_convnext_v2_unet
+
+    net = build_convnext_v2_unet(pretrained=False)
+    ckpt = torch.load(v2_weights, map_location="cpu", weights_only=False)
+    state = ckpt.get("model", ckpt) if isinstance(ckpt, dict) else ckpt
+    net.load_state_dict(state)
+    net = net.to(device).eval()
+    for p in net.parameters():
+        p.requires_grad_(False)
+    return net
+
+
+def compute_frozen_v2_maps(
+    v2_model: Any,
+    rgb_u8: np.ndarray,
+    rel_x_u8: np.ndarray,
+    device: Any,
+    *,
+    tile_h: int = 512,
+    overlap: int = 64,
+    amp_dtype: str = "bfloat16",
+) -> np.ndarray:
+    """Tiled, no-grad `v2` pass -> `[c10, valley, mult2]` float16 maps in `[0, 1]`.
+
+    Cached maps are only worth it for the overfit/smoke subsets; the full
+    `~120k` window training run recomputes them on the fly (float16 maps for a
+    `1664 x 3500` window are ~35 MB, so a cache would need several TB).
+    """
+    import torch
+
+    img = np.asarray(rgb_u8, dtype=np.uint8)
+    h, w = img.shape[:2]
+    gx = np.asarray(rel_x_u8, dtype=np.uint8).reshape(1, w)
+    th = int(max(64, tile_h))
+    ov = int(max(0, min(overlap, th // 2)))
+    out = np.zeros((3, h, w), dtype=np.float32)
+    wsum = np.zeros((h, 1), dtype=np.float32)
+    dtype = getattr(torch, amp_dtype) if amp_dtype else None
+    y0 = 0
+    while y0 < h:
+        y1 = min(h, y0 + th)
+        ry0, ry1 = max(0, y1 - th), min(h, y0 + th)
+        crop = img[ry0:ry1]
+        ch, cw = crop.shape[:2]
+        x4 = np.empty((1, ch, cw, 4), dtype=np.uint8)
+        x4[0, :, :, :3] = crop
+        x4[0, :, :, 3] = gx[0, :cw][None, :]
+        t = torch.from_numpy(x4).to(device).permute(0, 3, 1, 2).float() * (1.0 / 255.0)
+        with torch.inference_mode():
+            ctx = torch.autocast("cuda", dtype=dtype) if (str(device).startswith("cuda") and dtype is not None) else _nullctx()
+            with ctx:
+                logits = v2_model(t)[0]
+        probs = torch.sigmoid(logits.float()).cpu().numpy()
+        wy = _cos_ramp(ch, top=(ry0 > 0), bot=(ry1 < h), ramp=ov)
+        for k, chidx in enumerate(V2_FROZEN_CHANNELS):
+            out[k, ry0:ry1] += probs[chidx] * wy[:, None]
+        wsum[ry0:ry1, 0] += wy
+        if y1 >= h:
+            break
+        y0 = y1 - ov
+    out /= np.maximum(wsum[:, 0][None, :], 1e-6)
+    return np.clip(out, 0.0, 1.0).astype(np.float16)
+
+
+def _cos_ramp(n: int, top: bool, bot: bool, ramp: int) -> np.ndarray:
+    w = np.ones(int(n), dtype=np.float32)
+    if ramp <= 0:
+        return w
+    k = min(int(ramp), int(n))
+    t = 0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, k)))
+    if top:
+        w[:k] *= 0.05 + 0.95 * t
+    if bot:
+        w[-k:] *= 0.05 + 0.95 * t[::-1]
+    return w
+
+
+class _nullctx:
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, *exc: Any) -> bool:
+        return False
+
+
+def build_phase5_input(
+    rgb: np.ndarray,
+    rel_x_u8: np.ndarray,
+    v2_maps: np.ndarray,
+) -> np.ndarray:
+    """Assemble the `7 x H x W` float32 input in `[0, 1]` (documented channel order)."""
+    img = np.asarray(rgb, dtype=np.float32) / 255.0
+    h, w = img.shape[:2]
+    rx = np.asarray(rel_x_u8, dtype=np.float32).reshape(1, w) / 255.0
+    rx = np.repeat(rx, h, axis=0)
+    maps = np.asarray(v2_maps, dtype=np.float32)
+    if maps.shape[1:] != (h, w):
+        raise ValueError(f"v2 maps shape {maps.shape} does not match rgb {(h, w)}")
+    return np.concatenate([img.transpose(2, 0, 1), rx[None], maps], axis=0)
+
+
+def build_window_query_segmenter(
+    *,
+    backbone: str = "convnext_base.fb_in1k",
+    in_chans: int = len(INPUT_CHANNEL_NAMES),
+    n_queries: int = N_QUERIES,
+    d_model: int = 256,
+    n_heads: int = 8,
+    n_layers: int = 2,
+    decoder_ch: int = 128,
+    pretrained: bool = True,
+    grad_checkpointing: bool = False,
+):
+    """ConvNeXt backbone + FPN pixel decoder + Mask2Former-style query decoder."""
+    import timm
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from torch.utils.checkpoint import checkpoint as ckpt_fn
+
+    class WindowQuerySegmenter(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.encoder = timm.create_model(
+                backbone,
+                pretrained=bool(pretrained),
+                features_only=True,
+                out_indices=(0, 1, 2, 3),
+                in_chans=int(in_chans),
+            )
+            chs = list(self.encoder.feature_info.channels())
+            reds = list(self.encoder.feature_info.reduction())
+            self.strides = tuple(int(r) for r in reds)
+            self.lat = nn.ModuleList([nn.Conv2d(c, decoder_ch, 1) for c in chs])
+            self.smooth = nn.ModuleList([nn.Conv2d(decoder_ch, decoder_ch, 3, padding=1) for _ in chs])
+            self.to_d = nn.Conv2d(decoder_ch, d_model, 1)
+            self.query = nn.Embedding(int(n_queries), d_model)
+            self.dec = nn.TransformerDecoder(
+                nn.TransformerDecoderLayer(d_model, int(n_heads), dim_feedforward=4 * d_model, dropout=0.0, batch_first=True, norm_first=True),
+                num_layers=int(n_layers),
+                norm=nn.LayerNorm(d_model),
+            )
+            self.obj_head = nn.Linear(d_model, 1)
+            self.mask_embed = nn.Linear(d_model, decoder_ch)
+            self.grad_ckpt = bool(grad_checkpointing)
+
+        def _merge(self, feats: list[Any], idx: int, out: Any) -> Any:
+            x = self.lat[idx](feats[idx])
+            if out is not None:
+                x = x + F.interpolate(out, size=x.shape[-2:], mode="nearest")
+            return F.silu(self.smooth[idx](x), inplace=True)
+
+        def forward(self, x: Any, return_features: bool = False) -> dict[str, Any]:
+            rgb = x[:, :3]
+            rest = x[:, 3:]
+            mean = rgb.new_tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
+            std = rgb.new_tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
+            xn = torch.cat([(rgb - mean) / std, rest], dim=1)
+            feats = list(self.encoder(xn))
+            # FPN: stride 32 -> 16 -> 8 -> 4, only the levels Phase 5 consumes
+            s16 = self._merge(feats, 2, None)
+            s8 = self._merge(feats, 1, s16)
+            s4 = self._merge(feats, 0, s8)
+            q = self.query.weight.unsqueeze(0).expand(x.shape[0], -1, -1)
+            mem = self.to_d(s16).flatten(2).transpose(1, 2)
+            mem = mem + _sincos_2d(s16.shape[-2], s16.shape[-1], mem.shape[-1], mem.dtype, mem.device)
+            if self.grad_ckpt and self.training:
+                q = ckpt_fn(lambda qq: self.dec(qq, mem), q, use_reentrant=False)
+            else:
+                q = self.dec(q, mem)
+            emb = self.mask_embed(q)  # B,Q,C
+            mask_logits = torch.einsum("bqd,bdhw->bqhw", emb, s4) / math.sqrt(float(s4.shape[1]))
+            obj = self.obj_head(q).squeeze(-1)
+            res = {"mask_logits": mask_logits, "objectness_logits": obj}
+            if return_features:
+                res["pixel_features"] = s4
+                res["query_features"] = q
+            return res
+
+    return WindowQuerySegmenter()
+
+
+def _sincos_2d(h: int, w: int, d: int, dtype: Any, device: Any) -> Any:
+    import torch
+
+    assert d % 4 == 0, "d_model must be divisible by 4 for 2D sine positions"
+    gy, gx = torch.meshgrid(
+        torch.arange(h, dtype=torch.float32, device=device),
+        torch.arange(w, dtype=torch.float32, device=device),
+        indexing="ij",
+    )
+    omega = torch.arange(d // 4, dtype=torch.float32, device=device) / max(1, d // 4)
+    omega = 1.0 / (10000.0 ** omega)
+    ey = gy.reshape(1, h, w, 1) * omega.view(1, 1, 1, -1)
+    ex = gx.reshape(1, h, w, 1) * omega.view(1, 1, 1, -1)
+    pe = torch.cat([torch.sin(ey), torch.cos(ey), torch.sin(ex), torch.cos(ex)], dim=-1)
+    return pe.reshape(1, h * w, d).to(dtype)
+
+
+def hungarian_curve_matching(mask_prob: Any, gt_masks: Any, objectness_prob: Any) -> list[tuple[int, int]]:
+    """Query -> GT assignment by Dice (masks) + objectness, never softmax."""
+    import torch
+    from scipy.optimize import linear_sum_assignment
+
+    with torch.no_grad():
+        p = mask_prob.flatten(2).float()
+        g = gt_masks.flatten(2).float()
+        inter = torch.einsum("bqh,bkh->bqk", p, g)
+        sums_p = p.sum(-1).unsqueeze(-1)
+        sums_g = g.sum(-1).unsqueeze(1)
+        dice = (2.0 * inter + 1.0) / (sums_p + sums_g + 1.0)
+        cost = (-dice + 0.5 * (1.0 - objectness_prob).unsqueeze(-1)).cpu().numpy()
+    if cost.shape[0] != 1:
+        raise ValueError("hungarian_curve_matching expects batch size 1")
+    pairs: list[tuple[int, int]] = []
+    for b in range(cost.shape[0]):
+        k = int(g.shape[1])
+        if k == 0:
+            continue
+        r, c = linear_sum_assignment(cost[b])
+        for i, j in zip(r, c):
+            if j < k:
+                pairs.append((int(i), int(j)))
+    return pairs
+
+
+def window_query_loss(
+    pred: dict[str, Any],
+    gt_masks: Any,
+    gt_obj: Any,
+    overlap: Any,
+    valid: Any,
+    *,
+    w_dice: float = 2.0,
+    w_focal: float = 2.0,
+    w_cls: float = 1.0,
+    overlap_weight: float = 3.0,
+) -> tuple[Any, dict[str, float]]:
+    """Matched Dice + focal mask loss (crossing pixels x3) + focal objectness."""
+    import torch
+    import torch.nn.functional as F
+
+    logits = pred["mask_logits"]
+    obj_logits = pred["objectness_logits"]
+    b, q, hh, ww = logits.shape
+    if b != 1:
+        raise ValueError("window_query_loss expects batch size 1 (one 1600px window per step)")
+    k = int(gt_masks.shape[1])
+    prob = torch.sigmoid(logits)
+    weight = 1.0 + float(overlap_weight) * overlap.float()
+    mask_w = (valid.float() * weight).unsqueeze(1)
+
+    pairs = hungarian_curve_matching(prob, gt_masks, torch.sigmoid(obj_logits))
+    matched = torch.zeros((b, q), dtype=torch.bool, device=logits.device)
+    gi = torch.zeros((b, q), dtype=torch.long, device=logits.device)
+    for qi, kj in pairs:
+        matched[0, qi] = True
+        gi[0, qi] = kj
+
+    tgt_masks = torch.zeros_like(logits)
+    for qi, kj in pairs:
+        tgt_masks[0, qi] = gt_masks[0, kj].float()
+
+    denom = mask_w.sum().clamp_min(1.0)
+    # focal BCE (alpha=0.25, gamma=2) on masks, weighted by valid * overlap
+    bce = F.binary_cross_entropy_with_logits(logits, tgt_masks, reduction="none")
+    pt = torch.where(tgt_masks > 0.5, prob, 1.0 - prob)
+    focal = (0.25 * (1.0 - pt).pow(2.0) * bce * mask_w).sum() / denom
+
+    dice_loss = logits.new_zeros(())
+    n_pairs = 0
+    for qi, kj in pairs:
+        pm = prob[0, qi]
+        gm = gt_masks[0, kj].float()
+        wgt = mask_w[0, 0]
+        inter = (pm * gm * wgt).sum()
+        dice_loss = dice_loss + (1.0 - (2.0 * inter + 1.0) / ((pm * wgt).sum() + (gm * wgt).sum() + 1.0))
+        n_pairs += 1
+    if n_pairs:
+        dice_loss = dice_loss / n_pairs
+
+    if k:
+        tgt = torch.zeros_like(obj_logits[0])
+        tgt[gi[0][matched[0]]] = 1.0
+        tgt = tgt.unsqueeze(0)
+    else:
+        tgt = torch.zeros_like(obj_logits)
+    cls_focal = _focal_bce(obj_logits, tgt)
+
+    total = float(w_dice) * dice_loss + float(w_focal) * focal + float(w_cls) * cls_focal
+    parts = {
+        "loss": float(total.detach().item()),
+        "dice": float(dice_loss.detach().item()),
+        "mask_focal": float(focal.detach().item()),
+        "obj_focal": float(cls_focal.detach().item()),
+        "n_gt": float(k),
+        "n_matched": float(n_pairs),
+    }
+    return total, parts
+
+
+def _focal_bce(logits: Any, target: Any, alpha: float = 0.25, gamma: float = 2.0) -> Any:
+    import torch.nn.functional as F
+
+    bce = F.binary_cross_entropy_with_logits(logits, target, reduction="none")
+    p = torch.sigmoid(logits)
+    pt = torch.where(target > 0.5, p, 1.0 - p)
+    return (alpha * (1.0 - pt).pow(gamma) * bce).mean()
+
+
+def select_query_masks(
+    pred: dict[str, Any],
+    *,
+    obj_thr: float = 0.5,
+    mask_thr: float = 0.45,
+    min_area: int = 24,
+) -> list[np.ndarray]:
+    """`N` independent sigmoid masks -> list of boolean masks (no softmax, no NMS)."""
+    import torch
+
+    logits = pred["mask_logits"]
+    obj = torch.sigmoid(pred["objectness_logits"])
+    out: list[np.ndarray] = []
+    probs = torch.sigmoid(logits)[0].float().cpu().numpy()
+    objs = obj[0].float().cpu().numpy()
+    for qi in range(probs.shape[0]):
+        if float(objs[qi]) < float(obj_thr):
+            continue
+        m = probs[qi] > float(mask_thr)
+        if int(m.sum()) < int(min_area):
+            continue
+        out.append(m)
+    return out

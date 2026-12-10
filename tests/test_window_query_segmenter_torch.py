@@ -1,0 +1,108 @@
+"""Torch tests for Phase 5 (model shapes, loss, frozen v2 channels).
+
+Skipped on CPU-only hosts without torch/timm; runs on the A6000 machine:
+    pytest -q tests/test_window_query_segmenter_torch.py
+"""
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+
+import numpy as np
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from src.window_query_segmenter import (
+    INPUT_CHANNEL_NAMES,
+    N_QUERIES,
+    build_window_query_segmenter,
+    compute_frozen_v2_maps,
+    hungarian_curve_matching,
+    select_query_masks,
+    window_query_loss,
+)
+
+
+def _tiny_input(h: int = 256, w: int = 320):
+    torch = pytest.importorskip("torch")
+    return torch.rand(1, len(INPUT_CHANNEL_NAMES), h, w)
+
+
+def test_model_forward_shapes_and_independent_sigmoid_masks() -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("timm")
+    model = build_window_query_segmenter(pretrained=False, n_queries=N_QUERIES).eval()
+    x = _tiny_input()
+    with torch.no_grad():
+        out = model(x)
+    assert out["mask_logits"].shape == (1, N_QUERIES, 256 // 4, 320 // 4)
+    assert out["objectness_logits"].shape == (1, N_QUERIES)
+    probs = torch.sigmoid(out["mask_logits"])
+    assert float(probs.min()) >= 0.0 and float(probs.max()) <= 1.0
+    # independent sigmoid: a softmax across queries would force rows to sum to 1
+    assert not torch.allclose(probs.sum(dim=1), torch.ones_like(probs[:, 0]), atol=1e-3)
+
+
+def test_loss_is_finite_and_backpropagates() -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("timm")
+    model = build_window_query_segmenter(pretrained=False, n_queries=N_QUERIES)
+    x = _tiny_input()
+    out = model(x)
+    q, h4, w4 = out["mask_logits"].shape[1:]
+    k = 3
+    gt = torch.zeros(1, k, h4, w4)
+    gt[0, 0, 10:120, 20:40] = 1.0
+    gt[0, 1, 30:200, 60:90] = 1.0
+    gt[0, 2, 5:200, 200:230] = 1.0
+    obj = torch.ones(1, k)
+    overlap = ((gt.sum(1, keepdim=True) > 1).float())
+    valid = torch.ones(1, h4, w4)
+    loss, parts = window_query_loss(out, gt, obj, overlap, valid)
+    assert np.isfinite(parts["loss"])
+    assert parts["n_matched"] >= 1
+    loss.backward()
+    grads = [p.grad for p in model.parameters() if p.grad is not None]
+    assert grads and all(torch.isfinite(g).all() for g in grads)
+
+
+def test_hungarian_pairs_are_one_to_one() -> None:
+    torch = pytest.importorskip("torch")
+    prob = torch.rand(1, 5, 8, 8)
+    gt = torch.zeros(1, 3, 8, 8)
+    gt[0, :, 1:4, 1:4] = 1.0
+    pairs = hungarian_curve_matching(prob, gt, torch.rand(1, 5))
+    assert len(pairs) == 3
+    assert len({qi for qi, _ in pairs}) == 3
+    assert len({kj for _, kj in pairs}) == 3
+
+
+def test_select_query_masks_respects_thresholds() -> None:
+    torch = pytest.importorskip("torch")
+    pred = {
+        "mask_logits": torch.tensor([[[[10.0, -10.0], [-10.0, -10.0]]] * 2]),
+        "objectness_logits": torch.tensor([[5.0, -5.0]]),
+    }
+    masks = select_query_masks(pred, obj_thr=0.5, mask_thr=0.5, min_area=1)
+    assert len(masks) == 1
+    assert bool(masks[0][0, 0])
+
+
+def test_compute_frozen_v2_maps_shape_and_range() -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("timm")
+    from scripts.train_a100_convnext_v2 import build_convnext_v2_unet
+
+    v2 = build_convnext_v2_unet(pretrained=False).eval()
+    for p in v2.parameters():
+        p.requires_grad_(False)
+    rgb = np.full((96, 160, 3), 240, dtype=np.uint8)
+    rx = np.rint(np.linspace(0.0, 255.0, 160)).astype(np.uint8)
+    maps = compute_frozen_v2_maps(v2, rgb, rx, "cpu", tile_h=64, overlap=16, amp_dtype="")
+    assert maps.shape == (3, 96, 160)
+    assert maps.dtype == np.float16
+    assert float(maps.min()) >= 0.0 and float(maps.max()) <= 1.0
+    assert torch.isfinite(torch.from_numpy(maps.astype(np.float32))).all()

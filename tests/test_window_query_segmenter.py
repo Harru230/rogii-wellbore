@@ -1,0 +1,243 @@
+"""Numpy-core tests for Phase 5 (`src/window_query_segmenter.py`).
+
+The torch half (backbone, query decoder, loss) is covered by
+`test_window_query_segmenter_torch.py`, which is skipped on CPU-only hosts.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+
+import numpy as np
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from src.window_query_segmenter import (
+    CONTEXT_PX,
+    WINDOW_H,
+    ScoringWindow,
+    build_window_instance_targets,
+    decode_masks_to_curves,
+    globalize_parts,
+    local_zone_rects,
+    localize_curves,
+    overfit_gate_decision,
+    parts_to_curve,
+    plan_scoring_windows,
+    rasterize_parts,
+    rel_x_values,
+    score_window_pq,
+    snap_parts_to_ridge,
+    trace_mask_polylines,
+    zone_mask,
+)
+
+
+def _diag(n: int = 200, x0: float = 20.0, slope: float = 0.5) -> np.ndarray:
+    y = np.arange(n, dtype=np.float64)
+    return np.column_stack([x0 + slope * y, y])
+
+
+def test_plan_scoring_windows_cuts_exactly_at_1600() -> None:
+    zone = [[0.0, 0.0, 500.0, 3700.0]]
+    wins = plan_scoring_windows(3700, zone)
+    assert [w.y_score0 for w in wins] == [0, WINDOW_H, 2 * WINDOW_H]
+    assert [w.y_score1 for w in wins] == [WINDOW_H, 2 * WINDOW_H, 3700]
+    assert wins[0].y_ctx0 == 0
+    assert wins[1].y_ctx0 == WINDOW_H - CONTEXT_PX
+    assert wins[-1].y_ctx1 == 3700
+    assert wins[1].height == WINDOW_H + 2 * CONTEXT_PX
+
+
+def test_plan_scoring_windows_respects_zone_rows() -> None:
+    zone = [[0.0, 1700.0, 500.0, 3000.0]]
+    wins = plan_scoring_windows(5000, zone)
+    assert len(wins) == 1
+    assert wins[0].y_score0 == WINDOW_H
+
+
+def test_plan_scoring_windows_rejects_bad_zone() -> None:
+    with pytest.raises(ValueError):
+        plan_scoring_windows(100, [[0.0, 0.0, 10.0]])
+
+
+def test_rel_x_values_are_normalized() -> None:
+    rx = rel_x_values(11)
+    assert rx.shape == (11,)
+    assert rx[0] == 0.0 and rx[-1] == 1.0
+    assert np.all(np.diff(rx) > 0)
+    assert np.all(rel_x_values(1) == 0.0)
+
+
+def test_globalize_and_localize_roundtrip() -> None:
+    parts = [_diag(50, x0=10.0, slope=0.25)]
+    off = 1234
+    glob = globalize_parts(parts, off)
+    assert np.allclose(glob[0][:, 1], parts[0][:, 1] + off)
+    back = localize_curves([glob], off)
+    assert np.allclose(back[0][0], parts[0])
+
+
+def test_rasterize_band_follows_polyline() -> None:
+    h, w = 200, 120
+    line = _diag(180, x0=10.0, slope=0.5)
+    m = rasterize_parts([line], h, w, stride=4, radius=2.5)
+    assert m.any()
+    ys, xs = np.nonzero(m)
+    assert xs.max() <= w // 4 + 1
+    # each visible column must be within ~2 px (stride scaled) of the line
+    for x in np.unique(xs):
+        yy = ys[xs == x]
+        expected = (x * 4.0 - 10.0) / 0.5
+        assert np.min(np.abs(yy * 4.0 - expected)) <= 8.0
+
+
+def test_instance_targets_split_crossing_and_flag_overlap() -> None:
+    h, w = 400, 300
+    c1 = [np.column_stack([np.linspace(40, 260, 350), np.linspace(10, 390, 350)])]
+    c2 = [np.column_stack([np.linspace(260, 40, 350), np.linspace(10, 390, 350)])]
+    win = ScoringWindow(0, 0, h, 0, h)
+    tgt = build_window_instance_targets([c1, c2], [[0, 0, w, h]], win, w)
+    assert tgt["n_curves"] == 2
+    assert tgt["masks"].shape[0] == 2
+    assert tgt["objectness"].shape == (2,)
+    assert float(tgt["overlap"].max()) == 1.0
+    ys, xs = np.nonzero(tgt["overlap"])
+    assert len(xs) > 0
+    # crossing sits near the middle of the image
+    assert abs(float(xs.mean()) * 4.0 - 150.0) < 40.0
+
+
+def test_instance_targets_drop_curves_outside_zone() -> None:
+    h, w = 400, 300
+    c_in = [np.column_stack([np.linspace(40, 260, 300), np.linspace(10, 390, 300)])]
+    c_out = [np.column_stack([np.full(300, 5.0), np.linspace(10, 390, 300)])]
+    win = ScoringWindow(0, 0, h, 0, h)
+    tgt = build_window_instance_targets([c_in, c_out], [[20, 0, w, h]], win, w)
+    assert tgt["n_curves"] == 1
+
+
+def test_zone_mask_respects_stride() -> None:
+    win = ScoringWindow(0, 0, 200, 0, 200)
+    zm = zone_mask([[10, 50, 100, 150]], win, 200, stride=4)
+    assert zm.shape == (50, 50)
+    assert zm[0, 0] is np.False_ or not zm[0, 0]
+    assert zm[13:37, 3:25].all()
+
+
+def test_trace_mask_polylines_recovers_diagonal() -> None:
+    h, w = 300, 200
+    mask = rasterize_parts([_diag(280, x0=20.0, slope=0.5)], h, w, stride=1, radius=1.0)
+    parts = trace_mask_polylines(mask)
+    assert len(parts) == 1
+    p = parts[0]
+    assert len(p) >= 100
+    assert abs(p[0, 0] - 20.0) < 6.0 and abs(p[-1, 0] - (20.0 + 0.5 * p[-1, 1])) < 6.0
+
+
+def test_trace_mask_polylines_splits_y_gaps_without_none_inside_part() -> None:
+    h, w = 300, 120
+    a = np.column_stack([np.full(80, 40.0), np.arange(10, 90, dtype=float)])
+    b = np.column_stack([np.full(80, 50.0), np.arange(180, 260, dtype=float)])
+    mask = rasterize_parts([a, b], h, w, stride=1, radius=1.0)
+    parts = trace_mask_polylines(mask, max_row_gap=3)
+    assert len(parts) == 2
+
+
+def test_trace_mask_polylines_keeps_wide_jump_segment() -> None:
+    h, w = 120, 400
+    mask = np.zeros((h, w), dtype=bool)
+    mask[40:60, 30:40] = True
+    mask[40:60, 360:370] = True
+    mask[40, 30:370] = True  # horizontal jumping line
+    parts = trace_mask_polylines(mask, wide_run_px=48)
+    spans = [np.ptp(p[:, 0]) for p in parts]
+    assert max(spans) > 300, "horizontal jump segment must be emitted"
+    assert any(
+        np.ptp(p[p[:, 1] == y][:, 0]) > 300 for p in parts for y in np.unique(p[:, 1]) if (p[:, 1] == y).sum() > 1
+    ), "jump row must contain a real horizontal seam"
+
+
+def test_trace_mask_polylines_crossing_keeps_two_tracks() -> None:
+    h = w = 200
+    mask = np.zeros((h, w), dtype=bool)
+    for k in range(20, 180):
+        mask[k, k] = True
+        mask[k, 199 - k] = True
+    parts = trace_mask_polylines(mask, min_points=20)
+    assert len(parts) == 2
+
+
+def test_bridge_wrap_jump_stays_in_one_part() -> None:
+    h, w = 100, 600
+    mask = np.zeros((h, w), dtype=bool)
+    mask[30:50, 10:20] = True   # ends near left
+    mask[30:50, 580:590] = True  # starts near right
+    mask[49, 15:585] = True      # the direct transition line
+    parts = trace_mask_polylines(mask, wide_run_px=48)
+    spans = [np.ptp(p[:, 0]) for p in parts]
+    assert max(spans) > 500
+
+
+def test_snap_parts_to_ridge_finds_subpixel_peak() -> None:
+    h, w = 80, 120
+    yy, xx = np.mgrid[0:h, 0:w]
+    centre = 70.3
+    ridge = np.exp(-((xx - centre) ** 2) / (2.0 * 1.2**2)).astype(np.float32)
+    line = np.column_stack([np.full(h, 64.0), np.arange(h, dtype=float)])
+    snapped = snap_parts_to_ridge([line], ridge, tau=8.0)
+    assert len(snapped) == 1
+    assert np.allclose(snapped[0][:, 0], centre, atol=0.35)
+
+
+def test_parts_to_curve_uses_none_between_parts() -> None:
+    p1 = _diag(80, x0=10.0, slope=0.2)
+    p2 = _diag(80, x0=200.0, slope=0.2)
+    curve = parts_to_curve([p1, p2], min_len=50)
+    assert curve is not None
+    assert sum(1 for c in curve if c is None) == 1
+    assert len(curve) == len(p1) + len(p2) + 1
+    assert parts_to_curve([np.array([[0.0, 0.0], [1.0, 1.0]])], min_len=50) is None
+    assert parts_to_curve([], min_len=50) is None
+
+
+def test_decode_and_score_near_perfect_window() -> None:
+    h, w = 240, 200
+    yy, xx = np.mgrid[0:h, 0:w]
+    centres = 40.0 + 0.4 * yy
+    ridge = np.exp(-((xx - centres) ** 2) / (2.0 * 1.1**2)).astype(np.float32)
+    gt = [_diag(h - 10, x0=40.0, slope=0.4)]
+    mask = ridge > 0.5
+    curves = decode_masks_to_curves([mask], ridge, mask_thr=0.5)
+    assert len(curves) == 1
+    pq = score_window_pq([gt], curves, h, w)
+    assert pq is not None and pq > 0.95
+
+
+def test_score_window_pq_returns_none_without_gt() -> None:
+    ridge = np.zeros((50, 50), dtype=np.float32)
+    assert score_window_pq([], [], 50, 50) is None
+    assert decode_masks_to_curves([np.zeros((50, 50), bool)], ridge) == []
+
+
+def test_local_zone_rects_clip_to_scored_band() -> None:
+    win = ScoringWindow(1, 1600, 3200, 1600 - CONTEXT_PX, 3200 + CONTEXT_PX)
+    rects = local_zone_rects([[0, 1000, 300, 4000]], win, 300)
+    assert rects.shape == (1, 4)
+    assert rects[0, 1] == win.y_score0 - win.y_ctx0
+    assert rects[0, 3] == win.y_score1 - win.y_ctx0
+
+
+def test_overfit_gate_requires_threshold_and_min_windows() -> None:
+    ok = overfit_gate_decision([0.95] * 12, threshold=0.90, min_windows=10)
+    assert ok["passed"] is True
+    assert ok["n_windows"] == 12
+    too_few = overfit_gate_decision([0.99] * 5, threshold=0.90, min_windows=10)
+    assert too_few["passed"] is False
+    too_low = overfit_gate_decision([0.85] * 12, threshold=0.90, min_windows=10)
+    assert too_low["passed"] is False
+    nothing = overfit_gate_decision([None, None], threshold=0.90, min_windows=1)
+    assert nothing["passed"] is False and nothing["mean_pq"] == 0.0

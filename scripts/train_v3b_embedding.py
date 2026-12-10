@@ -59,6 +59,14 @@ from scripts.train_a100_convnext_v2 import (
     validate_train_batches,
     zone_loss_v2,
 )
+from src.ckpt_resume import (
+    DEFAULT_SAVE_EVERY_MIN,
+    DEFAULT_SAVE_EVERY_STEPS,
+    build_ckpt_payload,
+    chunks_to_run,
+    resolve_resume_cursor,
+    should_checkpoint,
+)
 from src.v3b_embedding import (
     EMB_DIM,
     build_convnext_v3b_unet,
@@ -173,6 +181,8 @@ def train_v3b_embedding(
     auto_resume: bool = True,
     resume_ckpt: str = "",
     skip_sha_check: bool = False,
+    save_every_steps: int = DEFAULT_SAVE_EVERY_STEPS,
+    save_every_min: float = DEFAULT_SAVE_EVERY_MIN,
 ) -> Path:
     import torch
 
@@ -227,7 +237,7 @@ def train_v3b_embedding(
     except AttributeError:
         scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
 
-    start_ep, global_step = 0, 0
+    start_ep, start_chunk, global_step = 0, 0, 0
     ckpt_p, ckpt = resolve_resume_checkpoint(out_p, explicit_resume=resume_ckpt, auto_resume=auto_resume)
     if ckpt is not None:
         raw_model.load_state_dict(ckpt["raw_model"])
@@ -238,25 +248,72 @@ def train_v3b_embedding(
             sched.load_state_dict(ckpt["sched"])
         if "scaler" in ckpt and use_amp:
             scaler.load_state_dict(ckpt["scaler"])
-        start_ep = int(ckpt.get("epoch", 0))
-        global_step = int(ckpt.get("global_step", 0))
-        print(f"Resumed v3-B from {ckpt_p} (epoch={start_ep}, step={global_step})", flush=True)
+        cursor = resolve_resume_cursor(ckpt)
+        start_ep, start_chunk, global_step = cursor.epoch, cursor.chunk, cursor.global_step
+        print(
+            f"Resumed v3-B from {ckpt_p} (epoch={start_ep}, chunk={start_chunk}, step={global_step})",
+            flush=True,
+        )
 
     ep_orders = build_epoch_orders(len(rows), int(epochs), seed=SEED + 3)
     rng_aug = np.random.default_rng(SEED + 103)
     log_hist: list[dict[str, Any]] = []
+    try:
+        log_hist = json.loads((out_p / "v3b_train_log.json").read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError):
+        log_hist = []
     n_cpu = min(8, max(1, (os.cpu_count() or 2) - 1))
+    last_save_step, last_save_s = global_step, time.time()
+
+    def _save_ckpt(epoch_index: int, chunk_pos: int, total_chunks: int, in_epoch: bool, write_epoch_file: bool = False) -> None:
+        payload = build_ckpt_payload(
+            {
+                "model": ema_model.state_dict(),
+                "raw_model": raw_model.state_dict(),
+                "opt": opt.state_dict(),
+                "sched": sched.state_dict(),
+                "scaler": scaler.state_dict(),
+                "v2_sha": v2_sha,
+                "emb_dim": emb_dim,
+            },
+            epoch_index=epoch_index,
+            chunk_pos=chunk_pos,
+            global_step=global_step,
+            in_epoch=in_epoch,
+            total_chunks=total_chunks,
+        )
+        atomic_torch_save(payload, out_p / "last.pt")
+        if write_epoch_file:
+            atomic_torch_save(payload, out_p / f"epoch_{epoch_index + 1}.pt")
+
+        (out_p / "v3b_heartbeat.json").write_text(
+            json.dumps(
+                {
+                    "epoch_index": int(epoch_index),
+                    "chunk_pos": int(chunk_pos),
+                    "total_chunks": int(total_chunks),
+                    "global_step": int(global_step),
+                    "in_epoch": bool(in_epoch),
+                    "updated_unix": time.time(),
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
 
     for ep in range(start_ep, int(epochs)):
         t_ep = time.time()
         order = ep_orders[ep]
         if int(wells_per_epoch) > 0:
             order = order[:min(int(wells_per_epoch), len(order))]
+        chunks = [order[c0:c0 + WELL_CHUNK] for c0 in range(0, len(order), WELL_CHUNK)]
         ep_losses: list[float] = []
         ep_emb_losses: list[float] = []
 
-        for c0 in range(0, len(order), WELL_CHUNK):
-            sel_idxs = order[c0:c0 + WELL_CHUNK]
+        for ci in chunks_to_run(len(chunks), start_chunk if ep == start_ep else 0):
+            sel_idxs = chunks[ci]
+            c0 = ci * WELL_CHUNK
             tasks = [(rows[i][0], rows[i][1], rows[i][2], rows[i][3], ep * 10_000 + c0 + k) for k, i in enumerate(sel_idxs)]
             with mp.get_context("spawn").Pool(processes=min(n_cpu, len(tasks))) as pool:
                 outs = pool.map(worker_sample_well_v3b, tasks)
@@ -326,6 +383,21 @@ def train_v3b_embedding(
             del xs_c, tg_c, zm_c, inst_c, ov_c, hw_c
             gc.collect()
 
+            if should_checkpoint(
+                global_step,
+                last_save_step,
+                time.time(),
+                last_save_s,
+                int(save_every_steps),
+                float(save_every_min),
+            ):
+                _save_ckpt(ep, ci + 1, len(chunks), True)
+                last_save_step, last_save_s = global_step, time.time()
+                print(
+                    f"[v3-B ckpt] mid-epoch save ep={ep} chunk={ci + 1}/{len(chunks)} step={global_step}",
+                    flush=True,
+                )
+
         ema_diff = compute_ema_vs_raw_max_diff(ema_model.state_dict(), raw_model.state_dict())
         ep_stat = {
             "epoch": ep + 1,
@@ -341,19 +413,9 @@ def train_v3b_embedding(
             f"emb_loss={ep_stat['mean_emb_loss']:.4f} ({ep_stat['elapsed_min']:.1f} min)",
             flush=True,
         )
-        ckpt_payload = {
-            "epoch": ep + 1,
-            "global_step": global_step,
-            "model": ema_model.state_dict(),
-            "raw_model": raw_model.state_dict(),
-            "opt": opt.state_dict(),
-            "sched": sched.state_dict(),
-            "scaler": scaler.state_dict(),
-            "v2_sha": v2_sha,
-            "emb_dim": emb_dim,
-        }
-        atomic_torch_save(ckpt_payload, out_p / "last.pt")
-        atomic_torch_save(ckpt_payload, out_p / f"epoch_{ep + 1}.pt")
+        _save_ckpt(ep, len(chunks), len(chunks), False, write_epoch_file=True)
+        last_save_step, last_save_s = global_step, time.time()
+        (out_p / "v3b_train_log.json").write_text(json.dumps(log_hist, indent=2) + "\n", encoding="utf-8")
 
     final_p = out_p / FINAL_V3B_EMA_NAME
     atomic_torch_save({"model": ema_model.state_dict(), "v2_sha": v2_sha, "emb_dim": emb_dim}, final_p)
@@ -378,6 +440,8 @@ def main() -> None:
     ap.add_argument("--resume", default="")
     ap.add_argument("--no-auto-resume", action="store_true")
     ap.add_argument("--skip-sha-check", action="store_true")
+    ap.add_argument("--save-every-steps", type=int, default=DEFAULT_SAVE_EVERY_STEPS)
+    ap.add_argument("--save-every-min", type=float, default=DEFAULT_SAVE_EVERY_MIN)
     args = ap.parse_args()
     train_v3b_embedding(
         data_root=args.data_root,
@@ -394,6 +458,8 @@ def main() -> None:
         auto_resume=not args.no_auto_resume,
         resume_ckpt=args.resume,
         skip_sha_check=bool(args.skip_sha_check),
+        save_every_steps=int(args.save_every_steps),
+        save_every_min=float(args.save_every_min),
     )
 
 
