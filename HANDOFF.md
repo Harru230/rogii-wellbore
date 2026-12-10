@@ -1,95 +1,249 @@
-# ROGII Wellbore Curves Recognition — Session Handoff (`2026-12-10`)
+# ROGII Wellbore Curves Recognition — Kompletní Master Handoff & Vítězný Plán k `0.91–0.93` (`2026-12-10`)
 
-## 1. Cíl, Deadliny & Striktní Pravidla
-- **Soutěž:** Kaggle `rogii-2-wellbore-curve-tracing` (`Curve-PQ`: `TAU=4.0 px`, `STEP=1.0 px`, `MIN_LEN=50 px`, `PAIR_F_MIN=0.5`, `WINDOW=1600`).
-- **Cíl:** **1. místo (`$3,001`)**, tvrdý floor **Top 8 (`$1,000`)**.
-- **Deadliny:**
-  - `2026-12-10`: `Phase 4b+` 4-arm ablace + `O1` Chimera Oracle gate pro `v3-B` (dnes!).
-  - **`2026-12-18 20:00 CET`:** Interní experimentální freeze (jednorázová validace na zamčeném `b12 holdout135`).
-  - **`2026-12-20 23:00:00 UTC` (`2026-12-21 00:00:00 CET`):** Tvrdý konec soutěže.
-- **Pravidla (NIKDY NEPORUŠIT):**
-  - Nikdy neupravovat `metric.py`, `src/curve_pq.py` ani zmrazené Phase 4b soubory (`scripts/kaggle_phase4b_b11_dev280.py`, `scripts/kaggle_sub_phase4b.py`, `scripts/audit_phase4b_parity_and_errors.py`, dataset `adamppal/rogii-phase4b-code`).
-  - **`b12 holdout135` (`135` vrtů) je 100% zamčený** až do `2026-12-18 20:00 CET`. Hyperparametry ladit výhradně na `b11` OOF (`n=180`) -> `[b12-dev280-nested]` (`n=280`).
-  - Pouze komerčně čisté open-source licence (`Apache-2.0` / `MIT` / `BSD`) a **`in1k`-only** váhy (žádné `in22k`).
-  - Všechny Kaggle datasety/kernely a GitHub repo (`https://github.com/Harru230/rogii-wellbore.git`) držet striktně **`is_private: true`**.
-  - **Striktní pravidlo `0 Kč`:** Nikdy neklikat Pay-As-You-Go, dokup Compute Units ani placené upgrady.
-  - **Povinné průběžné zálohy & smoke test před GPU během:** Mezivýsledky žádné dlouhé fáze nesmí zůstat jen v `/tmp` nebo `/dev/shm` — resume checkpoint se musí ukládat na trvalé úložiště (`out_dir` / Drive) každých `<= 25–50` položek nebo `<= 15–20 min`. Nikdy nespouštět hodinový cloud/Colab běh bez předchozího změření času na nejtěžším vstupu (`H=120k × W=3500` nebo 3–5 vrtů); pro těžké běhy preferovat domácí **RTX A6000** (`0 Kč`, `0 CU`).
+Tento dokument obsahuje **veškerý technický, matematický, forenzní i provozní kontext projektu**, aby na něj mohl okamžitě a bez ztráty jediné informace navázat libovolný AI agent, lokální vývoj na domácí pracovní stanici s **RTX A6000 (`48 GB VRAM`)**, nebo další konverzace.
 
 ---
 
-## 2. Aktuální Stav (`2026-12-10`)
-- **Aktivní Live Public LB:** **`0.7828`** (`P4B_4_c4b_dual_rank2r`, `2026-12-07`, `+0.0682` nad `Phase 3d = 0.7146`, `-0.0081` vs `[b12-dev280-nested] = 0.7909`; `1000/1000` non-empty, `5706` křivek).
-  - Live špička LB (`2026-12-08`): `#1 = 0.9093`, `#8 = 0.9030`, `#20 = 0.8937`.
-- **Noční běh `Phase 4b+` (`2026-12-09/10` na Colab L4 High-RAM):**
-  - Nedoběhl: `[b11_ext]` dojel všech `180/180` vrtů za **`526.8 min` (~8 h 47 min)**, ale přesně poté Colab hypervizor odpojil VM na ~9h session timeout před zápisem checkpointu z kroku 3.
-  - Výsledek: `0` aktivních relací, v Google Drive `MyDrive/rogii/runs/phase4b_plus` je `0` souborů, zbývá **`7.57` Compute Units**.
-- **Oprava úzkého hrdla právě hotova a nahrána na GitHub + Kaggle (`sha256[:8] = 450d9b48`):**
-  1. **GPU fúze + CUDA strip akumulátor (`src/v2_extra_infer.py` a `scripts/eval_v3b_stopgate.py`):** V-flip TTA logitů i duálních tangent a blend/sigmoid/kvantizace (`uint8`/`int8`) běží přímo na GPU v `_CudaExtendedStripAccumulator`, takže přes PCIe se kopírují až hotové 1-bajtové mapy místo `float32` dlaždic (eliminuje bottleneck `~8.4 min/vrt` na jednom vlákně). Navíc se posun pásu (`flush_up_to`) volá jen při přetečení `band_h`.
-  2. **Vektorizace `enumerate_candidate_edges` a `label_candidate_edges_gt` (`src/phase4_linker_ranker.py`):** 3D Euclidean scalar helper + vektorizovaný výpočet všech 45 edge feature po blocích 4096 hran + dávkový `cKDTree.query` s bbox prefiltrem (`< 1e-5` numerická parita, 100% bitová shoda `y_edge`).
-  3. **Crash-safe resume checkpointing (`scripts/kaggle_phase4b_plus_ablation.py`):** Průběžný `progress_heartbeat.json`, uložení `_ckpt_b11_step2_3.pkl` po Step 3 a `_ckpt_dev280_results.pkl` každých 50 vrtů ve Step 4 (při restartu naváže přesně tam, kde skončil, a po dokončení dočasné `.pkl` smaže).
-  4. **`v3-B` předběžné opravy už v repozitáři (`src/v3b_embedding.py`, `scripts/eval_v3b_stopgate.py`):** Vektorizovaný `_find_best_emb_split_1d`, bez `/dev/shm` tmpfs OOM, opravené `split_side`.
-  5. **Testy:** `17 passed, 2 skipped` (`test_phase4b_plus_ablation.py`, `test_claude_diagnostics.py`, `test_v3b_embedding.py`, `test_colab_phase4b_plus_orchestrator.py`).
+## 1. Cíl, Termíny & Neporušitelná Pravidla (Soutěžní + Provozní)
+
+### 1.1 Cíl a Deadliny
+- **Soutěž:** Kaggle `rogii-2-wellbore-curve-tracing` (metrika `Curve-PQ`: `TAU=4.0 px`, `STEP=1.0 px`, `MIN_LEN=50 px`, `PAIR_F_MIN=0.5`, `WINDOW=1600` řádků).
+- **Cíl:** **1. místo (`$3,001`, cílové skóre `0.915–0.930+`)**, tvrdá podlaha **Top 8 (`$1,000`, aktuálně `~0.903` a roste)**.
+- **Aktuální Public LB špička (`2026-12-08`):** `#1 = 0.9093` (`Youssef Aboelwafa`), `#8 = 0.9030` (`Salty Taro`), `#20 = 0.8937`.
+- **Naše aktuální Public LB (`P4B_4_c4b_dual_rank2r`):** **`0.7828`** (`[b12-dev280-nested] = 0.7909`; připravený neodeslaný `P4B_5_full_union_rank2r` má `[b12-dev280-nested] = 0.7960`).
+- **Kritické termíny (POZOR NA `23:00 UTC` PAST!):**
+  - **Interní freeze & jednorázové odemčení `b12 holdout135`:** **`2026-12-18 20:00 CET`**
+  - **Tvrdý konec soutěže (Final Submission Close):** **`2026-12-20 23:00:00 UTC`** = **`2026-12-21 00:00:00 CET`** (*o 59 minut dříve než standardní Kaggle `23:59 UTC`!*).
+  - **Limity submisí:** Max `5` submisí denně, výběr max **`2` finálních submisí** pro Private LB (`30% = 300` vrtů Public LB, `70% = 700` vrtů Private LB).
+
+### 1.2 Pravidla Soutěže (Ověřeno Auditem v `RULES_AND_RUNTIME_AUDIT.md` & `LICENSES.md`)
+1. **Žádný limit na dobu běhu při odevzdání (`CSV / .csv.zip` upload):**
+   - Kaggle Notebooks (Code tab) jsou v této soutěži **vypnuté**. Odevzdává se přímo soubor `submission.csv.zip` (přes web nebo `kaggle competitions submit`).
+   - Pořadí určuje **100 % Private LB `Curve-PQ`** (`Rule C.7.a`), žádná penalizace za rychlost/FLOPs. Při shodě skóre rozhoduje dřívější čas nahrání (`Rule C.7.b`).
+   - Vítězové (Top 8) po skončení dodávají sponzorovi (ROGII) plně reprodukovatelný end-to-end kód (příprava dat -> trénink -> inference -> post-processing, seedy, checkpointy, popis prostředí podle `WinningModelDocumentationGuidelines`, `Rule B.7.a`). Veřejné publikování kódu se nevyžaduje.
+2. **Licence kódu a pretrained modelů z internetu (`Rule B.5.a`, `Rule B.6`, `Rule C.6.b`, `Rule C.6.c`):**
+   - Vítěz uděluje ROGII celosvětovou nevýhradní **komerční licenci**. Veškerý open-source kód a pretrained váhy **MUSÍ mít komerčně čistou OSI licenci (`MIT`, `Apache-2.0`, `BSD-3-Clause`)** a být veřejně a zdarma dostupné všem účastníkům.
+   - **PŘÍSNÝ ZÁKAZ:** `AGPL-3.0` / `GPL` (např. `ultralytics` YOLOv8/v11!), `CC-BY-NC`, a váhy `*.in22k*` / ImageNet-21k s nekomerčními akademickými podmínkami.
+3. **Self-training na testovacích obrázcích JE POVOLEN (`AGENTS.md` / `Rule C.4.b`):**
+   - V `AGENTS.md` sponzor výslovně uvádí: ***"Self-training on the test images is allowed."*** (Zakázáno je jakékoliv ruční anotování testovacích obrázků nebo systematické LB probing).
+4. **Validační disciplína a nedotknutelné soubory:**
+   - **`b12 holdout135` (`135` vrtů) je 100 % zamčený a nedotčený** až do jednorázového finálního výběru `2026-12-18 20:00 CET` (`scripts/eval_holdout135_freeze.py`).
+   - Neuronové sítě trénovat **výhradně na `b01..b10`** (~4 500 vrtů; případně + povolený pseudo-label self-training na `test_images_01/02`). Nikdy netrénovat neuronové váhy na `b11` ani `b12`!
+   - Meta-modely (`EdgeLinkerGBDT`, `WindowRanker2Round`) trénovat na **`b11` 5-fold GroupKFold OOF** (`180` až `~500` vrtů) a vyhodnocovat striktně **`[nested]` na `b12-dev280`** (`n=280` = `seen80` + `fresh200`).
+   - Nikdy neměnit `metric.py`, `src/curve_pq.py` ani zmrazené Phase 4b referenční skripty (`scripts/kaggle_phase4b_b11_dev280.py`, `scripts/kaggle_sub_phase4b.py`, `scripts/audit_phase4b_parity_and_errors.py`, dataset `adamppal/rogii-phase4b-code`).
+   - Všechny GitHub repozitáře (`Harru230/rogii-wellbore`) a Kaggle datasety/kernely držet **`is_private: true`**.
+
+### 1.3 Tvrdá Provozní Pravidla (Zálohy, Smoke Benchmark & `0 Kč` — BEZ VÝJIMKY)
+1. **Povinný smoke benchmark na nejtěžším vstupu PŘED jakýmkoliv delším GPU během:**
+   - Nikdy nespouštět vícehodinový běh bez předchozího změření skutečného času na **5 reálných vrtech včetně nejvyššího vrtu** (např. `--n-b11-limit 5 --b12-limit 5`, `H >= 120 000 px`). Plný běh spustit až po ověření sekund/vrt a spotřeby RAM/VRAM.
+2. **Povinné průběžné zálohy (resume checkpointy) na trvalý disk v KAŽDÉ fázi:**
+   - Mezivýsledky žádné dlouhé fáze **nesmí ležet pouze v `/tmp` nebo `/dev/shm`**.
+   - Každý trénovací, evaluační i submisní skript musí ukládat inkrementální checkpoint s podporou automatického **resume** přímo na trvalé úložiště (`out_dir` na lokálním SSD / Google Drive) nejpozději **každých `<= 25–50` vrtů nebo každých `<= 15–20 minut`**, a funkčnost resume musí být ověřena testem.
+3. **Striktní `0 Kč` a preference domácí RTX A6000 (`48 GB VRAM`):**
+   - Nikdy nepoužívat Pay-As-You-Go ani dokupování kreditů. Na Colabu zbývá `7.57 CU` (nechat jako železnou rezervu); veškerý těžký trénink a `1000`-well test inferenci spouštět primárně na domácí **RTX A6000 (`48 GB VRAM`, `768 GB/s`, `0 Kč`, `0 CU`)**.
 
 ---
 
-## 3. Jak Spustit `Phase 4b+` Hned (Bez Spotřeby AI Kvóty)
+## 2. Exaktní Matematika `Curve-PQ`, 6 Invariantů (`I1–I6`) & Kde Přesně Leží `0.13` Bodu do `0.93`
 
-### Varianta A — Domácí PC s **RTX A6000** (`0 Kč`, `0 CU`, odhad **~35–45 min**)
-Na PC ve WSL2 / Linuxu (kde máš stažená data `b11`/`b12` + `metric.py` a váhy `v1`/`v2`, případně je stáhni přes `kaggle`):
-```bash
-cd ~/rogii   # nebo cesta k repu na PC
-git pull origin main
+### 2.1 Přesný Vzorec Metriky (`src/curve_pq.py:398-431`)
+Každý vrt se rozřeže po globálních horizontálních oknech výšky `WINDOW = 1600` řádků: `ya = 1600 * k`, `yb = 1600 * (k + 1)`.
+Uvnitř každého aktivního okna `k` (oříznutého na `zone`, přičemž souvislé úseky kratší než `MIN_LEN = 50 px` se zahodí) se křivky převzorkují s krokem `STEP = 1.0 px`:
+- Pro každou dvojici predikce `p` a GT křivky `g` se spočte:
+  - `precision = podíl bodů p ve vzdálenosti <= TAU (4.0 px) od g`
+  - `recall = podíl bodů g ve vzdálenosti <= TAU (4.0 px) od p`
+  - `F(p, g) = 2 * precision * recall / (precision + recall)`, pokud `F >= 0.5`, jinak `0.0`.
+- Maďarský algoritmus (`linear_sum_assignment(-F)`) maximalizuje součet `F` spárovaných dvojic (`ok := F[r, c] >= 0.5`):
+  - `pairs = count(ok)`, `missed = n_g - pairs`, `spurious = n_p - pairs`
+  - **`window_PQ = sum(F_matched) / (pairs + 0.5 * missed + 0.5 * spurious) = sum(F_matched) / (0.5 * (n_g + n_p))`**
+- Skóre vrtu je **nevážený průměr** (`weighted=False`) přes všechna okna s `n_g > 0`.
 
-# Spuštění kompletní Phase 4b+ (4-arm ablace + O1..O3 oracly + Claude 5-part diagnostika):
-python -u scripts/kaggle_phase4b_plus_ablation.py \
-  --data-root /cesta/k/rogii_data \
-  --out-dir ./work/phase4b_plus_out \
-  --v1-weights /cesta/k/resnet34d_b01_b10_ema.pt \
-  --v2-weights /cesta/k/convnext_tiny_v2_b01_b10_ema.pt \
-  --cpu-workers 10 \
-  --max-inflight 12 \
-  --tile-batch 6
-```
-*(Pozn.: Pokud nemáš na PC lokálně stažená data/váhy, nejrychlejší je pustit `python -u scripts/colab_run_phase4b_plus_and_v3b.py --mode phase4b-plus --data-root ./data_p4bp --out-dir ./work/phase4b_plus_out`, jen je potřeba mít `~/.kaggle/kaggle.json`.)*
+### 2.2 Šest Ověřených Invariantů Metriky (`I1–I6`)
+1. **`(I1)` Bag-of-Parts uvnitř `1600 px` okna:** Všechny `None`-oddělené části jedné predikované křivky uvnitř okna `k` (každá `>= 50 px`) se sloučí do jednoho mračna bodů `_Curve(pts)`. Pořadí částí nehraje roli; `None` nevytváří spojnici. *(Pozor na wrap-around „jumping lines“: horizontální skok z pravého okraje tracku na levý okraj MUSÍ být spojen přímým segmentem BEZ `None`, protože GT obsahuje přímou přechodovou čáru a `1 px` převzorkování na ní měří recall!)*
+2. **`(I2)` Identita jmenovatele `0.5 * (n_g + n_p)`:** Počet spárovaných dvojic `pairs` se ve jmenovateli vyruší! Každá predikovaná křivka v okně přidá do jmenovatele `+0.5`, a proto se vyplatí ji nechat v okně právě tehdy, když její očekávaný marginální příspěvek do čitatele `Δ(sum F)` překročí `0.5 * PQ_k` (~`0.40–0.45`).
+3. **`(I3)` Hranice oken `y = 1600 * k` jsou 100 % známé i na testu:** Nikdy nevkládat umělé `None` do pásma `1600 * k ± 60 px` (jinak ořez okna zahodí pahýly `< 50 px`!). Horizontální úseky ležící přesně na `y = 1600 * k` emitovat do obou sousedních oken.
+4. **`(I4)` Volná duplikace sdílených kmenů (`shared stems`):** Když `2` (nebo `3–4`) GT křivky splývají na stejném kmeni `S` (vzdálenost `<= 4 px`) a pak se větví do `A'` a `B'`, naklonování kmene `S` do **obou** predikcí (`S + A'` a `S + B'`) dá `F = 1.0` oběma GT křivkám místo `1 pair + 1 missed`.
+5. **`(I5)` Slot Recycling (`0.999993` na všech `415` `b12` GT vrtech!):** Protože okna `1600 * k` se vyhodnocují zcela nezávisle, identita křivky **nemusí** přecházet přes hranici `y = 1600 * k`. Rozřezání křivek po oknech `1600 * k` a zabalení nezávislých okenních predikcí přes `None` do recyklovaných slotů (`slice_and_pack_window_slots`) dává na pravých GT `0.999993` s mediánem `4` a maximem `26` křivek/vrt (žádné riziko limitu `MAX_CURVES = 300`).
+6. **`(I6)` Kritérium filtrace po oknech:** Prázdné/slabé okno jedné křivky lze bezpečně vynechat, aniž by to poškodilo ostatní okna.
 
-### Varianta B — Google Colab **L4 / G4 High-RAM** (odhad **~55 min**, cca **2.5–2.8 CU** ze zbývajících `7.57 CU`)
-1. V Colabu (`File -> Upload notebook`) nahraj aktualizovaný notebook:
-   `/Users/adampipal/Downloads/rogii_gpu_phase4b_plus_and_v3b.ipynb` (`MODE = "phase4b-plus"`, `sha256[:8] = 450d9b48`).
-2. Vyber `Runtime -> Change runtime type -> G4 GPU + High-RAM` (pokud není dostupné, tak `L4 + High-RAM`) a spusť buňku (`Shift+Enter`).
-3. Výstupy se automaticky ukládají do Google Drive `MyDrive/rogii/runs/phase4b_plus` a nahrávají do privátního Kaggle datasetu `adamppal/rogii-phase4b-plus-results`.
+### 2.3 Vývoj Skóre a Forenzní Rozpad Ztráty (Proč Jsme na `0.796` a Kde Přesně Leží `0.93`)
+
+#### Dosavadní vývoj:
+- `Phase 0` (`resnet34d` baseline): `0.5802` Public LB
+- `Phase 2a` (`v1 resnet34d` EMA `b01..b10` + `tracker_v2` `S5`): `0.7030` `b12-oof` / `0.7040` Public LB
+- `Phase 3d` (`v2 convnext_tiny` 10-ch `center_10` `D2`): `0.7313` `[b12-dev280-nested]` / `0.7146` Public LB
+- `Phase 4a.2` (na čistých binárních PNG maskách = horní strop samotného grafového trackeru bez šumu obrazu): **`0.8835`** na `unseen150`
+- `Phase 4b` (`v1 + v2` `prob2x` + `EdgeLinkerGBDT` [`AUC=0.9337`] + `HiGHS MCF k=2` + `WindowRanker2Round`):
+  - `P4B_4_c4b_dual_rank2r` (`1-SE` parsimonie): **`0.7909`** `[b12-dev280-nested]` -> **`0.7828` Live Public LB** (`100/100` exaktní `eval == sub` parita, `diff = 0.000000`)
+  - `P4B_5_full_union_rank2r` (`MCF_k2 + c4b_c10 + c4b_ens`): **`0.7960`** `[b12-dev280-nested]` (`+0.0051`, `P = 1.0000`; `fresh200 = 0.7986`; na testu zatím neodesláno).
+
+#### Exaktní forenzní audit `P4B_5` (`adamppal/rogii-phase4b-audit50`, `1,936` oken, `8,209` GT křivko-oken):
+1. **Pixelová detekce U-Netů (`v1 + v2`) UŽ NENÍ PROBLÉM:**
+   - `1_neural_fn` = `31` (`3.0 %` missed), `2_hyst_thresh_fn` = `39` (`3.8 %`), `3_reeb_or_minlen_fn` = `5` (`0.5 %`) -> dohromady jen **`7.2 %` všech missed (< `0.9 %` všech GT křivek!)**. Naše sítě vidí prakticky 99 % čar.
+2. **Zdroj ztráty #1 (`+0.0430` PQ bodu!): Nedokonalé `F < 1.0` u UŽ SPÁROVANÝCH křivek:**
+   - Na `audit50` má `P4B_5` `eval_pq = 0.8681`, ale **`PQ_if_matched_F1=1.0 = 0.9111` (`+0.0430` bodu!)** (`matched_F mean = 0.9161`, zatímco medián `p50 = 0.9961`).
+   - Důvod: Když se dvě křivky v okně `1600 px` překříží a predikce v polovině okna prohodí identitu (nebo jí chybí kus za křížením), dostane `F ≈ 0.55–0.75` místo `0.99` — pár se sice započítá, ale čitatel `sum(F_matched)` ztratí `0.25–0.45` bodu na každé takové křivce!
+3. **Zdroj ztráty #2 (`63.1 %` všech `MISSED` + `32.0 %` všech `SPURIOUS`): Sdílené kmeny a Chiméry:**
+   - `5_shared_stem_stolen` = **`457 / 1039` (`44.0 %` všech missed)**
+   - `6_chimera_or_merged` = **`198 / 1039` (`19.1 %` všech missed, z toho `194` multi-GT)**
+   - `3_mixed_multi_gt_chimera` = **`224 / 699` (`32.0 %` všech spurious)**
+   - Důvod: Bottom-up pipeline (`hysteresis_mask` -> horizontální souvislé runy -> Reeb DAG) slije každé dvě blízké nebo překřížené čáry do jednoho pixelového blobu ještě *před* stavbou grafu, a MCF má navíc limit kapacity `k = 2` (nezvládne `3–5` splývajících křivek).
+4. **Zdroj ztráty #3 (`42.2 %` všech `SPURIOUS` + `23.5 %` všech `MISSED`): Duplikáty v `Union` poolu a práh Rankeru:**
+   - `1_dup_of_matched_gt` = **`295 / 699` (`42.2 %` spurious v `P4B_5`, nárůst `+184` oproti `P4B_4`)**
+   - `4_ranker_filtered` = **`244 / 1039` (`23.5 %` missed)**
+
+> **Zásadní strategický závěr pro útok na `0.91–0.93`:**
+> Samotné drobné ladění GBDT nad pixelovými Reeb runy má strop kolem `~0.82–0.85` (dokonce i na dokonalých GT PNG maskách bez šumu dal Reeb+MCF+Ranker v `Phase 4a.2` `0.8835`!).
+> Týmy na `0.903–0.910+` proto řeší úlohu přímo jako **Per-Window Multi-Instance Curve Segmentation** uvnitř `1600 px` oken (kde nezávislé instanční masky nemají žádný connected-component bottleneck, přirozeně duplikují sdílené kmeny pro `k = 2, 3, 4, 5+` křivek a drží identitu přes křížení i wrap-around skoky po celé šířce tracku `W`). Spojením takového **Per-Window Query Instance Decoderu** s naším subpixelovým hřebenem `v2_c10` a fúzí do našeho `WindowRanker2Round` (`Union` pool) máme přímou, realistickou cestu k **`0.91–0.93`**.
 
 ---
 
-## 4. Co Udělat Po Doběhnutí `Phase 4b+` (Pro Další Model / Claude)
+## 3. Osmidenní Vítězný Plán k `0.91–0.93` na Domácí RTX A6000 (`2026-12-10` -> `2026-12-18`)
 
-1. **Stáhni výstupy:**
+### Fáze 1 (Den 0–1: `10.–11. 12.`) — Změřený Smoke Test, Dokončení `Phase 4b+` (`ARM_2` + Diagnostika) & `v3-B` Pilot na RTX A6000
+Všechen kód pro `Phase 4b+` i `v3-B` je **už napsaný, opravený (GPU strip akumulátor + vektorizace hran + resume checkpointy) a otestovaný** (`commit 0d7b509`).
+1. **Krok 1A — Povinný 5-vrtový smoke benchmark na RTX A6000 (~2–5 min):**
    ```bash
-   kaggle datasets download -d adamppal/rogii-phase4b-plus-results -p /Users/adampipal/rogii/work/colab_phase4b_plus_results --unzip --force
+   cd ~/rogii && git pull origin main
+   python -u scripts/kaggle_phase4b_plus_ablation.py \
+     --data-root /cesta/k/rogii_data \
+     --out-dir ./work/smoke_p4bp_5wells \
+     --v1-weights /cesta/k/resnet34d_b01_b10_ema.pt \
+     --v2-weights /cesta/k/convnext_tiny_v2_b01_b10_ema.pt \
+     --cpu-workers 10 --max-inflight 12 --tile-batch 6 \
+     --n-b11-limit 5 --b12-limit 5
    ```
-   (nebo zkopíruj z `./work/phase4b_plus_out` na PC / Google Drive `MyDrive/rogii/runs/phase4b_plus`).
-2. **Sestav `/Users/adampipal/Downloads/PRO_CLAUDA_TABULKA_2026_12_10.md`** s přesnou **5dílnou tabulkou** ze souborů `phase4b_plus_report.txt`, `phase4b_plus_summary.json`, `claude_diagnostics_report.txt`, `claude_diagnostics_summary.json`, `b11_oracle_and_oof_report.txt`:
-   - **(1) `O1..O3` `[oracle]` tabulka na `b11` (`n=180`):** `delta`, `SE`, `95% CI`, `P` vs `ARM_0_base:union`. **TVRDÁ BRÁNA PRO `v3-B` JE POUZE `O1_gt_run_split` (`O1_delta >= +0.015` -> `v3b_pilot_recommended: true`)**; `O2`/`O3` jsou jen diagnostika horní meze.
-   - **(2) 4-směrný rozpad `5_shared_stem_stolen` na plném `dev280` (`n=280`):** `1_stem_not_detected_low_m2`, `2_detected_mcf_no_clone`, `3_cloned_in_mcf_but_mislinked`, `4_second_copy_existed_ranker_dropped`, `mcf_had_2nd_copy_in_dropped`, průměrná `mult2_u8`.
-   - **(3) `matched_F` 5-bin histogram (`[0.5..1.0]`) + 4 příčiny chvostu `F < 0.90`:** `1_crossing_identity_swap`, `2_partial_coverage_truncation`, `3_small_offset_drift`, `4_other_extra_tail_or_non_gt` + PQ loss/win na `dev280`.
-   - **(4) `4_ranker_filtered` LOO analýza:** `pos_LOO > 0`, `>= 0.05`, a **neaditivní exaktní joint `add_all_loo_ge005` PQ gain** na okno a na vrt.
-   - **(5) `ARM_0..3` párové delty vs `ARM_0_base`** na `b11` OOF (`n=180`) i `[b12-dev280-nested]` (`n=280`, `seen80`, `fresh200`) + `acceptance` verdikt (`b11_delta >= +0.003 & P > 0.95 & dev280_delta > 0`).
-3. **Zapiš výsledky** do `/Users/adampipal/rogii/EXPERIMENTS.md` a commitni + pushni do `origin/main`.
-4. **Rozhodnutí podle `O1`:**
-   - **Pokud `O1_delta < +0.015`:** **Netrénovat `v3-B`** (`0` promarněného času/CU). Okamžitě cílit na dominantní chyby z 5dílné diagnostiky (sub-buckety `5_shared_stem_stolen`, příčiny `F < 0.90`, `4_ranker_filtered` práh / hurdle + případně vítězné `ARM_1/2/3`).
-   - **Pokud `O1_delta >= +0.015`:** Spustit `v3-B` pilot (`train_v3b_embedding.py` + `eval_v3b_stopgate.py`) přednostně na **domácí RTX A6000 (`0 Kč`, `0 CU`)** nebo přes `/Users/adampipal/Downloads/rogii_gpu_v3b_pilot.ipynb` (`MODE = "v3b-pilot"`, `sha256[:8] = 450d9b48`).
-5. **Před finální submisí (`2026-12-14/15`) a před `2026-12-18 20:00 CET`:**
-   - Povinná **50-well `eval`-vs-`sub` parita (`diff == 0.0000`)** pro jakoukoli novou test-time feature (`tan_i8`, `dup_clusters`, atd.).
-   - Finální `1000`-well inference na domácí RTX A6000 nebo Colabu.
-   - Jednorázová zamčená validace `b12 holdout135` (`scripts/eval_holdout135_freeze.py`) `2026-12-18 20:00 CET`.
+   *Kontrola:* Ověř přesný čas na nejvyšší vrt, že `VRAM < 24 GB`, a že se v `./work/smoke_p4bp_5wells` vytvořily `progress_heartbeat.json`, `phase4b_plus_report.txt` a `claude_diagnostics_report.txt`.
+2. **Krok 1B — Plný běh `Phase 4b+` na RTX A6000 (s automatickými resume checkpointy `_ckpt_b11_step2_3.pkl` a `_ckpt_dev280_results.pkl`):**
+   ```bash
+   python -u scripts/kaggle_phase4b_plus_ablation.py \
+     --data-root /cesta/k/rogii_data \
+     --out-dir ./work/phase4b_plus_full \
+     --v1-weights /cesta/k/resnet34d_b01_b10_ema.pt \
+     --v2-weights /cesta/k/convnext_tiny_v2_b01_b10_ema.pt \
+     --cpu-workers 10 --max-inflight 12 --tile-batch 6
+   ```
+   *Výstup:* Okamžitý zisk z `ARM_2_dup_clusters` / `ARM_3_both` (`40 -> 46` R2 cluster-fusion features proti `42.2 %` spurious duplikátům v `P4B_5`), exaktní `O1..O3` oracle čísla a plný 5dílný rozpad na `dev280`.
+3. **Krok 1C — Už hotový `v3-B` Pilot (`12D` pixel embedding + `split_runs_by_embedding`) na RTX A6000:**
+   - Nejprve 10-well smoke test (`--wells-per-epoch 10 --epochs 1`), poté `2` epochy po `400` vrtech z `b01..b10` (`scripts/train_v3b_embedding.py` + `scripts/eval_v3b_stopgate.py`). Pokud zlepší `b11` OOF (`delta >= +0.010, P > 0.95`), ponechat `v3-B` rozdělené Reeb tracky jako silný kandidátní stream do `Union` poolu!
 
 ---
 
-## 5. Mapa Repozitáře & Privátních Datasetů
-- **GitHub (private):** `https://github.com/Harru230/rogii-wellbore.git` (`main`)
-- **Lokální venv (Mac):** `/Users/adampipal/rogii/.venv/bin/python`
-- **Privátní Kaggle datasety (`adamppal/*`):**
-  - `adamppal/rogii-v1-weights` (`resnet34d_b01_b10_ema.pt`, `87af2f3f...`)
-  - `adamppal/rogii-v2-weights` (`convnext_tiny_v2_b01_b10_ema.pt`, `c4987bd4...`)
-  - `adamppal/rogii-phase4b-plus-code` (`rogii_phase4b_plus_repo.tgz.bin`, **`450d9b48...`**)
-  - `adamppal/rogii-phase4b-plus-results` (výstupní reporty)
-  - `adamppal/rogii-phase4b-results` & `adamppal/rogii-phase4b-code` (`96f6d008...`, zmrazeno)
+### Fáze 2 (Den 2–5: `12.–15. 12.`) — Hlavní Architektonický Skok k `0.91–0.93`: `Phase 5` Per-Window Query Instance Curve Segmenter + Subpixel Ridge Snap + 4-Stream Union Ranker
+
+Toto je klíčový krok, který překonává topologický strop pixelových komponent (`~0.83–0.85`) a útočí přímo na `0.91–0.93`:
+
+#### 3.2.1 Architektura `Phase 5` (`src/window_query_segmenter.py` + `scripts/train_phase5_query_inst.py`)
+- **Formulace přímo v jednotkách metriky (`1600 px` okno):**
+  - Protože `metric.py` hodnotí každé okno `[1600*k, 1600*(k+1)]` nezávisle (`I1`, `I3`, `I5`), trénujeme přímo na oknech výšky `1600` řádků z `b01..b10` (`~4 500` vrtů = **`~120 000` trénovacích oken!**) s malým kontextovým přesahem `±64 px` nahoře/dole (který se před skórováním ořízne na `[1600*k, 1600*(k+1)]`).
+  - **Vstup (`7` kanálů!):** `[R, G, B, rel_x]` z `.tif` obrázku **+ zamražené/předpočítané kanály `[v2_c10, valley, mult2]`** (nebo end-to-end komerčně čistý encoder)! Přidání ostrého `v2_c10` hřebene na vstup způsobí, že transformer nemusí hledat tenké 1px čáry v šumu od nuly, ale soustředí 100 % kapacity na **identitu křivek přes křížení, rozdělení sdílených kmenů a spojení wrap-around skoků přes celou šířku `W`**!
+  - **Backbone + Multi-Scale Pixel Decoder + Mask2Former Query Decoder (`MIT` / `Apache-2.0`):**
+    - Backbone: `convnext_base.fb_in1k` (**MIT**) nebo `swin_base_patch4_window7_224.ms_in1k` (**MIT**) nebo `facebook/dinov2-base` (**Apache-2.0**) s anizotropním rozlišením (zachovat vysoké vertikální i horizontální rozlišení přes FPN / Deformable Pixel Decoder na stride `/4` pro mask logits a `/2` refine).
+    - `N = 36` naučených instančních queries (`max` GT křivek v okně na `b12` je `26`, medián `4`).
+    - Každá query `q` predikuje:
+      1. `p_obj(q) ∈ [0, 1]` (pravděpodobnost, že jde o skutečnou anotovanou GT křivku uvnitř `zone` — přímo potlačuje `5_unannotated_ink`, mřížku i záhlaví!),
+      2. **Nezávislou binární masku `M_q(y, x) = sigmoid(E_q · F_pixel(y, x))` přes celé okno!**
+         - **KRITICKÉ:** Použít **nezávislý `sigmoid` pro každou query, NIKDY `softmax` přes queries!** Díky nezávislému `sigmoid`u mohou Query 1, Query 2 i Query 3 současně aktivovat `M_q(y, x) > 0.5` na **témže sdíleném kmeni `S`** (`k = 2, 3, 4, 5+` bez jakéhokoliv kradení kmenů!).
+- **Loss funkce = Diferencovatelný Surrogát `Curve-PQ`:**
+  - Online **Maďarské párování (`linear_sum_assignment`)** mezi `N = 36` predikovanými maskami a `K` GT dilatačními pásky (`r = 2.5 px`, odpovídající `TAU = 4.0 px`) uvnitř `zone`:
+  - `L = 2.0 * L_dice(M_q, G_k) + 2.0 * L_focal_bce(M_q, G_k) + 1.0 * L_cls(p_obj)` se **3× vyšší vahou pixelů v okolí křížení a sdílených kmenů (`overlap_mask`)**, aby se queries naučily neprohazovat větve za křížením!
+  - **Povinné průběžné ukládání:** Checkpoint modelu (`last.pt`, `ema.pt`, optimizer, step) ukládat na disk každých **15 minut / 1 000 kroků** s automatickým `--resume`. Na RTX A6000 (`48 GB VRAM`, `bf16`/`fp16` AMP) trvá trénink na `b01..b10` oknech cca `10–14 hodin` čistého času.
+
+#### 3.2.2 Subpixel Ridge Snapping + Bezriziková Fúze do `WindowRanker2Round` (`b11` OOF -> `b12-dev280`)
+- Samotná maska na stride `/2` nebo `/4` má přesnost ~`1.5–2.5 px`. Přitažením každé řádkové komponenty masky `M_q > 0.45` na lokální subpixelové maximum `v2_c10` (`TAU = 4.0 px`) získáme **subpixelově přesnou polyline s `F -> 0.99+`**, přičemž maska `M_q` drží správnou globální identitu přes křížení i wrap-around skoky!
+- **4-Stream Union Fúze (nulové riziko regrese):**
+  - V každém `1600 px` okně spojíme kandidáty ze všech 4 zdrojů:
+    `Pool_Phase5 = QueryInstanceTracks + MCF_k2_Tracks + C4b_c10_Tracks + C4b_ens_Tracks`
+  - Přetrénujeme náš 2-kolový `WindowRanker2Round` (s `use_dup_clusters=True` + novými příznaky `query_p_obj`, `query_mask_iou_with_c4b`, `n_agreeing_streams`) na **všech ~500 vrtech `b11` (5-fold GroupKFold OOF)**!
+  - Vyhodnotíme striktně `[nested]` na `b12-dev280` (`n=280`): každý krok musí prokázat párový bootstrap zisk (`P > 0.95`).
+
+#### 3.2.3 Povolený Test-Time Self-Training (`Den 5: 15. 12.`, `AGENTS.md`)
+- Pokud `Phase 5` na `dev280` překročí `0.88+`, vygenerujeme na `1 000` testovacích vrtech (`test_images_01/02`) predikce a vybereme pouze **ultra-čistá okna** (kde všechny vybrané křivky v okně mají `R2_score >= 0.85` a nízkou entropii masek) jako pseudo-labely pro krátký `1-epoch` fine-tune (`lr = 2e-5`, EMA) s `b01..b10` replay mixem `70 % train / 30 % test_pseudo`. Zisk ověříme analogickým pseudo-label experimentem na `fresh200` (bez dotyku GT!).
+
+---
+
+### Fáze 3 (Den 6–8: `16.–18. 12.`) — 50-Well Parita, `1000`-Well Test Inference s Checkpointy & Freeze
+1. **`16. 12.` — Povinný 50-Well `eval`-vs-`sub` Parity Audit:**
+   - Stejně jako v `audit_phase4b_parity_and_errors.py` ověřit na 50 vrtech `max_abs_pq_diff == 0.000000` a `100/100` shodu výstupů.
+   - Ověřit jeden veřejný LB submit pro potvrzení skoku z `0.7828` na `0.90+`.
+2. **`17. 12.` — Plná `1 000`-Well Test Inference na RTX A6000 (s inkrementálním ukládáním po 25 vrtech!):**
+   - Každých 25 dokončených testovacích vrtů zapsat na disk do `partial_submission.jsonl` / `.parquet`, aby při jakémkoliv přerušení pokračoval od 26. vrtu.
+   - Zkontrolovat tvrdé formátové limity: celá čísla (`int`), `1000` unikátních ID, `non_empty = 1000/1000`, `<= 300` křivek/vrt, `< 5,000,000` bodů/vrt, žádné `NaN`/`Inf`.
+3. **`18. 12. 20:00 CET` — Jednorázové Odemčení `b12 holdout135` (`scripts/eval_holdout135_freeze.py`):**
+   - Jedinkrát vyhodnotit kandidátní finální modely na zamčených `135` vrtech `holdout135`.
+   - Vybrat **2 finální submise** (1. nejsilnější plný `Phase 5 + Phase 4b+ Union`, 2. diverzitní / konzervativnější varianta), nahrát a zaškrtnout obě na Kaggle **nejpozději `19.–20. 12.` (dlouho před `2026-12-20 23:00:00 UTC`!)**.
+   - Zkompletovat `README.md`, `REPRODUCE.md`, `LICENSES.md`, `requirements.txt` a SHA-256 manifesty váh pro vítězný audit ROGII.
+
+---
+
+## 4. Použití Ostatních Modelů na Internetu (Pravidla + Praktický Přehled)
+
+### 4.1 Pretrained Neuronové Modely z Internetu Přímo do Soutěžního Řešení
+Podle **`Rule B.6`** (External Data & Models), **`Rule B.5.a`** (Commercial License) a **`Rule C.6.b/c`** (OSI Commercial-Friendly Open Source):
+- **ANO, veřejně a zdarma dostupné pretrained modely z internetu (HuggingFace, `timm`, PyTorch Hub, Meta Research) POUŽÍT MŮŽEME**, pokud mají **komerčně čistou OSI licenci (`MIT`, `Apache-2.0`, `BSD-3-Clause`)** — a to jak pro kód, tak pro samotné váhy!
+
+| Model / Knihovna na internetu | Licence (Kód + Váhy) | Verdikt pro ROGII | Kde se nám nejvíc hodí |
+|---|---|---|---|
+| `timm`: `convnext_small.fb_in1k`, `convnext_base.fb_in1k`, `convnext_large.fb_in1k` | **MIT** | **POVOLENO** | Silnější U-Net nebo backbone pro `Phase 5` Query Decoder |
+| `timm`: `swin_small_patch4_window7_224.ms_in1k`, `swin_base_patch4_window7_224.ms_in1k` | **MIT** | **POVOLENO** | Hierarchický Vision Transformer backbone pro `1600 px` okna |
+| `timm`: `resnet34d.ra2_in1k`, `resnet50d.ra2_in1k`, `resnet101d.ra2_in1k` | **Apache-2.0** | **POVOLENO** | Rychlý CNN multi-scale encoder |
+| Meta **DINOv2** (`facebook/dinov2-small`, `dinov2-base`, `dinov2-large`) | **Apache-2.0** | **POVOLENO** | Špičkové self-supervised vizuální příznaky (rozlišení barev/stylů čar) |
+| Meta **SAM 2 / SAM 2.1** (`facebook/sam2.1-hiera-tiny/small/base-plus/large`) | **Apache-2.0** | **POVOLENO** | Silný Hiera multi-scale image encoder + prompt/mask decoder |
+| HuggingFace `transformers`, `timm`, `segmentation_models_pytorch`, `Mask2Former` kód | **Apache-2.0 / MIT** | **POVOLENO** | Implementace Mask2Former / Deformable Pixel + Query Decoderu |
+| `*.in22k*` / ImageNet-21k checkpointy (`convnext_*_in22k`, `swin_*_in22k`) | Nejasné / Academic NC | **ZAKÁZÁNO** | Nepoužívat (riziko nekomerčních podmínek ImageNet-21k) |
+| `Ultralytics` (`YOLOv8` / `YOLO9` / `YOLO11` / `YOLO-Seg`) | **AGPL-3.0** | **ZAKÁZÁNO** | Nepoužívat (porušuje komerční licenci `Rule C.6.c`) |
+| Modely s `CC-BY-NC` nebo custom non-commercial licencí | Non-Commercial | **ZAKÁZÁNO** | Vždy před stažením zkontrolovat `LICENSE` kartu na HuggingFace/GitHubu! |
+
+> **Pravidlo před přidáním jakéhokoliv nového modelu z internetu:** Zkontroluj `LICENSE` soubor na GitHubu i model card na HuggingFace, ulož přesné URL + název licence + SHA-256 checkpointu do `LICENSES.md`.
+
+### 4.2 Externí AI / LLM Kódovací Modely na Internetu (Zdarma při Výpadku Kvóty, `0 Kč`)
+Použití externích AI asistentů na psaní kódu a architekturu je 100 % legální (jen nikdy nezveřejňuj soutěžní obrázky/CSV ve veřejných repozitářích). Během 3denního výpadku kvóty můžeš na PC s RTX A6000 nebo na Macu zdarma použít:
+1. **Gemini CLI v terminálu (`npx @google/gemini-cli` nebo `gemini`):** Přihlášení osobním Google účtem má bezplatný denní limit, vidí přímo lokální soubory v repozitáři a může rovnou spouštět smoke testy a `pytest`.
+2. **Google AI Studio (`https://aistudio.google.com`):** Zdarma přístup k nejsilnějšímu Gemini Pro s **1M tokenovým kontextem** — nahraješ tam tento `HANDOFF.md` + `src/phase4_linker_ranker.py` + `src/v2_extra_infer.py` a necháš si vygenerovat celé moduly pro `Phase 5`.
+3. **Claude.ai (Free) / ChatGPT (Free) / DeepSeek (`chat.deepseek.com` — R1/V3 zdarma) / Qwen Chat (`chat.qwen.ai` — Qwen3-Coder zdarma):** Výborné na návrh `Phase 5` Mask2Former query decoderu, kontrolu matematiky loss funkcí a vyhodnocení tabulek z běhů.
+4. **VS Code + Cline / Roo Code / GitHub Copilot Free:** Přímo na domácím PC (WSL2) nad složkou `rogii`.
+
+#### Copy-Paste Startovní Prompt pro Jakýkoliv Další AI Model:
+```text
+Pracujeme na soukromém repozitáři Kaggle soutěže rogii-2-wellbore-curve-tracing (cíl 1. místo / 0.91–0.93 Curve-PQ, deadline freeze 18. 12. 20:00 CET, konec 20. 12. 23:00 UTC).
+Nejdřív si přečti celý soubor HANDOFF.md (a podle potřeby RULES_AND_RUNTIME_AUDIT.md, LICENSES.md a EXPERIMENTS.md).
+Bezpodmínečně dodržuj tato pravidla:
+1. Nikdy nespouštěj dlouhý GPU běh bez předchozího 5-vrtového smoke benchmarku (včetně nejvyššího vrtu) a změření sekund/vrt.
+2. Každá trénovací, evaluační i submisní fáze MUSÍ ukládat průběžné resume checkpointy na trvalý disk (out_dir) každých <= 25–50 vrtů nebo <= 15–20 minut (nikdy jen /tmp nebo /dev/shm).
+3. Nikdy neměň metric.py, src/curve_pq.py ani zmrazené Phase 4b soubory; b12 holdout135 (135 vrtů) je 100% zamčený do 18. 12.; používej výhradně komerčně čisté OSI licence (MIT / Apache-2.0 / BSD-3-Clause, žádné in22k ani AGPL).
+4. Máme k dispozici domácí RTX A6000 (48 GB VRAM, 0 Kč). Navrhni a proveď další krok přesně podle Fáze 1 / Fáze 2 v HANDOFF.md.
+```
+
+---
+
+## 5. Kompletní Mapa Repozitáře, Vah a Privátních Datasetů
+
+### 5.1 Klíčové Soubory v Repozitáři (`https://github.com/Harru230/rogii-wellbore.git`, větev `main`)
+- **Dokumentace & Pravidla:**
+  - `HANDOFF.md` — tento kompletní master dokument
+  - `EXPERIMENTS.md` — kompletní log všech naměřených experimentů (`Phase 0` až `Phase 4b-2` `0.7828` LB)
+  - `STRATEGY_SYNTHESIS.md` — odvození invariantů `I1–I6` a poučení z předchozích fází
+  - `DECISION_RULES.md` — předregistrovaná rozhodovací pravidla z `5. 12.` (neměnit)
+  - `RULES_AND_RUNTIME_AUDIT.md` & `LICENSES.md` — audit pravidel soutěže a komerčních OSI licencí
+- **Jádro Knihovny (`src/`):**
+  - `src/curve_pq.py` & `src/metric_native.rs` — lokální kopie oficiální `Curve-PQ` metriky + nativní Rust jádro (NEMĚNIT!)
+  - `src/reeb_v9_fast.py` — hystereze, `carve_valley_prob_u8`, bimodální dělení runů, `slice_and_pack_window_slots` (`I5`)
+  - `src/phase4_linker_ranker.py` — `extract_atomic_reeb_graph`, vektorizované `enumerate_candidate_edges` (39 base / 45 plus příznaků), dávkové `label_candidate_edges_gt`, `EdgeLinkerGBDT`, `solve_dag_mcf_tracks` (`HiGHS` / `OR-Tools`, `k=2`), `WindowRanker2Round` (26 R1 + 40 base / 46 dup-cluster R2 příznaků)
+  - `src/v2_extra_infer.py` — GPU V-flip TTA fúze + `_CudaExtendedStripAccumulator` pro 6 pravděpodobnostních map + duální tangenty `tan_i8`
+  - `src/v3b_embedding.py` — `12D` L2-normalizovaná instanční embedding hlava nad `v2`, pull/push/overlap loss a vektorizované `split_runs_by_embedding`
+  - `src/claude_diagnostics.py` — vektorizovaný `split_runs_by_gt_oracle` (`O1`/`O2`), `compute_window_chimera_split_oracle` (`O3`), 4-směrný rozpad `5_shared_stem_stolen`, histogram `matched_F` + příčiny `F < 0.90`, neaditivní LOO analýza `4_ranker_filtered`
+- **Spouštěcí Skripty (`scripts/`):**
+  - `scripts/kaggle_phase4b_plus_ablation.py` — párová 4-arm ablace (`ARM_0..3`) + `O1..O3` + 5dílná diagnostika + `progress_heartbeat.json` + crash-safe resume (`_ckpt_b11_step2_3.pkl`, `_ckpt_dev280_results.pkl`)
+  - `scripts/train_v3b_embedding.py` & `scripts/eval_v3b_stopgate.py` — trénink a `b11` OOF evaluace `v3-B` embeddingu
+  - `scripts/colab_run_phase4b_plus_and_v3b.py` — univerzální GPU orchestrátor (stáhne data/váhy, zkompiluje Rust metriku, spustí `phase4b-plus` / `v3b-pilot`)
+  - `scripts/kaggle_phase4b_b11_dev280.py`, `scripts/kaggle_sub_phase4b.py`, `scripts/audit_phase4b_parity_and_errors.py` — zmrazené `Phase 4b` skripty (`0.7828` LB)
+  - `scripts/eval_holdout135_freeze.py` — jednorázový skript pro `2026-12-18 20:00 CET` freeze na `b12 holdout135`
+- **Testy (`tests/`):**
+  - `pytest -q tests` (`130 passed, 3 skipped` na CPU bez `torch`; na stroji s PyTorch/CUDA běží kompletních `133` testů vč. `test_phase4b_plus_ablation.py`, `test_claude_diagnostics.py`, `test_v3b_embedding.py`, `test_colab_phase4b_plus_orchestrator.py`).
+
+### 5.2 Privátní Kaggle Datasety & SHA-256 Hashe (`adamppal/*`)
+- `adamppal/rogii-v1-weights` -> `resnet34d_b01_b10_ema.pt` (`sha256` prefix: `87af2f3f`)
+- `adamppal/rogii-v2-weights` -> `convnext_tiny_v2_b01_b10_ema.pt` (`sha256` prefix: `c4987bd4`)
+- `adamppal/rogii-phase4b-results` -> `phase4b_trained_models.pkl` (obsahuje natrénované `P4B_4` [`0.7828` LB] i neodeslané `P4B_5` [`0.7960` `dev280`]), `phase4b_dev280_report.txt`, `phase4b_dev280_summary.json`
+- `adamppal/rogii-phase4b-plus-code` -> `rogii_phase4b_plus_repo.tgz.bin` (`sha256` prefix: **`450d9b48`**)
+- `adamppal/rogii-phase4b-plus-results` -> cílový privátní dataset pro nahrání reportů z běhů
