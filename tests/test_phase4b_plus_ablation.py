@@ -246,5 +246,130 @@ def test_run_phase4b_plus_ablation_synthetic_e2e(tmp_path: Path, monkeypatch: py
     assert (out_dir / "phase4b_plus_models.pkl").is_file()
     assert (out_dir / "claude_diagnostics_summary.json").is_file()
     assert (out_dir / "claude_diagnostics_report.txt").is_file()
+    assert (out_dir / "progress_heartbeat.json").is_file()
+    assert not (out_dir / "_ckpt_b11_step2_3.pkl").exists()
+    assert not (out_dir / "_ckpt_dev280_results.pkl").exists()
     assert "b11_chimera_oracle" in summary["claude_diagnostics"]
     assert "ARM_0_base:union" in summary["claude_diagnostics"]["dev280_union"]
+
+
+def test_vectorized_edge_enum_and_gt_label_parity() -> None:
+    import math
+    from scipy.spatial import cKDTree
+    from src.phase4_linker_ranker import (
+        EDGE_FEATURE_NAMES,
+        _normalize_parsed_gt,
+        _sample_v2_dual_tangents,
+        enumerate_candidate_edges,
+        extract_atomic_reeb_graph,
+        label_candidate_edges_gt,
+    )
+    from src.curve_pq import TAU, _sample_curve
+
+    H, W = 500, 300
+    rng = np.random.default_rng(7)
+    img = np.full((H, W, 3), 245, dtype=np.uint8)
+    prob = np.zeros((H, W), dtype=np.uint8)
+    valley = np.zeros((H, W), dtype=np.uint8)
+    jump = (rng.uniform(0, 255, size=(H, W))).astype(np.uint8)
+    tan_i8 = rng.integers(-100, 100, size=(4, H, W), dtype=np.int8)
+
+    ys = np.linspace(20.0, 480.0, 40)
+    curves = []
+    for x0 in (90.0, 200.0):
+        xs = x0 + 25.0 * np.sin(ys / 60.0)
+        pts = np.column_stack([xs, ys])
+        curves.append(pts.tolist())
+        arr = np.rint(pts).astype(np.int32).reshape(-1, 1, 2)
+        cv2.polylines(img, [arr], False, (30, 30, 30), thickness=3)
+        cv2.polylines(prob, [arr], False, 230, thickness=3)
+    # Create an intentional gap in the middle so type-1 gap edges are enumerated
+    prob[235:255, :] = 0
+    gt_c = json.dumps(curves)
+    fg = prob >= 120
+    graph = extract_atomic_reeb_graph(fg, image=img, prob_u8=prob, ens_prob_u8=prob, valley_u8=valley, min_arc_len=12.0)
+    ce, X_vec = enumerate_candidate_edges(
+        graph, image=img, prob_u8=prob, valley_u8=valley, jump_u8=jump, tan_i8=tan_i8, use_v2_extra=True
+    )
+    assert len(ce) > 0
+    assert X_vec.shape == (len(ce), 45)
+
+    # Scalar reference check on all 45 features for every candidate edge
+    arcs = graph["arcs"]
+    t_samp = np.linspace(0.06, 0.94, 16)
+    n_base = len(EDGE_FEATURE_NAMES)
+    tan_scale = 1.0 / 127.0
+    for e_idx, (i, j, etype) in enumerate(ce):
+        ai, aj = arcs[i], arcs[j]
+        dy = aj["y_top"] - ai["y_bot"]
+        dy_e = max(1.0, dy)
+        dx_s = aj["x_top"] - ai["x_bot"]
+        cd = math.hypot(dx_s, dy)
+        xs = np.clip(np.rint(ai["x_bot"] + t_samp * dx_s).astype(np.int32), 0, W - 1)
+        ys_b = np.clip(np.rint(ai["y_bot"] + t_samp * dy).astype(np.int32), 0, H - 1)
+        p_b = prob[ys_b, xs].astype(np.float32) / 255.0
+        assert abs(float(X_vec[e_idx, 26]) - float(p_b.mean())) < 1e-5
+        assert abs(float(X_vec[e_idx, 27]) - float(p_b.min())) < 1e-5
+        assert abs(float(X_vec[e_idx, 21]) - float(np.linalg.norm(ai["col_bot"] - aj["col_top"]))) < 1e-4
+        assert abs(float(X_vec[e_idx, 22]) - float(np.linalg.norm(ai["lab_bot"] - aj["lab_top"]))) < 1e-4
+        j_b = jump[ys_b, xs].astype(np.float32) / 255.0
+        assert abs(float(X_vec[e_idx, n_base + 0]) - float(j_b.mean())) < 1e-5
+        assert abs(float(X_vec[e_idx, n_base + 1]) - float(j_b.max())) < 1e-5
+        if cd > 1e-3:
+            dir_x, dir_y = dx_s / cd, dy / cd
+            uli, uri = _sample_v2_dual_tangents(tan_i8, ai["x_bot"], ai["y_bot"], H, W, tan_scale)
+            al_out = max(float(uli[0] * dir_x + uli[1] * dir_y), float(uri[0] * dir_x + uri[1] * dir_y))
+            assert abs(float(X_vec[e_idx, n_base + 2]) - float(np.clip(al_out, -1.0, 1.0))) < 1e-5
+
+    # Exact bit-for-bit parity on label_candidate_edges_gt vs unbatched reference
+    y_batched = label_candidate_edges_gt(graph, ce, gt_c)
+    gt_trees = [cKDTree(_sample_curve(arrs)[0], balanced_tree=False, compact_nodes=False) for arrs in _normalize_parsed_gt(gt_c)]
+    cov_ref = np.zeros((len(arcs), len(gt_trees)), dtype=np.float32)
+    for g_idx, gt_tree in enumerate(gt_trees):
+        for a_idx, a in enumerate(arcs):
+            dists, _ = gt_tree.query(_sample_curve([a["pts"]])[0], distance_upper_bound=TAU + 1e-6)
+            cov_ref[a_idx, g_idx] = float(np.isfinite(dists).mean())
+    covered = cov_ref >= 0.65
+    topo_rank = graph["topo_rank"]
+    gt_ranks = [sorted(topo_rank[a_idx] for a_idx in np.flatnonzero(covered[:, g_idx]).tolist() if arcs[a_idx]["arc"] >= 25.0) for g_idx in range(len(gt_trees))]
+    y_ref = np.zeros(len(ce), dtype=np.int32)
+    for e_idx, (i, j, _) in enumerate(ce):
+        ri, rj = topo_rank[i], topo_rank[j]
+        for g_idx in np.flatnonzero(covered[i] & covered[j]).tolist():
+            lo = int(np.searchsorted(gt_ranks[g_idx], ri, side="right"))
+            if not (lo < len(gt_ranks[g_idx]) and gt_ranks[g_idx][lo] < rj):
+                y_ref[e_idx] = 1
+                break
+    assert np.array_equal(y_batched, y_ref)
+
+
+def test_run_phase4b_plus_checkpoint_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_mock_torch_if_missing(monkeypatch)
+    data_root = tmp_path / "data"
+    b11_dir = data_root / "train_images_b11"
+    b12_dir = data_root / "train_images_b12"
+    b11_dir.mkdir(parents=True)
+    b12_dir.mkdir(parents=True)
+
+    b11_rows = []
+    for i in range(6):
+        wid = f"b11_w{i:02d}"
+        c_j, z_j = _make_synthetic_well(b11_dir / f"{wid}.tif", seed=10 + i)
+        b11_rows.append({"id": wid, "curves": c_j, "zone": z_j})
+    pd.DataFrame(b11_rows).to_csv(data_root / "train_curves_b11.csv", index=False)
+
+    b12_rows = []
+    for i in range(4):
+        wid = f"b12_w{i:02d}"
+        c_j, z_j = _make_synthetic_well(b12_dir / f"{wid}.tif", seed=50 + i)
+        b12_rows.append({"id": wid, "curves": c_j, "zone": z_j})
+    pd.DataFrame(b12_rows).to_csv(data_root / "train_curves_b12.csv", index=False)
+
+    out_dir = tmp_path / "out_resume"
+    s1 = run_phase4b_plus_ablation(
+        out_dir=out_dir, data_root=data_root, m1_override=_TinyV1Mock(), m2_override=_TinyV2Mock(),
+        cpu_workers=1, max_inflight=1, tile_batch=1, n_b11_limit=6, b12_limit=4, skip_sha_check=True,
+    )
+    assert s1["n_b12_dev_eval"] == 4
+    assert not (out_dir / "_ckpt_b11_step2_3.pkl").exists()
+    assert not (out_dir / "_ckpt_dev280_results.pkl").exists()

@@ -123,6 +123,7 @@ def _upload_plus_reports_to_kaggle(run_dir: Path) -> None:
             "b11_oracle_and_oof_report.txt",
             "b11_stage_checkpoint.json",
             "dev280_progress_checkpoint.json",
+            "progress_heartbeat.json",
             "V3B_STOPGATE_DECISION.json",
             "v3b_stopgate_report.txt",
             "v3b_train_log.json",

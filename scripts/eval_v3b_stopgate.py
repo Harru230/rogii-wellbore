@@ -142,26 +142,36 @@ class EmbStripAccumulator:
         n_rows = y_ready - self.strip_y0
         if n_rows <= 0:
             return
+        eps_w = np.float32(1e-6)
+        eps_n = np.float32(1e-4)
+        c_lo, c_hi = np.float32(-20.0), np.float32(20.0)
+        one_f, scale_u8, scale_i8 = np.float32(1.0), np.float32(255.0), np.float32(127.0)
         for r0 in range(0, n_rows, row_chunk):
             r1 = min(n_rows, r0 + row_chunk)
-            w_sub = np.maximum(self.w_acc[r0:r1], 1e-6)
-            l_sub = np.clip(self.prob_acc[:, r0:r1] / w_sub[None, :, :], -20.0, 20.0)
-            p_sub = 1.0 / (1.0 + np.exp(-l_sub))
-            self.probs[:, self.strip_y0 + r0:self.strip_y0 + r1] = np.clip(np.rint(p_sub * 255.0), 0.0, 255.0).astype(np.uint8)
+            w_sub = np.maximum(self.w_acc[r0:r1], eps_w)
+            inv_w = (one_f / w_sub)[None, :, :]
+            l_sub = np.clip(self.prob_acc[:, r0:r1] * inv_w, c_lo, c_hi)
+            p_sub = one_f / (one_f + np.exp(-l_sub))
+            self.probs[:, self.strip_y0 + r0:self.strip_y0 + r1] = np.clip(
+                np.rint(p_sub * scale_u8), np.float32(0.0), scale_u8
+            ).astype(np.uint8)
 
-            e_sub = self.emb_acc[:, r0:r1] / w_sub[None, :, :]
-            nrm = np.linalg.norm(e_sub, axis=0, keepdims=True)
-            e_norm = np.where(nrm > 1e-4, e_sub / np.maximum(nrm, 1e-6), 0.0)
-            self.emb_i8[:, self.strip_y0 + r0:self.strip_y0 + r1] = np.clip(np.rint(e_norm * 127.0), -127.0, 127.0).astype(np.int8)
+            e_sub = self.emb_acc[:, r0:r1] * inv_w
+            nrm = np.sqrt(np.sum(e_sub * e_sub, axis=0, keepdims=True))
+            inv_e = np.where(nrm > eps_n, one_f / np.maximum(nrm, eps_w), np.float32(0.0))
+            e_norm = e_sub * inv_e
+            self.emb_i8[:, self.strip_y0 + r0:self.strip_y0 + r1] = np.clip(
+                np.rint(e_norm * scale_i8), np.float32(-127.0), scale_i8
+            ).astype(np.int8)
 
         tail = self.band_h - n_rows
         if tail > 0:
             self.prob_acc[:, :tail] = self.prob_acc[:, n_rows:]
             self.emb_acc[:, :tail] = self.emb_acc[:, n_rows:]
             self.w_acc[:tail] = self.w_acc[n_rows:]
-        self.prob_acc[:, tail:] = 0.0
-        self.emb_acc[:, tail:] = 0.0
-        self.w_acc[tail:] = 0.0
+        self.prob_acc[:, tail:] = np.float32(0.0)
+        self.emb_acc[:, tail:] = np.float32(0.0)
+        self.w_acc[tail:] = np.float32(0.0)
         self.strip_y0 = y_ready
 
     def finish(self) -> tuple[np.ndarray, np.ndarray]:
@@ -219,30 +229,54 @@ def predict_well_v3b_maps(
                     o1_all = m1(t_both)[:, 0]
                     o2_all, emb_all = m3b(t_both, return_emb=True)
 
-                o1_np = o1_all.float().cpu().numpy()
-                o2_np = o2_all.float().cpu().numpy()
-                emb_np = emb_all.float().cpu().numpy()
-                for j, (yi, xi, y0, x0, hh, ww) in enumerate(meta):
-                    l1 = 0.5 * (o1_np[j, :hh, :ww] + o1_np[cur_bs + j, :hh, :ww][::-1, :])
-                    l2_c10 = 0.5 * (o2_np[j, 0, :hh, :ww] + o2_np[cur_bs + j, 0, :hh, :ww][::-1, :])
-                    l2_c15 = 0.5 * (o2_np[j, 1, :hh, :ww] + o2_np[cur_bs + j, 1, :hh, :ww][::-1, :])
+                if dev_s.startswith("cuda") and hasattr(o2_all, "flip"):
+                    import torch.nn.functional as F
+
+                    fwd1 = o1_all[:n_sel].float()
+                    vf1 = torch.flip(o1_all[cur_bs:cur_bs + n_sel].float(), dims=[-2])
+                    fwd2 = o2_all[:n_sel].float()
+                    vf2 = torch.flip(o2_all[cur_bs:cur_bs + n_sel].float(), dims=[-2])
+                    l1 = 0.5 * (fwd1 + vf1)
+                    l2_c10 = 0.5 * (fwd2[:, 0] + vf2[:, 0])
+                    l2_c15 = 0.5 * (fwd2[:, 1] + vf2[:, 1])
                     ens_mix = 0.45 * l1 + 0.30 * l2_c15 + 0.25 * l2_c10
-                    val = 0.5 * (o2_np[j, 2, :hh, :ww] + o2_np[cur_bs + j, 2, :hh, :ww][::-1, :])
-                    m2_p = 0.5 * (o2_np[j, 3, :hh, :ww] + o2_np[cur_bs + j, 3, :hh, :ww][::-1, :])
-                    iz = 0.5 * (o2_np[j, 4, :hh, :ww] + o2_np[cur_bs + j, 4, :hh, :ww][::-1, :])
-                    prob_j = np.stack([l2_c10, ens_mix, val, m2_p, iz], axis=0)
+                    val = 0.5 * (fwd2[:, 2] + vf2[:, 2])
+                    m2_p = 0.5 * (fwd2[:, 3] + vf2[:, 3])
+                    iz = 0.5 * (fwd2[:, 4] + vf2[:, 4])
+                    probs_b = torch.stack([l2_c10, ens_mix, val, m2_p, iz], dim=1).cpu().numpy()
                     # Forward-only embedding inference: never average instance descriptors across V-flip TTA
-                    e_j = emb_np[j, :, :hh, :ww]
-                    e_nrm = np.linalg.norm(e_j, axis=0, keepdims=True)
-                    e_j = np.where(e_nrm > 1e-6, e_j / np.maximum(e_nrm, 1e-6), 0.0)
-                    acc.add_tile(
-                        y0, x0, prob_j, e_j,
-                        top_ramp=(yi > 0), bot_ramp=(yi + 1 < len(ys)), left_ramp=(xi > 0), right_ramp=(xi + 1 < len(xs)),
-                    )
-                next_idx = b0 + n_sel
-                if next_idx < len(all_tiles):
-                    acc.flush_up_to(max(0, all_tiles[next_idx][1] - OVERLAP))
+                    emb_b = F.normalize(emb_all[:n_sel].float(), p=2.0, dim=1, eps=1e-6).cpu().numpy()
+                    for j, (yi, xi, y0, x0, hh, ww) in enumerate(meta):
+                        if y0 + hh > acc.strip_y0 + acc.band_h:
+                            acc.flush_up_to(y0)
+                        acc.add_tile(
+                            y0, x0, probs_b[j, :, :hh, :ww], emb_b[j, :, :hh, :ww],
+                            top_ramp=(yi > 0), bot_ramp=(yi + 1 < len(ys)), left_ramp=(xi > 0), right_ramp=(xi + 1 < len(xs)),
+                        )
                 else:
+                    o1_np = o1_all.float().cpu().numpy()
+                    o2_np = o2_all.float().cpu().numpy()
+                    emb_np = emb_all.float().cpu().numpy()
+                    for j, (yi, xi, y0, x0, hh, ww) in enumerate(meta):
+                        if y0 + hh > acc.strip_y0 + acc.band_h:
+                            acc.flush_up_to(y0)
+                        l1 = np.float32(0.5) * (o1_np[j, :hh, :ww] + o1_np[cur_bs + j, :hh, :ww][::-1, :])
+                        l2_c10 = np.float32(0.5) * (o2_np[j, 0, :hh, :ww] + o2_np[cur_bs + j, 0, :hh, :ww][::-1, :])
+                        l2_c15 = np.float32(0.5) * (o2_np[j, 1, :hh, :ww] + o2_np[cur_bs + j, 1, :hh, :ww][::-1, :])
+                        ens_mix = np.float32(0.45) * l1 + np.float32(0.30) * l2_c15 + np.float32(0.25) * l2_c10
+                        val = np.float32(0.5) * (o2_np[j, 2, :hh, :ww] + o2_np[cur_bs + j, 2, :hh, :ww][::-1, :])
+                        m2_p = np.float32(0.5) * (o2_np[j, 3, :hh, :ww] + o2_np[cur_bs + j, 3, :hh, :ww][::-1, :])
+                        iz = np.float32(0.5) * (o2_np[j, 4, :hh, :ww] + o2_np[cur_bs + j, 4, :hh, :ww][::-1, :])
+                        prob_j = np.stack([l2_c10, ens_mix, val, m2_p, iz], axis=0)
+                        # Forward-only embedding inference: never average instance descriptors across V-flip TTA
+                        e_j = emb_np[j, :, :hh, :ww].astype(np.float32, copy=False)
+                        e_nrm = np.sqrt(np.sum(e_j * e_j, axis=0, keepdims=True))
+                        e_j = np.where(e_nrm > np.float32(1e-6), e_j / np.maximum(e_nrm, np.float32(1e-6)), np.float32(0.0))
+                        acc.add_tile(
+                            y0, x0, prob_j, e_j,
+                            top_ramp=(yi > 0), bot_ramp=(yi + 1 < len(ys)), left_ramp=(xi > 0), right_ramp=(xi + 1 < len(xs)),
+                        )
+                if b0 + n_sel >= len(all_tiles):
                     acc.flush_up_to(H)
         return acc.finish()
 

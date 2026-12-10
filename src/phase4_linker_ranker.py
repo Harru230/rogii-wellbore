@@ -644,18 +644,25 @@ def extract_atomic_reeb_graph(
     }
 
 
+def _euclid3(a: np.ndarray, b: np.ndarray) -> float:
+    d0 = float(a[0]) - float(b[0])
+    d1 = float(a[1]) - float(b[1])
+    d2 = float(a[2]) - float(b[2])
+    return math.sqrt(d0 * d0 + d1 * d1 + d2 * d2)
+
+
 def _v7_zone_cost_arcs(ai: dict, aj: dict, has_img: bool) -> float:
     dy_raw = aj["y_top"] - ai["y_bot"]
     if dy_raw < -2.0:
         return INF
     dy = max(1.0, dy_raw)
     dx_raw = abs(aj["x_top"] - ai["x_bot"])
-    cd = float(np.linalg.norm(ai["col_bot"] - aj["col_top"])) if has_img else 0.0
+    cd = _euclid3(ai["col_bot"], aj["col_top"]) if has_img else 0.0
     dy_ext = min(dy, 6.0)
     err_f = min(abs(aj["x_top"] - (ai["x_bot"] + ai["vx_bot_8"] * dy_ext)), dx_raw)
     err_b = min(abs(ai["x_bot"] - (aj["x_top"] - aj["vx_top_8"] * dy_ext)), dx_raw)
     pos_err = 0.5 * (err_f + err_b) / max(8.0, dy)
-    ang_w = 1.4 * float(np.exp(-max(0.0, dy - 6.0) / 14.0))
+    ang_w = 1.4 * math.exp(-max(0.0, dy - 6.0) / 14.0)
     cost = ang_w * abs(ai["ang_bot_8"] - aj["ang_top_8"]) + 0.55 * min(pos_err, 6.0)
     if has_img:
         cost += 5.0 * cd / 255.0
@@ -666,7 +673,7 @@ def _pair_heuristic_cost(ai: dict, aj: dict, etype: int, has_img: bool) -> float
     dy = aj["y_top"] - ai["y_bot"]
     dx_signed = aj["x_top"] - ai["x_bot"]
     abs_dx = abs(dx_signed)
-    cd = float(np.linalg.norm(ai["col_bot"] - aj["col_top"])) if has_img else 0.0
+    cd = _euclid3(ai["col_bot"], aj["col_top"]) if has_img else 0.0
     if etype == 0:
         return _v7_zone_cost_arcs(ai, aj, has_img)
     if etype == 2:
@@ -748,7 +755,7 @@ def enumerate_candidate_edges(
                 if dy < -2.0:
                     continue
                 abs_dx = abs(aj["x_top"] - ai["x_bot"])
-                cd = float(np.linalg.norm(ai["col_bot"] - aj["col_top"])) if has_img else 0.0
+                cd = _euclid3(ai["col_bot"], aj["col_top"]) if has_img else 0.0
                 if not (
                     abs_dx <= max(220.0, 38.0 * max(1.0, dy))
                     or (abs_dx <= 1600.0 and dy <= 35.0 and (not has_img or cd <= 80.0))
@@ -792,7 +799,7 @@ def enumerate_candidate_edges(
 
     n_e = len(cand_edges)
     if n_e == 0:
-        return [], np.zeros((0, len(EDGE_FEATURE_NAMES)), dtype=np.float32)
+        return [], np.zeros((0, n_feat), dtype=np.float32)
 
     out_lists: list[list[int]] = [[] for _ in range(n_arcs)]
     in_lists: list[list[int]] = [[] for _ in range(n_arcs)]
@@ -816,120 +823,205 @@ def enumerate_candidate_edges(
                 r_arr[idx] = float(rk)
                 m_arr[idx] = float((sec_c - base_costs[idx]) if rk == 0 else (best_c - base_costs[idx]))
 
-    t_samp = np.linspace(0.06, 0.94, 16)
+    t_samp = np.linspace(0.06, 0.94, 16, dtype=np.float64)[None, :]
     H_i, W_i = graph["image_hw"]
     X = np.zeros((n_e, n_feat), dtype=np.float32)
     n_base = len(EDGE_FEATURE_NAMES)
     tan_scale = (1.0 / 127.0) if (tan_i8 is not None and np.issubdtype(tan_i8.dtype, np.integer)) else 1.0
 
-    for e_idx, (i, j, etype) in enumerate(cand_edges):
-        ai, aj = arcs[i], arcs[j]
-        dy = aj["y_top"] - ai["y_bot"]
-        dy_e = max(1.0, dy)
-        dx_signed = aj["x_top"] - ai["x_bot"]
-        abs_dx = abs(dx_signed)
-        chord_dist = math.hypot(dx_signed, dy)
+    # Pre-extract per-arc arrays once so edge features are computed in vectorized chunks
+    a_y_bot = np.array([a["y_bot"] for a in arcs], dtype=np.float64)
+    a_x_bot = np.array([a["x_bot"] for a in arcs], dtype=np.float64)
+    a_arc = np.array([a["arc"] for a in arcs], dtype=np.float64)
+    a_smult = np.array([a["stem_mult"] for a in arcs], dtype=np.float64)
+    a_mconf = np.array([a["mean_conf"] for a in arcs], dtype=np.float64)
+    a_mens = np.array([a.get("mean_ens", a["mean_conf"]) for a in arcs], dtype=np.float64)
+    a_medw = np.array([a["med_w"] for a in arcs], dtype=np.float64)
+    a_vxt6 = np.array([a["vx_top_6"] for a in arcs], dtype=np.float64)
+    a_vxt20 = np.array([a["vx_top_20"] for a in arcs], dtype=np.float64)
+    a_vxt40 = np.array([a["vx_top_40"] for a in arcs], dtype=np.float64)
+    a_vxb6 = np.array([a["vx_bot_6"] for a in arcs], dtype=np.float64)
+    a_vxb20 = np.array([a["vx_bot_20"] for a in arcs], dtype=np.float64)
+    a_vxb40 = np.array([a["vx_bot_40"] for a in arcs], dtype=np.float64)
+    a_angt6 = np.arctan(a_vxt6)
+    a_angt20 = np.arctan(a_vxt20)
+    a_angt40 = np.arctan(a_vxt40)
+    a_angb6 = np.arctan(a_vxb6)
+    a_angb20 = np.arctan(a_vxb20)
+    a_angb40 = np.arctan(a_vxb40)
+    a_col_top = np.array([a["col_top"] for a in arcs], dtype=np.float64)
+    a_col_bot = np.array([a["col_bot"] for a in arcs], dtype=np.float64)
+    a_lab_top = np.array([a["lab_top"] for a in arcs], dtype=np.float64)
+    a_lab_bot = np.array([a["lab_bot"] for a in arcs], dtype=np.float64)
+    a_utop = np.array([a["u_top"] for a in arcs], dtype=np.float64)
+    a_ubot = np.array([a["u_bot"] for a in arcs], dtype=np.float64)
 
-        dy_c6 = min(dy_e, 6.0)
-        ef_c6 = min(abs(aj["x_top"] - (ai["x_bot"] + ai["vx_bot_6"] * dy_c6)), abs_dx)
-        eb_c6 = min(abs(ai["x_bot"] - (aj["x_top"] - aj["vx_top_6"] * dy_c6)), abs_dx)
-        err_c6 = 0.5 * (ef_c6 + eb_c6) / max(8.0, dy_e)
+    ce_arr = np.asarray(cand_edges, dtype=np.int32)
+    bc_arr = np.asarray(base_costs, dtype=np.float32)
+    max_x = max(0, W_i - 1)
+    max_y = max(0, H_i - 1)
+    chunk_sz = 4096
 
-        ef_6 = min(abs(aj["x_top"] - (ai["x_bot"] + ai["vx_bot_6"] * dy_e)), max(100.0, 2.0 * abs_dx))
-        eb_6 = min(abs(ai["x_bot"] - (aj["x_top"] - aj["vx_top_6"] * dy_e)), max(100.0, 2.0 * abs_dx))
-        ef_20 = min(abs(aj["x_top"] - (ai["x_bot"] + ai["vx_bot_20"] * dy_e)), max(100.0, 2.0 * abs_dx))
-        eb_20 = min(abs(ai["x_bot"] - (aj["x_top"] - aj["vx_top_20"] * dy_e)), max(100.0, 2.0 * abs_dx))
-        ef_40 = min(abs(aj["x_top"] - (ai["x_bot"] + ai["vx_bot_40"] * dy_e)), max(100.0, 2.0 * abs_dx))
-        eb_40 = min(abs(ai["x_bot"] - (aj["x_top"] - aj["vx_top_40"] * dy_e)), max(100.0, 2.0 * abs_dx))
+    for s0 in range(0, n_e, chunk_sz):
+        s1 = min(n_e, s0 + chunk_sz)
+        ii = ce_arr[s0:s1, 0]
+        jj = ce_arr[s0:s1, 1]
+        et = ce_arr[s0:s1, 2]
 
-        rgb_dist = float(np.linalg.norm(ai["col_bot"] - aj["col_top"])) if has_img else 0.0
-        lab_de = float(np.linalg.norm(ai["lab_bot"] - aj["lab_top"])) if has_img else 0.0
+        yi_b, xi_b = a_y_bot[ii], a_x_bot[ii]
+        yj_t, xj_t = y_tops[jj], x_tops[jj]
+        dy = yj_t - yi_b
+        dy_e = np.maximum(1.0, dy)
+        dx_signed = xj_t - xi_b
+        abs_dx = np.abs(dx_signed)
+        chord_dist = np.hypot(dx_signed, dy)
 
-        xs = np.clip(np.rint(ai["x_bot"] + t_samp * dx_signed).astype(np.int32), 0, max(0, W_i - 1))
-        ys = np.clip(np.rint(ai["y_bot"] + t_samp * dy).astype(np.int32), 0, max(0, H_i - 1))
-        if prob_u8 is not None:
-            p_b = prob_u8[ys, xs].astype(np.float32) / 255.0
-            b_pmean, b_pmin = float(p_b.mean()), float(p_b.min())
+        dy_c6 = np.minimum(dy_e, 6.0)
+        vxb6_i, vxt6_j = a_vxb6[ii], a_vxt6[jj]
+        vxb20_i, vxt20_j = a_vxb20[ii], a_vxt20[jj]
+        vxb40_i, vxt40_j = a_vxb40[ii], a_vxt40[jj]
+
+        ef_c6 = np.minimum(np.abs(xj_t - (xi_b + vxb6_i * dy_c6)), abs_dx)
+        eb_c6 = np.minimum(np.abs(xi_b - (xj_t - vxt6_j * dy_c6)), abs_dx)
+        err_c6 = 0.5 * (ef_c6 + eb_c6) / np.maximum(8.0, dy_e)
+
+        cap_e = np.maximum(100.0, 2.0 * abs_dx)
+        ef_6 = np.minimum(np.abs(xj_t - (xi_b + vxb6_i * dy_e)), cap_e)
+        eb_6 = np.minimum(np.abs(xi_b - (xj_t - vxt6_j * dy_e)), cap_e)
+        ef_20 = np.minimum(np.abs(xj_t - (xi_b + vxb20_i * dy_e)), cap_e)
+        eb_20 = np.minimum(np.abs(xi_b - (xj_t - vxt20_j * dy_e)), cap_e)
+        ef_40 = np.minimum(np.abs(xj_t - (xi_b + vxb40_i * dy_e)), cap_e)
+        eb_40 = np.minimum(np.abs(xi_b - (xj_t - vxt40_j * dy_e)), cap_e)
+
+        if has_img:
+            rgb_dist = np.linalg.norm(a_col_bot[ii] - a_col_top[jj], axis=1)
+            lab_de = np.linalg.norm(a_lab_bot[ii] - a_lab_top[jj], axis=1)
         else:
-            b_pmean, b_pmin = 0.0, 0.0
-        b_vmax = float(valley_u8[ys, xs].max()) / 255.0 if valley_u8 is not None else 0.0
-        b_ink = float((image[ys, xs].min(axis=1) < 190).mean()) if has_img else 0.0
+            rgb_dist = np.zeros(s1 - s0, dtype=np.float64)
+            lab_de = np.zeros(s1 - s0, dtype=np.float64)
 
-        u_cos = 0.0
-        if chord_dist > 1e-3:
-            ux, uy = dx_signed / chord_dist, dy / chord_dist
-            if np.any(ai["u_bot"] != 0.0):
-                u_cos += float(ai["u_bot"][0] * ux + ai["u_bot"][1] * uy)
-            if np.any(aj["u_top"] != 0.0):
-                u_cos += float(-(aj["u_top"][0] * ux + aj["u_top"][1] * uy))
+        xs = np.clip(np.rint(xi_b[:, None] + dx_signed[:, None] * t_samp).astype(np.int32), 0, max_x)
+        ys = np.clip(np.rint(yi_b[:, None] + dy[:, None] * t_samp).astype(np.int32), 0, max_y)
+        if prob_u8 is not None:
+            p_b = prob_u8[ys, xs].astype(np.float32) * np.float32(1.0 / 255.0)
+            b_pmean = p_b.mean(axis=1)
+            b_pmin = p_b.min(axis=1)
+        else:
+            b_pmean = np.zeros(s1 - s0, dtype=np.float32)
+            b_pmin = np.zeros(s1 - s0, dtype=np.float32)
+        b_vmax = (valley_u8[ys, xs].max(axis=1).astype(np.float32) / 255.0) if valley_u8 is not None else np.zeros(s1 - s0, dtype=np.float32)
+        b_ink = (image[ys, xs].min(axis=2) < 190).mean(axis=1).astype(np.float32) if has_img else np.zeros(s1 - s0, dtype=np.float32)
 
-        X[e_idx, :n_base] = (
-            1.0 if etype == 0 else 0.0,
-            1.0 if etype == 1 else 0.0,
-            1.0 if etype == 2 else 0.0,
-            float(dy),
-            float(dx_signed),
-            float(abs_dx),
-            float(chord_dist),
-            float(ai["arc"]),
-            float(aj["arc"]),
-            float(min(ai["arc"], aj["arc"])),
-            float(ai["stem_mult"]),
-            float(aj["stem_mult"]),
-            float(ai["mean_conf"]),
-            float(aj["mean_conf"]),
-            float(err_c6),
-            float(0.5 * (ef_6 + eb_6) / max(8.0, dy_e)),
-            float(0.5 * (ef_20 + eb_20) / max(8.0, dy_e)),
-            float(0.5 * (ef_40 + eb_40) / max(8.0, dy_e)),
-            float(abs(math.atan(ai["vx_bot_6"]) - math.atan(aj["vx_top_6"]))),
-            float(abs(math.atan(ai["vx_bot_20"]) - math.atan(aj["vx_top_20"]))),
-            float(abs(math.atan(ai["vx_bot_40"]) - math.atan(aj["vx_top_40"]))),
-            float(rgb_dist),
-            float(lab_de),
-            float(abs(ai["med_w"] - aj["med_w"])),
-            float(ai["vx_bot_20"] * aj["vx_top_20"]),
-            float(-dx_signed * ai["vx_bot_20"]),
-            b_pmean,
-            b_pmin,
-            b_vmax,
-            b_ink,
-            u_cos,
-            float(rank_out[e_idx]),
-            float(margin_out[e_idx]),
-            float(rank_in[e_idx]),
-            float(margin_in[e_idx]),
-            float(base_costs[e_idx]),
-            float(ai.get("mean_ens", ai["mean_conf"])),
-            float(aj.get("mean_ens", aj["mean_conf"])),
-            float(abs(ai["mean_conf"] - aj["mean_conf"])),
+        valid_cd = chord_dist > 1e-3
+        ux = np.where(valid_cd, dx_signed / np.where(valid_cd, chord_dist, 1.0), 0.0)
+        uy = np.where(valid_cd, dy / np.where(valid_cd, chord_dist, 1.0), 0.0)
+        ub_i = a_ubot[ii]
+        ut_j = a_utop[jj]
+        has_ub = (ub_i[:, 0] != 0.0) | (ub_i[:, 1] != 0.0)
+        has_ut = (ut_j[:, 0] != 0.0) | (ut_j[:, 1] != 0.0)
+        u_cos = np.where(valid_cd & has_ub, ub_i[:, 0] * ux + ub_i[:, 1] * uy, 0.0) + np.where(
+            valid_cd & has_ut, -(ut_j[:, 0] * ux + ut_j[:, 1] * uy), 0.0
         )
+
+        mconf_i, mconf_j = a_mconf[ii], a_mconf[jj]
+        den_e = np.maximum(8.0, dy_e)
+        Xb = X[s0:s1, :n_base]
+        Xb[:, 0] = (et == 0).astype(np.float32)
+        Xb[:, 1] = (et == 1).astype(np.float32)
+        Xb[:, 2] = (et == 2).astype(np.float32)
+        Xb[:, 3] = dy.astype(np.float32)
+        Xb[:, 4] = dx_signed.astype(np.float32)
+        Xb[:, 5] = abs_dx.astype(np.float32)
+        Xb[:, 6] = chord_dist.astype(np.float32)
+        Xb[:, 7] = a_arc[ii].astype(np.float32)
+        Xb[:, 8] = a_arc[jj].astype(np.float32)
+        Xb[:, 9] = np.minimum(a_arc[ii], a_arc[jj]).astype(np.float32)
+        Xb[:, 10] = a_smult[ii].astype(np.float32)
+        Xb[:, 11] = a_smult[jj].astype(np.float32)
+        Xb[:, 12] = mconf_i.astype(np.float32)
+        Xb[:, 13] = mconf_j.astype(np.float32)
+        Xb[:, 14] = err_c6.astype(np.float32)
+        Xb[:, 15] = (0.5 * (ef_6 + eb_6) / den_e).astype(np.float32)
+        Xb[:, 16] = (0.5 * (ef_20 + eb_20) / den_e).astype(np.float32)
+        Xb[:, 17] = (0.5 * (ef_40 + eb_40) / den_e).astype(np.float32)
+        Xb[:, 18] = np.abs(a_angb6[ii] - a_angt6[jj]).astype(np.float32)
+        Xb[:, 19] = np.abs(a_angb20[ii] - a_angt20[jj]).astype(np.float32)
+        Xb[:, 20] = np.abs(a_angb40[ii] - a_angt40[jj]).astype(np.float32)
+        Xb[:, 21] = rgb_dist.astype(np.float32)
+        Xb[:, 22] = lab_de.astype(np.float32)
+        Xb[:, 23] = np.abs(a_medw[ii] - a_medw[jj]).astype(np.float32)
+        Xb[:, 24] = (vxb20_i * vxt20_j).astype(np.float32)
+        Xb[:, 25] = (-dx_signed * vxb20_i).astype(np.float32)
+        Xb[:, 26] = b_pmean
+        Xb[:, 27] = b_pmin
+        Xb[:, 28] = b_vmax
+        Xb[:, 29] = b_ink
+        Xb[:, 30] = u_cos.astype(np.float32)
+        Xb[:, 31] = rank_out[s0:s1]
+        Xb[:, 32] = margin_out[s0:s1]
+        Xb[:, 33] = rank_in[s0:s1]
+        Xb[:, 34] = margin_in[s0:s1]
+        Xb[:, 35] = bc_arr[s0:s1]
+        Xb[:, 36] = a_mens[ii].astype(np.float32)
+        Xb[:, 37] = a_mens[jj].astype(np.float32)
+        Xb[:, 38] = np.abs(mconf_i - mconf_j).astype(np.float32)
+
         if use_v2_extra:
             if jump_u8 is not None:
-                j_b = jump_u8[ys, xs].astype(np.float32) / 255.0
-                j_mean, j_max = float(j_b.mean()), float(j_b.max())
+                j_b = jump_u8[ys, xs].astype(np.float32) * np.float32(1.0 / 255.0)
+                j_mean = j_b.mean(axis=1)
+                j_max = j_b.max(axis=1)
             else:
-                j_mean, j_max = 0.0, 0.0
-            if tan_i8 is not None and chord_dist > 1e-3:
-                dir_x, dir_y = dx_signed / chord_dist, dy / chord_dist
-                uli, uri = _sample_v2_dual_tangents(tan_i8, ai["x_bot"], ai["y_bot"], H_i, W_i, tan_scale)
-                ulj, urj = _sample_v2_dual_tangents(tan_i8, aj["x_top"], aj["y_top"], H_i, W_i, tan_scale)
-                ulm, urm = _sample_v2_dual_tangents(tan_i8, 0.5 * (ai["x_bot"] + aj["x_top"]), 0.5 * (ai["y_bot"] + aj["y_top"]), H_i, W_i, tan_scale)
-                al_out = max(float(uli[0] * dir_x + uli[1] * dir_y), float(uri[0] * dir_x + uri[1] * dir_y))
-                al_in = max(float(ulj[0] * dir_x + ulj[1] * dir_y), float(urj[0] * dir_x + urj[1] * dir_y))
-                al_ij = max(float(ua[0] * ub[0] + ua[1] * ub[1]) for ua in (uli, uri) for ub in (ulj, urj))
-                has_mid = (np.hypot(ulm[0], ulm[1]) > 1e-3) and (np.hypot(urm[0], urm[1]) > 1e-3)
-                spread_mid = float(1.0 - (ulm[0] * urm[0] + ulm[1] * urm[1])) if has_mid else 0.0
+                j_mean = np.zeros(s1 - s0, dtype=np.float32)
+                j_max = np.zeros(s1 - s0, dtype=np.float32)
+            if tan_i8 is not None and H_i > 0 and W_i > 0:
+                def _batch_tan(px: np.ndarray, py: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+                    xi_t = np.clip(np.rint(px).astype(np.int32), 0, max_x)
+                    yi_t = np.clip(np.rint(py).astype(np.int32), 0, max_y)
+                    v = tan_i8[:, yi_t, xi_t].astype(np.float64) * tan_scale  # (4, chunk)
+                    ul, ur = v[0:2], v[2:4]
+                    nl = np.hypot(ul[0], ul[1])
+                    nr = np.hypot(ur[0], ur[1])
+                    ul_n = np.where(nl[None, :] > 1e-3, ul / np.where(nl[None, :] > 1e-3, nl[None, :], 1.0), 0.0)
+                    ur_n = np.where(nr[None, :] > 1e-3, ur / np.where(nr[None, :] > 1e-3, nr[None, :], 1.0), 0.0)
+                    return ul_n.T, ur_n.T  # (chunk, 2)
+
+                uli, uri = _batch_tan(xi_b, yi_b)
+                ulj, urj = _batch_tan(xj_t, yj_t)
+                ulm, urm = _batch_tan(0.5 * (xi_b + xj_t), 0.5 * (yi_b + yj_t))
+                al_out = np.where(
+                    valid_cd,
+                    np.maximum(uli[:, 0] * ux + uli[:, 1] * uy, uri[:, 0] * ux + uri[:, 1] * uy),
+                    0.0,
+                )
+                al_in = np.where(
+                    valid_cd,
+                    np.maximum(ulj[:, 0] * ux + ulj[:, 1] * uy, urj[:, 0] * ux + urj[:, 1] * uy),
+                    0.0,
+                )
+                al_ij = np.where(
+                    valid_cd,
+                    np.maximum(
+                        np.maximum(uli[:, 0] * ulj[:, 0] + uli[:, 1] * ulj[:, 1], uli[:, 0] * urj[:, 0] + uli[:, 1] * urj[:, 1]),
+                        np.maximum(uri[:, 0] * ulj[:, 0] + uri[:, 1] * ulj[:, 1], uri[:, 0] * urj[:, 0] + uri[:, 1] * urj[:, 1]),
+                    ),
+                    0.0,
+                )
+                has_mid = valid_cd & (np.hypot(ulm[:, 0], ulm[:, 1]) > 1e-3) & (np.hypot(urm[:, 0], urm[:, 1]) > 1e-3)
+                spread_mid = np.where(has_mid, 1.0 - (ulm[:, 0] * urm[:, 0] + ulm[:, 1] * urm[:, 1]), 0.0)
             else:
-                al_out, al_in, al_ij, spread_mid = 0.0, 0.0, 0.0, 0.0
-            X[e_idx, n_base:] = (
-                j_mean,
-                j_max,
-                float(np.clip(al_out, -1.0, 1.0)),
-                float(np.clip(al_in, -1.0, 1.0)),
-                float(np.clip(al_ij, -1.0, 1.0)),
-                spread_mid,
-            )
+                al_out = np.zeros(s1 - s0, dtype=np.float64)
+                al_in = np.zeros(s1 - s0, dtype=np.float64)
+                al_ij = np.zeros(s1 - s0, dtype=np.float64)
+                spread_mid = np.zeros(s1 - s0, dtype=np.float64)
+
+            Xp = X[s0:s1, n_base:]
+            Xp[:, 0] = j_mean
+            Xp[:, 1] = j_max
+            Xp[:, 2] = np.clip(al_out, -1.0, 1.0).astype(np.float32)
+            Xp[:, 3] = np.clip(al_in, -1.0, 1.0).astype(np.float32)
+            Xp[:, 4] = np.clip(al_ij, -1.0, 1.0).astype(np.float32)
+            Xp[:, 5] = spread_mid.astype(np.float32)
 
     return cand_edges, X
 
@@ -964,21 +1056,42 @@ def label_candidate_edges_gt(
     n_arcs = len(arcs)
     topo_rank = graph["topo_rank"]
 
-    gt_trees = []
+    gt_info: list[tuple[float, float, float, float, cKDTree]] = []
+    q_bound = float(TAU) + 1e-6
     for arrays in gt_parsed:
         pts_g, _ = _sample_curve(arrays)
         if len(pts_g) >= 2:
-            gt_trees.append(cKDTree(pts_g, balanced_tree=False, compact_nodes=False))
-    n_gt = len(gt_trees)
+            gx0 = float(pts_g[:, 0].min()) - q_bound
+            gx1 = float(pts_g[:, 0].max()) + q_bound
+            gy0 = float(pts_g[:, 1].min()) - q_bound
+            gy1 = float(pts_g[:, 1].max()) + q_bound
+            gt_info.append((gx0, gx1, gy0, gy1, cKDTree(pts_g, balanced_tree=False, compact_nodes=False)))
+    n_gt = len(gt_info)
     if n_gt == 0:
         return np.zeros(n_e, dtype=np.int32)
 
     arc_sampled = [_sample_curve([a["pts"]])[0] for a in arcs]
+    arc_lens = np.array([len(p) for p in arc_sampled], dtype=np.int64)
+    ax0 = np.array([float(p[:, 0].min()) if len(p) else 0.0 for p in arc_sampled], dtype=np.float64)
+    ax1 = np.array([float(p[:, 0].max()) if len(p) else -1.0 for p in arc_sampled], dtype=np.float64)
+    ay0 = np.array([float(p[:, 1].min()) if len(p) else 0.0 for p in arc_sampled], dtype=np.float64)
+    ay1 = np.array([float(p[:, 1].max()) if len(p) else -1.0 for p in arc_sampled], dtype=np.float64)
+
     cov_mat = np.zeros((n_arcs, n_gt), dtype=np.float32)
-    for g_idx, gt_tree in enumerate(gt_trees):
-        for a_idx, pts_a in enumerate(arc_sampled):
-            dists, _ = gt_tree.query(pts_a, distance_upper_bound=TAU + 1e-6)
-            cov_mat[a_idx, g_idx] = float(np.isfinite(dists).mean())
+    for g_idx, (gx0, gx1, gy0, gy1, gt_tree) in enumerate(gt_info):
+        cand_arcs = np.flatnonzero((arc_lens > 0) & (ax1 >= gx0) & (ax0 <= gx1) & (ay1 >= gy0) & (ay0 <= gy1))
+        if len(cand_arcs) == 0:
+            continue
+        sub_pts = np.vstack([arc_sampled[idx] for idx in cand_arcs])
+        sub_lens = arc_lens[cand_arcs]
+        sub_offs = np.empty(len(sub_lens), dtype=np.int64)
+        sub_offs[0] = 0
+        if len(sub_lens) > 1:
+            np.cumsum(sub_lens[:-1], out=sub_offs[1:])
+        dists, _ = gt_tree.query(sub_pts, distance_upper_bound=q_bound)
+        hits = np.isfinite(dists).astype(np.int32)
+        hit_counts = np.add.reduceat(hits, sub_offs)
+        cov_mat[cand_arcs, g_idx] = hit_counts.astype(np.float32) / sub_lens.astype(np.float32)
 
     covered = cov_mat >= float(cov_thr)
     gt_ranks: list[list[int]] = []

@@ -374,6 +374,28 @@ def _tune_ranker_oof_plus(
     return ranker, best_cfg, best_pq, best_pw_map
 
 
+def _write_heartbeat(
+    out_p: Path,
+    stage: str,
+    done: int,
+    total: int,
+    t_global: float,
+    extra: dict[str, Any] | None = None,
+) -> None:
+    payload: dict[str, Any] = {
+        "stage": str(stage),
+        "done": int(done),
+        "total": int(total),
+        "elapsed_min": round((time.time() - t_global) / 60.0, 2),
+        "updated_unix": round(time.time(), 1),
+    }
+    if extra:
+        payload.update(extra)
+    tmp_p = out_p / ".progress_heartbeat.tmp"
+    tmp_p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    tmp_p.replace(out_p / "progress_heartbeat.json")
+
+
 def _run_ext_gpu_pipeline(
     rows: list[tuple[str, str, str, str]],
     devices: list[str],
@@ -393,6 +415,7 @@ def _run_ext_gpu_pipeline(
     t_global_start: float | None = None,
     checkpoint_cb: Any = None,
     checkpoint_every: int = 50,
+    heartbeat_cb: Any = None,
 ) -> list[Any]:
     t_start = time.time()
     os.makedirs(tmp_prob_dir, exist_ok=True)
@@ -440,6 +463,11 @@ def _run_ext_gpu_pipeline(
                 sem.release()
                 if c_done <= 3 or c_done % log_every == 0 or c_done == len(rows):
                     print(f"  [{label}] {c_done}/{len(rows)} wells ({(time.time() - t_start) / 60:.1f} min)", flush=True)
+                    if heartbeat_cb is not None:
+                        try:
+                            heartbeat_cb(c_done, len(rows))
+                        except Exception:
+                            pass
                 if snap is not None:
                     try:
                         checkpoint_cb(snap)
@@ -694,255 +722,327 @@ def run_phase4b_plus_ablation(
     else:
         dev280 = dev280.head(int(b12_limit)).reset_index(drop=True)
 
-    b11_rows = sort_rows_lpt([(str(r.id), os.path.join(b11_imgs, f"{r.id}.tif"), r.curves, r.zone) for r in b11_sub.itertuples(index=False)])
-    print(f"Phase 4b+ Step 1/4: Extended 7-map inference on b11 (n={len(b11_rows)}) across {devices}...", flush=True)
-    b11_items = _run_ext_gpu_pipeline(
-        b11_rows, devices, v1_nets, v2_nets, tmp_prob_str,
-        n_cpu=cpu_workers, inflight_lim=max_inflight, batch_sz=tile_batch,
-        worker_fn=_b11_ext_extract_worker, worker_extra_args=(b11_cache_dir,),
-        log_every=25, label="b11_ext",
-    )
+    ckpt_b11_pkl = out_p / "_ckpt_b11_step2_3.pkl"
+    ckpt_dev280_pkl = out_p / "_ckpt_dev280_results.pkl"
+    resumed_b11 = None
+    if ckpt_b11_pkl.is_file():
+        try:
+            with open(ckpt_b11_pkl, "rb") as f:
+                cand_ckpt = pickle.load(f)
+            if (
+                int(cand_ckpt.get("n_b11_limit", -1)) == int(n_b11_limit)
+                and cand_ckpt.get("v1_sha") == v1_sha
+                and cand_ckpt.get("v2_sha") == v2_sha
+            ):
+                resumed_b11 = cand_ckpt
+                print(
+                    f"Resuming Phase 4b+ from b11 checkpoint ({ckpt_b11_pkl.name}, n={cand_ckpt['n_b11_used']}); skipping Steps 1-3.",
+                    flush=True,
+                )
+        except Exception as exc:
+            print(f"WARN: ignoring corrupt b11 checkpoint {ckpt_b11_pkl.name}: {exc}", flush=True)
 
-    used_wids = {it["wid"] for it in b11_items}
-    b11_used_df = b11_sub[b11_sub["id"].astype(str).isin(used_wids)].reset_index(drop=True)
-    b11_wids = [str(w) for w in b11_used_df["id"]]
-
-    Xb_blocks = [it["X_edge_base"] for it in b11_items if len(it["X_edge_base"]) > 0]
-    Xp_blocks = [it["X_edge_plus"] for it in b11_items if len(it["X_edge_plus"]) > 0]
-    y_blocks = [it["y_edge"] for it in b11_items if len(it["y_edge"]) > 0]
-    g_blocks = [np.full(len(it["y_edge"]), it["wid"]) for it in b11_items if len(it["y_edge"]) > 0]
-    Xb_all = np.vstack(Xb_blocks).astype(np.float32) if Xb_blocks else np.zeros((0, len(EDGE_FEATURE_NAMES)), dtype=np.float32)
-    Xp_all = np.vstack(Xp_blocks).astype(np.float32) if Xp_blocks else np.zeros((0, len(EDGE_FEATURE_NAMES_PLUS)), dtype=np.float32)
-    y_all = np.concatenate(y_blocks) if y_blocks else np.zeros(0, dtype=np.int32)
-    g_all = np.concatenate(g_blocks) if g_blocks else np.zeros(0, dtype=object)
-
-    n_splits_b11 = min(5, max(2, len(np.unique(g_all)))) if len(g_all) > 0 else 2
-    linker_base = EdgeLinkerGBDT(seed=SEED)
-    oof_ep_base = linker_base.fit_oof(Xb_all, y_all, g_all, n_splits=n_splits_b11)
-    linker_base.set_single_thread_inference()
-
-    linker_plus = EdgeLinkerGBDT(seed=SEED)
-    oof_ep_plus = linker_plus.fit_oof(Xp_all, y_all, g_all, n_splits=n_splits_b11)
-    linker_plus.set_single_thread_inference()
-
-    auc_base_all = float(roc_auc_score(y_all, oof_ep_base)) if len(np.unique(y_all)) > 1 else 0.5
-    auc_plus_all = float(roc_auc_score(y_all, oof_ep_plus)) if len(np.unique(y_all)) > 1 else 0.5
-    cross_mask = (Xb_all[:, 0] > 0.5) | (Xb_all[:, 10] > 1.5) | (Xb_all[:, 11] > 1.5) if len(Xb_all) > 0 else np.zeros(0, dtype=bool)
-    if np.any(cross_mask) and len(np.unique(y_all[cross_mask])) > 1:
-        auc_base_cross = float(roc_auc_score(y_all[cross_mask], oof_ep_base[cross_mask]))
-        auc_plus_cross = float(roc_auc_score(y_all[cross_mask], oof_ep_plus[cross_mask]))
+    if resumed_b11 is not None:
+        n_b11_used = int(resumed_b11["n_b11_used"])
+        auc_base_all = float(resumed_b11["auc_base_all"])
+        auc_base_cross = float(resumed_b11["auc_base_cross"])
+        auc_plus_all = float(resumed_b11["auc_plus_all"])
+        auc_plus_cross = float(resumed_b11["auc_plus_cross"])
+        tau_base = float(resumed_b11["tau_base"])
+        tau_plus = float(resumed_b11["tau_plus"])
+        tau_o1 = float(resumed_b11["tau_o1"])
+        linker_base = resumed_b11["linker_base"]
+        linker_plus = resumed_b11["linker_plus"]
+        arms_trained = resumed_b11["arms_trained"]
+        b11_oof_table = resumed_b11["b11_oof_table"]
+        b11_deltas = resumed_b11["b11_deltas"]
+        b11_oracle_summary = resumed_b11["b11_oracle_summary"]
+        _write_heartbeat(out_p, "step3_resumed", n_b11_used, n_b11_used, t_global)
     else:
-        auc_base_cross, auc_plus_cross = auc_base_all, auc_plus_all
+        b11_rows = sort_rows_lpt([(str(r.id), os.path.join(b11_imgs, f"{r.id}.tif"), r.curves, r.zone) for r in b11_sub.itertuples(index=False)])
+        _write_heartbeat(out_p, "step1_b11_ext", 0, len(b11_rows), t_global)
+        print(f"Phase 4b+ Step 1/4: Extended 7-map inference on b11 (n={len(b11_rows)}) across {devices}...", flush=True)
+        b11_items = _run_ext_gpu_pipeline(
+            b11_rows, devices, v1_nets, v2_nets, tmp_prob_str,
+            n_cpu=cpu_workers, inflight_lim=max_inflight, batch_sz=tile_batch,
+            worker_fn=_b11_ext_extract_worker, worker_extra_args=(b11_cache_dir,),
+            log_every=25, label="b11_ext",
+            heartbeat_cb=lambda d, tot: _write_heartbeat(out_p, "step1_b11_ext", d, tot, t_global),
+        )
 
-    Xo1_blocks = [it["X_edge_o1"] for it in b11_items if it.get("X_edge_o1") is not None and len(it["X_edge_o1"]) > 0]
-    yo1_blocks = [it["y_edge_o1"] for it in b11_items if it.get("y_edge_o1") is not None and len(it["y_edge_o1"]) > 0]
-    go1_blocks = [np.full(len(it["y_edge_o1"]), it["wid"]) for it in b11_items if it.get("y_edge_o1") is not None and len(it["y_edge_o1"]) > 0]
-    Xo1_all = np.vstack(Xo1_blocks).astype(np.float32) if Xo1_blocks else np.zeros((0, len(EDGE_FEATURE_NAMES)), dtype=np.float32)
-    yo1_all = np.concatenate(yo1_blocks) if yo1_blocks else np.zeros(0, dtype=np.int32)
-    go1_all = np.concatenate(go1_blocks) if go1_blocks else np.zeros(0, dtype=object)
+        used_wids = {it["wid"] for it in b11_items}
+        b11_used_df = b11_sub[b11_sub["id"].astype(str).isin(used_wids)].reset_index(drop=True)
+        b11_wids = [str(w) for w in b11_used_df["id"]]
+        n_b11_used = len(b11_used_df)
 
-    linker_o1 = EdgeLinkerGBDT(seed=SEED)
-    oof_ep_o1 = linker_o1.fit_oof(Xo1_all, yo1_all, go1_all, n_splits=min(5, max(2, len(np.unique(go1_all)))) if len(go1_all) > 0 else 2)
-    linker_o1.set_single_thread_inference()
-    auc_o1_all = float(roc_auc_score(yo1_all, oof_ep_o1)) if len(np.unique(yo1_all)) > 1 else 0.5
+        Xb_blocks = [it["X_edge_base"] for it in b11_items if len(it["X_edge_base"]) > 0]
+        Xp_blocks = [it["X_edge_plus"] for it in b11_items if len(it["X_edge_plus"]) > 0]
+        y_blocks = [it["y_edge"] for it in b11_items if len(it["y_edge"]) > 0]
+        g_blocks = [np.full(len(it["y_edge"]), it["wid"]) for it in b11_items if len(it["y_edge"]) > 0]
+        Xb_all = np.vstack(Xb_blocks).astype(np.float32) if Xb_blocks else np.zeros((0, len(EDGE_FEATURE_NAMES)), dtype=np.float32)
+        Xp_all = np.vstack(Xp_blocks).astype(np.float32) if Xp_blocks else np.zeros((0, len(EDGE_FEATURE_NAMES_PLUS)), dtype=np.float32)
+        y_all = np.concatenate(y_blocks) if y_blocks else np.zeros(0, dtype=np.int32)
+        g_all = np.concatenate(g_blocks) if g_blocks else np.zeros(0, dtype=object)
 
-    print(
-        f"Step 2/4 EdgeLinker b11 OOF AUC: base={auc_base_all:.4f} (cross={auc_base_cross:.4f}) | "
-        f"v2_extra={auc_plus_all:.4f} (cross={auc_plus_cross:.4f}) | O1_gt_split={auc_o1_all:.4f}",
-        flush=True,
-    )
+        n_splits_b11 = min(5, max(2, len(np.unique(g_all)))) if len(g_all) > 0 else 2
+        linker_base = EdgeLinkerGBDT(seed=SEED)
+        oof_ep_base = linker_base.fit_oof(Xb_all, y_all, g_all, n_splits=n_splits_b11)
+        linker_base.set_single_thread_inference()
 
-    ep_b_map, ep_p_map, ep_o1_map = {}, {}, {}
-    b11_item_wids: list[str] = []
-    off = 0
-    off_o1 = 0
-    for it in b11_items:
-        wid_i = str(it["wid"])
-        b11_item_wids.append(wid_i)
-        m = len(it["y_edge"])
-        ep_b_map[wid_i] = oof_ep_base[off:off + m]
-        ep_p_map[wid_i] = oof_ep_plus[off:off + m]
-        off += m
-        mo1 = len(it["y_edge_o1"]) if it.get("y_edge_o1") is not None else 0
-        ep_o1_map[wid_i] = oof_ep_o1[off_o1:off_o1 + mo1]
-        off_o1 += mo1
+        linker_plus = EdgeLinkerGBDT(seed=SEED)
+        oof_ep_plus = linker_plus.fit_oof(Xp_all, y_all, g_all, n_splits=n_splits_b11)
+        linker_plus.set_single_thread_inference()
 
-    # Free edge feature matrices before tau sweep & Step 3 Ranker2R fitting to prevent OOM
-    del b11_items, Xb_blocks, Xp_blocks, y_blocks, g_blocks, Xb_all, Xp_all, y_all, g_all
-    del Xo1_blocks, yo1_blocks, go1_blocks, Xo1_all, yo1_all, go1_all, oof_ep_base, oof_ep_plus, oof_ep_o1
-    gc.collect()
-
-    def _sweep_tau(ep_map: dict[str, np.ndarray], tag: str, graph_key: str = "graph", edge_key: str = "cand_edges") -> float:
-        sweep_df = b11_used_df.head(min(48, len(b11_used_df))).copy()
-        best_te, best_pq = 0.45, -1.0
-        for tau_e in (0.35, 0.45, 0.55):
-            preds_sw = []
-            for w in sweep_df["id"].astype(str):
-                with open(os.path.join(b11_cache_dir, f"{w}.pkl"), "rb") as f:
-                    rec = pickle.load(f)
-                trs = solve_dag_mcf_tracks(rec[graph_key], rec[edge_key], ep_map[w], tau_edge=tau_e, enable_k2=True, backend="auto", min_track_len=80.0)
-                cs, _ = slice_and_pack_window_slots([t["poly"] for t in trs], eps_y=0.6, round_decimals=0) if trs else ([], 0)
-                preds_sw.append(_format_curves_json(cs))
-            sub_sw = pd.DataFrame({"id": sweep_df["id"], "curves": preds_sw})
-            det_sw = metric.score_per_well(sweep_df, sub_sw, "id", details=True, n_jobs=min(8, os.cpu_count() or 1))
-            pq_sw = float(np.mean([v[0] for v in det_sw.values() if v is not None])) if det_sw else 0.0
-            if pq_sw > best_pq:
-                best_pq, best_te = pq_sw, float(tau_e)
-        print(f"  [{tag}] tau_edge={best_te:.2f} (pq={best_pq:.4f})", flush=True)
-        return best_te
-
-    tau_base = _sweep_tau(ep_b_map, "base")
-    tau_plus = _sweep_tau(ep_p_map, "v2_extra")
-    tau_o1 = _sweep_tau(ep_o1_map, "O1_gt_split", graph_key="graph_o1", edge_key="cand_edges_o1")
-
-    print("Step 3/4: Building MCF k=2 & fitting 4-arm Ranker2R + O1/O2 Chimera Oracle sequentially...", flush=True)
-
-    def _collect_wr_pool(pool_mode: str, ep_map: dict[str, np.ndarray] | None, tau: float) -> list[dict[str, Any]]:
-        tasks = [
-            (wid_i, os.path.join(b11_cache_dir, f"{wid_i}.pkl"), pool_mode, ep_map[wid_i] if ep_map is not None else None, tau)
-            for wid_i in b11_item_wids
-        ]
-        wr_out: list[dict[str, Any]] = []
-        with mp.get_context("spawn").Pool(processes=min(2, max(1, cpu_workers)), maxtasksperchild=6) as pool:
-            for wr in pool.imap(_build_single_pool_wr_worker, tasks, chunksize=1):
-                wr_out.extend(wr)
-        return wr_out
-
-    arms_trained: dict[str, dict[str, Any]] = {arm: {} for arm in ARM_ORDER}
-    b11_oof_table: dict[str, dict[str, Any]] = {arm: {} for arm in ARM_ORDER}
-
-    # Pool 1: dual (shared by ARM_0/ARM_1 and ARM_2/ARM_3)
-    wr_dual = _collect_wr_pool("dual", None, 0.0)
-    rk_d0, cfg_d0, pq_d0, pw_d0 = _tune_ranker_oof_plus("ARM_0_base:dual", wr_dual, b11_used_df, b11_wids, metric, use_dup_clusters=False)
-    for arm_n in ("ARM_0_base", "ARM_1_v2_extra"):
-        arms_trained[arm_n]["dual"] = {"ranker": rk_d0, "cfg": cfg_d0}
-        b11_oof_table[arm_n]["dual"] = {"pq": pq_d0, "cfg": list(cfg_d0), "pw": pw_d0}
-    rk_d2, cfg_d2, pq_d2, pw_d2 = _tune_ranker_oof_plus("ARM_2_dup_clusters:dual", wr_dual, b11_used_df, b11_wids, metric, use_dup_clusters=True)
-    for arm_n in ("ARM_2_dup_clusters", "ARM_3_both"):
-        arms_trained[arm_n]["dual"] = {"ranker": rk_d2, "cfg": cfg_d2}
-        b11_oof_table[arm_n]["dual"] = {"pq": pq_d2, "cfg": list(cfg_d2), "pw": pw_d2}
-    del wr_dual
-    gc.collect()
-
-    # Pool 2: union_base + O3 chimera split oracle (must run before ARM_2 overwrites oof_r2)
-    wr_ub = _collect_wr_pool("union_base", ep_b_map, tau_base)
-    rk_u0, cfg_u0, pq_u0, pw_u0 = _tune_ranker_oof_plus("ARM_0_base:union", wr_ub, b11_used_df, b11_wids, metric, use_dup_clusters=False)
-    arms_trained["ARM_0_base"]["union"] = {"ranker": rk_u0, "cfg": cfg_u0}
-    b11_oof_table["ARM_0_base"]["union"] = {"pq": pq_u0, "cfg": list(cfg_u0), "pw": pw_u0}
-
-    base_u_preds = _pack_oof_rank2_predictions(
-        wr_ub, tau_first=float(cfg_u0[0]), tau_win=float(cfg_u0[1]), alpha_pq=float(cfg_u0[2]), target_wids=b11_wids
-    )
-    pw_o3: dict[str, float] = {}
-    o3_chimeras_split = 0
-    for r in b11_used_df.itertuples(index=False):
-        wid_r = str(r.id)
-        o3_res = compute_window_chimera_split_oracle(r.curves, base_u_preds.get(wid_r, "[]"), r.zone)
-        o3_chimeras_split += int(o3_res["n_chimeras_split"])
-        if o3_res["well_pq_oracle"] is not None:
-            pw_o3[wid_r] = float(o3_res["well_pq_oracle"])
-    pq_o3 = float(np.mean(list(pw_o3.values()))) if pw_o3 else 0.0
-
-    rk_u2, cfg_u2, pq_u2, pw_u2 = _tune_ranker_oof_plus("ARM_2_dup_clusters:union", wr_ub, b11_used_df, b11_wids, metric, use_dup_clusters=True)
-    arms_trained["ARM_2_dup_clusters"]["union"] = {"ranker": rk_u2, "cfg": cfg_u2}
-    b11_oof_table["ARM_2_dup_clusters"]["union"] = {"pq": pq_u2, "cfg": list(cfg_u2), "pw": pw_u2}
-    del wr_ub, base_u_preds
-    gc.collect()
-
-    # Pool 3: union_plus
-    wr_up = _collect_wr_pool("union_plus", ep_p_map, tau_plus)
-    rk_u1, cfg_u1, pq_u1, pw_u1 = _tune_ranker_oof_plus("ARM_1_v2_extra:union", wr_up, b11_used_df, b11_wids, metric, use_dup_clusters=False)
-    arms_trained["ARM_1_v2_extra"]["union"] = {"ranker": rk_u1, "cfg": cfg_u1}
-    b11_oof_table["ARM_1_v2_extra"]["union"] = {"pq": pq_u1, "cfg": list(cfg_u1), "pw": pw_u1}
-    rk_u3, cfg_u3, pq_u3, pw_u3 = _tune_ranker_oof_plus("ARM_3_both:union", wr_up, b11_used_df, b11_wids, metric, use_dup_clusters=True)
-    arms_trained["ARM_3_both"]["union"] = {"ranker": rk_u3, "cfg": cfg_u3}
-    b11_oof_table["ARM_3_both"]["union"] = {"pq": pq_u3, "cfg": list(cfg_u3), "pw": pw_u3}
-    del wr_up
-    gc.collect()
-
-    # Pool 4 & 5: O1 and O2 Chimera Oracles
-    wr_o1 = _collect_wr_pool("union_o1", ep_o1_map, tau_o1)
-    _, _, pq_o1, pw_o1 = _tune_ranker_oof_plus("O1_gt_run_split", wr_o1, b11_used_df, b11_wids, metric, use_dup_clusters=False)
-    del wr_o1
-    gc.collect()
-
-    wr_o2 = _collect_wr_pool("union_o2", None, 0.50)
-    _, _, pq_o2, pw_o2 = _tune_ranker_oof_plus("O2_gt_run_split_gt_edges", wr_o2, b11_used_df, b11_wids, metric, use_dup_clusters=False)
-    del wr_o2, ep_b_map, ep_p_map, ep_o1_map
-    shutil.rmtree(b11_cache_dir, ignore_errors=True)
-    gc.collect()
-
-    ref_base_u_pw = b11_oof_table["ARM_0_base"]["union"]["pw"]
-    o1_boot = _paired_bootstrap(ref_base_u_pw, pw_o1, b11_wids, seed=SEED)
-    o2_boot = _paired_bootstrap(ref_base_u_pw, pw_o2, b11_wids, seed=SEED)
-    o3_boot = _paired_bootstrap(ref_base_u_pw, pw_o3, b11_wids, seed=SEED)
-    b11_oracle_summary: dict[str, Any] = {
-        "ARM_0_base_union": {"pq": float(b11_oof_table["ARM_0_base"]["union"]["pq"])},
-        "O1_gt_run_split": {"tag": "[oracle]", "pq": float(pq_o1), "delta": float(o1_boot["delta"]), "se": float(o1_boot["se"]), "p": float(o1_boot["p"]), "ci": o1_boot["ci"], "edge_auc": auc_o1_all},
-        "O2_gt_run_split_gt_edges": {"tag": "[oracle]", "pq": float(pq_o2), "delta": float(o2_boot["delta"]), "se": float(o2_boot["se"]), "p": float(o2_boot["p"]), "ci": o2_boot["ci"]},
-        "O3_window_chimera_split": {"tag": "[oracle]", "pq": float(pq_o3), "delta": float(o3_boot["delta"]), "se": float(o3_boot["se"]), "p": float(o3_boot["p"]), "ci": o3_boot["ci"], "n_chimeras_split": int(o3_chimeras_split)},
-        "v3b_oracle_gate": {
-            "threshold": 0.015,
-            "deciding_oracle": "O1_gt_run_split",
-            "o1_delta": float(o1_boot["delta"]),
-            "o1_se": float(o1_boot["se"]),
-            "o1_ci": o1_boot["ci"],
-            "o2_delta": float(o2_boot["delta"]),
-            "o3_delta": float(o3_boot["delta"]),
-            "o1_pass": bool(o1_boot["delta"] >= 0.015),
-            "o2_pass": bool(o2_boot["delta"] >= 0.015),
-            "v3b_pilot_recommended": bool(o1_boot["delta"] >= 0.015),
-        },
-    }
-
-    gc.collect()
-
-    b11_deltas: dict[str, dict[str, Any]] = {}
-    for pool_nm in POOL_NAMES:
-        ref_pw = b11_oof_table["ARM_0_base"][pool_nm]["pw"]
-        b11_deltas[pool_nm] = {}
-        for arm_name in ARM_ORDER[1:]:
-            b11_deltas[pool_nm][arm_name] = _paired_bootstrap(ref_pw, b11_oof_table[arm_name][pool_nm]["pw"], b11_wids, seed=SEED)
-
-    # Incremental disk checkpoint right after b11 OOF & O1..O3 oracle (never lose if Step 4 times out)
-    b11_ckpt = {
-        "n_b11_train": len(b11_used_df),
-        "edge_oof_auc": {
-            "base_all": auc_base_all,
-            "base_cross": auc_base_cross,
-            "plus_all": auc_plus_all,
-            "plus_cross": auc_plus_cross,
-        },
-        "tau_edge": {"base": tau_base, "plus": tau_plus, "o1": tau_o1},
-        "b11_oof": {
-            arm: {p: {"pq": b11_oof_table[arm][p]["pq"], "cfg": b11_oof_table[arm][p]["cfg"]} for p in POOL_NAMES}
-            for arm in ARM_ORDER
-        },
-        "b11_deltas_vs_base": b11_deltas,
-        "b11_chimera_oracle": b11_oracle_summary,
-        "elapsed_min": round((time.time() - t_global) / 60.0, 2),
-    }
-    (out_p / "b11_stage_checkpoint.json").write_text(json.dumps(b11_ckpt, indent=2) + "\n", encoding="utf-8")
-    b11_txt_lines = [
-        f"=== B11 CHECKPOINT (n={len(b11_used_df)}, elapsed={b11_ckpt['elapsed_min']:.1f} min) ===",
-        format_claude_diagnostics_report(b11_oracle_summary, {}),
-        "--- b11 OOF ARM_0..3 (paired vs ARM_0_base) ---",
-    ]
-    for arm_name in ARM_ORDER:
-        d_pq = b11_oof_table[arm_name]["dual"]["pq"]
-        u_pq = b11_oof_table[arm_name]["union"]["pq"]
-        if arm_name == "ARM_0_base":
-            b11_txt_lines.append(f"  {arm_name:20s} | dual={d_pq:.4f} | union={u_pq:.4f}")
+        auc_base_all = float(roc_auc_score(y_all, oof_ep_base)) if len(np.unique(y_all)) > 1 else 0.5
+        auc_plus_all = float(roc_auc_score(y_all, oof_ep_plus)) if len(np.unique(y_all)) > 1 else 0.5
+        cross_mask = (Xb_all[:, 0] > 0.5) | (Xb_all[:, 10] > 1.5) | (Xb_all[:, 11] > 1.5) if len(Xb_all) > 0 else np.zeros(0, dtype=bool)
+        if np.any(cross_mask) and len(np.unique(y_all[cross_mask])) > 1:
+            auc_base_cross = float(roc_auc_score(y_all[cross_mask], oof_ep_base[cross_mask]))
+            auc_plus_cross = float(roc_auc_score(y_all[cross_mask], oof_ep_plus[cross_mask]))
         else:
-            dd = b11_deltas["dual"][arm_name]
-            ud = b11_deltas["union"][arm_name]
-            b11_txt_lines.append(
-                f"  {arm_name:20s} | dual={d_pq:.4f} ({dd['delta']:+.4f}, SE={dd['se']:.4f}, P={dd['p']:.4f}) | "
-                f"union={u_pq:.4f} ({ud['delta']:+.4f}, SE={ud['se']:.4f}, P={ud['p']:.4f})"
+            auc_base_cross, auc_plus_cross = auc_base_all, auc_plus_all
+
+        Xo1_blocks = [it["X_edge_o1"] for it in b11_items if it.get("X_edge_o1") is not None and len(it["X_edge_o1"]) > 0]
+        yo1_blocks = [it["y_edge_o1"] for it in b11_items if it.get("y_edge_o1") is not None and len(it["y_edge_o1"]) > 0]
+        go1_blocks = [np.full(len(it["y_edge_o1"]), it["wid"]) for it in b11_items if it.get("y_edge_o1") is not None and len(it["y_edge_o1"]) > 0]
+        Xo1_all = np.vstack(Xo1_blocks).astype(np.float32) if Xo1_blocks else np.zeros((0, len(EDGE_FEATURE_NAMES)), dtype=np.float32)
+        yo1_all = np.concatenate(yo1_blocks) if yo1_blocks else np.zeros(0, dtype=np.int32)
+        go1_all = np.concatenate(go1_blocks) if go1_blocks else np.zeros(0, dtype=object)
+
+        linker_o1 = EdgeLinkerGBDT(seed=SEED)
+        oof_ep_o1 = linker_o1.fit_oof(Xo1_all, yo1_all, go1_all, n_splits=min(5, max(2, len(np.unique(go1_all)))) if len(go1_all) > 0 else 2)
+        linker_o1.set_single_thread_inference()
+        auc_o1_all = float(roc_auc_score(yo1_all, oof_ep_o1)) if len(np.unique(yo1_all)) > 1 else 0.5
+
+        print(
+            f"Step 2/4 EdgeLinker b11 OOF AUC: base={auc_base_all:.4f} (cross={auc_base_cross:.4f}) | "
+            f"v2_extra={auc_plus_all:.4f} (cross={auc_plus_cross:.4f}) | O1_gt_split={auc_o1_all:.4f}",
+            flush=True,
+        )
+        _write_heartbeat(out_p, "step2_edge_linker_done", 1, 1, t_global, {"auc_base": round(auc_base_all, 4), "auc_plus": round(auc_plus_all, 4)})
+
+        ep_b_map, ep_p_map, ep_o1_map = {}, {}, {}
+        b11_item_wids: list[str] = []
+        off = 0
+        off_o1 = 0
+        for it in b11_items:
+            wid_i = str(it["wid"])
+            b11_item_wids.append(wid_i)
+            m = len(it["y_edge"])
+            ep_b_map[wid_i] = oof_ep_base[off:off + m]
+            ep_p_map[wid_i] = oof_ep_plus[off:off + m]
+            off += m
+            mo1 = len(it["y_edge_o1"]) if it.get("y_edge_o1") is not None else 0
+            ep_o1_map[wid_i] = oof_ep_o1[off_o1:off_o1 + mo1]
+            off_o1 += mo1
+
+        # Free edge feature matrices before tau sweep & Step 3 Ranker2R fitting to prevent OOM
+        del b11_items, Xb_blocks, Xp_blocks, y_blocks, g_blocks, Xb_all, Xp_all, y_all, g_all
+        del Xo1_blocks, yo1_blocks, go1_blocks, Xo1_all, yo1_all, go1_all, oof_ep_base, oof_ep_plus, oof_ep_o1
+        gc.collect()
+
+        def _sweep_tau(ep_map: dict[str, np.ndarray], tag: str, graph_key: str = "graph", edge_key: str = "cand_edges") -> float:
+            sweep_df = b11_used_df.head(min(48, len(b11_used_df))).copy()
+            best_te, best_pq = 0.45, -1.0
+            for tau_e in (0.35, 0.45, 0.55):
+                preds_sw = []
+                for w in sweep_df["id"].astype(str):
+                    with open(os.path.join(b11_cache_dir, f"{w}.pkl"), "rb") as f:
+                        rec = pickle.load(f)
+                    trs = solve_dag_mcf_tracks(rec[graph_key], rec[edge_key], ep_map[w], tau_edge=tau_e, enable_k2=True, backend="auto", min_track_len=80.0)
+                    cs, _ = slice_and_pack_window_slots([t["poly"] for t in trs], eps_y=0.6, round_decimals=0) if trs else ([], 0)
+                    preds_sw.append(_format_curves_json(cs))
+                sub_sw = pd.DataFrame({"id": sweep_df["id"], "curves": preds_sw})
+                det_sw = metric.score_per_well(sweep_df, sub_sw, "id", details=True, n_jobs=min(8, os.cpu_count() or 1))
+                pq_sw = float(np.mean([v[0] for v in det_sw.values() if v is not None])) if det_sw else 0.0
+                if pq_sw > best_pq:
+                    best_pq, best_te = pq_sw, float(tau_e)
+            print(f"  [{tag}] tau_edge={best_te:.2f} (pq={best_pq:.4f})", flush=True)
+            return best_te
+
+        tau_base = _sweep_tau(ep_b_map, "base")
+        tau_plus = _sweep_tau(ep_p_map, "v2_extra")
+        tau_o1 = _sweep_tau(ep_o1_map, "O1_gt_split", graph_key="graph_o1", edge_key="cand_edges_o1")
+
+        print("Step 3/4: Building MCF k=2 & fitting 4-arm Ranker2R + O1/O2 Chimera Oracle sequentially...", flush=True)
+
+        def _collect_wr_pool(pool_mode: str, ep_map: dict[str, np.ndarray] | None, tau: float) -> list[dict[str, Any]]:
+            tasks = [
+                (wid_i, os.path.join(b11_cache_dir, f"{wid_i}.pkl"), pool_mode, ep_map[wid_i] if ep_map is not None else None, tau)
+                for wid_i in b11_item_wids
+            ]
+            wr_out: list[dict[str, Any]] = []
+            with mp.get_context("spawn").Pool(processes=min(2, max(1, cpu_workers)), maxtasksperchild=6) as pool:
+                for wr in pool.imap(_build_single_pool_wr_worker, tasks, chunksize=1):
+                    wr_out.extend(wr)
+            return wr_out
+
+        arms_trained: dict[str, dict[str, Any]] = {arm: {} for arm in ARM_ORDER}
+        b11_oof_table: dict[str, dict[str, Any]] = {arm: {} for arm in ARM_ORDER}
+
+        # Pool 1: dual (shared by ARM_0/ARM_1 and ARM_2/ARM_3)
+        wr_dual = _collect_wr_pool("dual", None, 0.0)
+        rk_d0, cfg_d0, pq_d0, pw_d0 = _tune_ranker_oof_plus("ARM_0_base:dual", wr_dual, b11_used_df, b11_wids, metric, use_dup_clusters=False)
+        for arm_n in ("ARM_0_base", "ARM_1_v2_extra"):
+            arms_trained[arm_n]["dual"] = {"ranker": rk_d0, "cfg": cfg_d0}
+            b11_oof_table[arm_n]["dual"] = {"pq": pq_d0, "cfg": list(cfg_d0), "pw": pw_d0}
+        rk_d2, cfg_d2, pq_d2, pw_d2 = _tune_ranker_oof_plus("ARM_2_dup_clusters:dual", wr_dual, b11_used_df, b11_wids, metric, use_dup_clusters=True)
+        for arm_n in ("ARM_2_dup_clusters", "ARM_3_both"):
+            arms_trained[arm_n]["dual"] = {"ranker": rk_d2, "cfg": cfg_d2}
+            b11_oof_table[arm_n]["dual"] = {"pq": pq_d2, "cfg": list(cfg_d2), "pw": pw_d2}
+        del wr_dual
+        gc.collect()
+        _write_heartbeat(out_p, "step3_pool_dual_done", 1, 4, t_global)
+
+        # Pool 2: union_base + O3 chimera split oracle (must run before ARM_2 overwrites oof_r2)
+        wr_ub = _collect_wr_pool("union_base", ep_b_map, tau_base)
+        rk_u0, cfg_u0, pq_u0, pw_u0 = _tune_ranker_oof_plus("ARM_0_base:union", wr_ub, b11_used_df, b11_wids, metric, use_dup_clusters=False)
+        arms_trained["ARM_0_base"]["union"] = {"ranker": rk_u0, "cfg": cfg_u0}
+        b11_oof_table["ARM_0_base"]["union"] = {"pq": pq_u0, "cfg": list(cfg_u0), "pw": pw_u0}
+
+        base_u_preds = _pack_oof_rank2_predictions(
+            wr_ub, tau_first=float(cfg_u0[0]), tau_win=float(cfg_u0[1]), alpha_pq=float(cfg_u0[2]), target_wids=b11_wids
+        )
+        pw_o3: dict[str, float] = {}
+        o3_chimeras_split = 0
+        for r in b11_used_df.itertuples(index=False):
+            wid_r = str(r.id)
+            o3_res = compute_window_chimera_split_oracle(r.curves, base_u_preds.get(wid_r, "[]"), r.zone)
+            o3_chimeras_split += int(o3_res["n_chimeras_split"])
+            if o3_res["well_pq_oracle"] is not None:
+                pw_o3[wid_r] = float(o3_res["well_pq_oracle"])
+        pq_o3 = float(np.mean(list(pw_o3.values()))) if pw_o3 else 0.0
+
+        rk_u2, cfg_u2, pq_u2, pw_u2 = _tune_ranker_oof_plus("ARM_2_dup_clusters:union", wr_ub, b11_used_df, b11_wids, metric, use_dup_clusters=True)
+        arms_trained["ARM_2_dup_clusters"]["union"] = {"ranker": rk_u2, "cfg": cfg_u2}
+        b11_oof_table["ARM_2_dup_clusters"]["union"] = {"pq": pq_u2, "cfg": list(cfg_u2), "pw": pw_u2}
+        del wr_ub, base_u_preds
+        gc.collect()
+        _write_heartbeat(out_p, "step3_pool_union_base_done", 2, 4, t_global)
+
+        # Pool 3: union_plus
+        wr_up = _collect_wr_pool("union_plus", ep_p_map, tau_plus)
+        rk_u1, cfg_u1, pq_u1, pw_u1 = _tune_ranker_oof_plus("ARM_1_v2_extra:union", wr_up, b11_used_df, b11_wids, metric, use_dup_clusters=False)
+        arms_trained["ARM_1_v2_extra"]["union"] = {"ranker": rk_u1, "cfg": cfg_u1}
+        b11_oof_table["ARM_1_v2_extra"]["union"] = {"pq": pq_u1, "cfg": list(cfg_u1), "pw": pw_u1}
+        rk_u3, cfg_u3, pq_u3, pw_u3 = _tune_ranker_oof_plus("ARM_3_both:union", wr_up, b11_used_df, b11_wids, metric, use_dup_clusters=True)
+        arms_trained["ARM_3_both"]["union"] = {"ranker": rk_u3, "cfg": cfg_u3}
+        b11_oof_table["ARM_3_both"]["union"] = {"pq": pq_u3, "cfg": list(cfg_u3), "pw": pw_u3}
+        del wr_up
+        gc.collect()
+        _write_heartbeat(out_p, "step3_pool_union_plus_done", 3, 4, t_global)
+
+        # Pool 4 & 5: O1 and O2 Chimera Oracles
+        wr_o1 = _collect_wr_pool("union_o1", ep_o1_map, tau_o1)
+        _, _, pq_o1, pw_o1 = _tune_ranker_oof_plus("O1_gt_run_split", wr_o1, b11_used_df, b11_wids, metric, use_dup_clusters=False)
+        del wr_o1
+        gc.collect()
+
+        wr_o2 = _collect_wr_pool("union_o2", None, 0.50)
+        _, _, pq_o2, pw_o2 = _tune_ranker_oof_plus("O2_gt_run_split_gt_edges", wr_o2, b11_used_df, b11_wids, metric, use_dup_clusters=False)
+        del wr_o2, ep_b_map, ep_p_map, ep_o1_map
+        shutil.rmtree(b11_cache_dir, ignore_errors=True)
+        gc.collect()
+        _write_heartbeat(out_p, "step3_oracles_done", 4, 4, t_global)
+
+        ref_base_u_pw = b11_oof_table["ARM_0_base"]["union"]["pw"]
+        o1_boot = _paired_bootstrap(ref_base_u_pw, pw_o1, b11_wids, seed=SEED)
+        o2_boot = _paired_bootstrap(ref_base_u_pw, pw_o2, b11_wids, seed=SEED)
+        o3_boot = _paired_bootstrap(ref_base_u_pw, pw_o3, b11_wids, seed=SEED)
+        b11_oracle_summary: dict[str, Any] = {
+            "ARM_0_base_union": {"pq": float(b11_oof_table["ARM_0_base"]["union"]["pq"])},
+            "O1_gt_run_split": {"tag": "[oracle]", "pq": float(pq_o1), "delta": float(o1_boot["delta"]), "se": float(o1_boot["se"]), "p": float(o1_boot["p"]), "ci": o1_boot["ci"], "edge_auc": auc_o1_all},
+            "O2_gt_run_split_gt_edges": {"tag": "[oracle]", "pq": float(pq_o2), "delta": float(o2_boot["delta"]), "se": float(o2_boot["se"]), "p": float(o2_boot["p"]), "ci": o2_boot["ci"]},
+            "O3_window_chimera_split": {"tag": "[oracle]", "pq": float(pq_o3), "delta": float(o3_boot["delta"]), "se": float(o3_boot["se"]), "p": float(o3_boot["p"]), "ci": o3_boot["ci"], "n_chimeras_split": int(o3_chimeras_split)},
+            "v3b_oracle_gate": {
+                "threshold": 0.015,
+                "deciding_oracle": "O1_gt_run_split",
+                "o1_delta": float(o1_boot["delta"]),
+                "o1_se": float(o1_boot["se"]),
+                "o1_ci": o1_boot["ci"],
+                "o2_delta": float(o2_boot["delta"]),
+                "o3_delta": float(o3_boot["delta"]),
+                "o1_pass": bool(o1_boot["delta"] >= 0.015),
+                "o2_pass": bool(o2_boot["delta"] >= 0.015),
+                "v3b_pilot_recommended": bool(o1_boot["delta"] >= 0.015),
+            },
+        }
+
+        gc.collect()
+
+        b11_deltas: dict[str, dict[str, Any]] = {}
+        for pool_nm in POOL_NAMES:
+            ref_pw = b11_oof_table["ARM_0_base"][pool_nm]["pw"]
+            b11_deltas[pool_nm] = {}
+            for arm_name in ARM_ORDER[1:]:
+                b11_deltas[pool_nm][arm_name] = _paired_bootstrap(ref_pw, b11_oof_table[arm_name][pool_nm]["pw"], b11_wids, seed=SEED)
+
+        # Incremental disk checkpoint right after b11 OOF & O1..O3 oracle (never lose if Step 4 times out)
+        b11_ckpt = {
+            "n_b11_train": n_b11_used,
+            "edge_oof_auc": {
+                "base_all": auc_base_all,
+                "base_cross": auc_base_cross,
+                "plus_all": auc_plus_all,
+                "plus_cross": auc_plus_cross,
+            },
+            "tau_edge": {"base": tau_base, "plus": tau_plus, "o1": tau_o1},
+            "b11_oof": {
+                arm: {p: {"pq": b11_oof_table[arm][p]["pq"], "cfg": b11_oof_table[arm][p]["cfg"]} for p in POOL_NAMES}
+                for arm in ARM_ORDER
+            },
+            "b11_deltas_vs_base": b11_deltas,
+            "b11_chimera_oracle": b11_oracle_summary,
+            "elapsed_min": round((time.time() - t_global) / 60.0, 2),
+        }
+        (out_p / "b11_stage_checkpoint.json").write_text(json.dumps(b11_ckpt, indent=2) + "\n", encoding="utf-8")
+        b11_txt_lines = [
+            f"=== B11 CHECKPOINT (n={n_b11_used}, elapsed={b11_ckpt['elapsed_min']:.1f} min) ===",
+            format_claude_diagnostics_report(b11_oracle_summary, {}),
+            "--- b11 OOF ARM_0..3 (paired vs ARM_0_base) ---",
+        ]
+        for arm_name in ARM_ORDER:
+            d_pq = b11_oof_table[arm_name]["dual"]["pq"]
+            u_pq = b11_oof_table[arm_name]["union"]["pq"]
+            if arm_name == "ARM_0_base":
+                b11_txt_lines.append(f"  {arm_name:20s} | dual={d_pq:.4f} | union={u_pq:.4f}")
+            else:
+                dd = b11_deltas["dual"][arm_name]
+                ud = b11_deltas["union"][arm_name]
+                b11_txt_lines.append(
+                    f"  {arm_name:20s} | dual={d_pq:.4f} ({dd['delta']:+.4f}, SE={dd['se']:.4f}, P={dd['p']:.4f}) | "
+                    f"union={u_pq:.4f} ({ud['delta']:+.4f}, SE={ud['se']:.4f}, P={ud['p']:.4f})"
+                )
+        b11_txt = "\n".join(b11_txt_lines) + "\n"
+        (out_p / "b11_oracle_and_oof_report.txt").write_text(b11_txt, encoding="utf-8")
+        print(b11_txt, flush=True)
+
+        tmp_b11_ckpt = out_p / f"._{ckpt_b11_pkl.name}.tmp"
+        with open(tmp_b11_ckpt, "wb") as f:
+            pickle.dump(
+                {
+                    "n_b11_limit": int(n_b11_limit),
+                    "n_b11_used": n_b11_used,
+                    "v1_sha": v1_sha,
+                    "v2_sha": v2_sha,
+                    "auc_base_all": auc_base_all,
+                    "auc_base_cross": auc_base_cross,
+                    "auc_plus_all": auc_plus_all,
+                    "auc_plus_cross": auc_plus_cross,
+                    "tau_base": tau_base,
+                    "tau_plus": tau_plus,
+                    "tau_o1": tau_o1,
+                    "linker_base": linker_base,
+                    "linker_plus": linker_plus,
+                    "arms_trained": arms_trained,
+                    "b11_oof_table": b11_oof_table,
+                    "b11_deltas": b11_deltas,
+                    "b11_oracle_summary": b11_oracle_summary,
+                },
+                f,
+                protocol=pickle.HIGHEST_PROTOCOL,
             )
-    b11_txt = "\n".join(b11_txt_lines) + "\n"
-    (out_p / "b11_oracle_and_oof_report.txt").write_text(b11_txt, encoding="utf-8")
-    print(b11_txt, flush=True)
+        tmp_b11_ckpt.replace(ckpt_b11_pkl)
 
     models_pkl_path = out_p / "phase4b_plus_all_arms_tmp.pkl"
     with open(models_pkl_path, "wb") as f:
@@ -958,8 +1058,27 @@ def run_phase4b_plus_ablation(
             protocol=pickle.HIGHEST_PROTOCOL,
         )
 
+    resumed_b12_results: list[dict[str, Any]] = []
+    if ckpt_dev280_pkl.is_file():
+        try:
+            with open(ckpt_dev280_pkl, "rb") as f:
+                cand_d280 = pickle.load(f)
+            if cand_d280.get("v1_sha") == v1_sha and cand_d280.get("v2_sha") == v2_sha:
+                resumed_b12_results = list(cand_d280.get("results", []))
+                print(
+                    f"Resuming Step 4/4 dev280 from checkpoint: {len(resumed_b12_results)} wells already completed.",
+                    flush=True,
+                )
+        except Exception as exc:
+            print(f"WARN: ignoring corrupt dev280 checkpoint {ckpt_dev280_pkl.name}: {exc}", flush=True)
+
+    done_b12_wids = {str(r["wid"]) for r in resumed_b12_results}
+    all_b12_rows = sort_rows_lpt([(str(r.id), os.path.join(b12_imgs, f"{r.id}.tif"), r.curves, r.zone) for r in dev280.itertuples(index=False)])
+    rem_b12_rows = [row for row in all_b12_rows if row[0] not in done_b12_wids]
+
     def _dev280_ckpt_cb(snap: list[dict[str, Any]]) -> None:
-        snap_by_wid = {r["wid"]: r["scores"] for r in snap}
+        merged = resumed_b12_results + list(snap)
+        snap_by_wid = {r["wid"]: r["scores"] for r in merged}
         snap_wids = list(snap_by_wid.keys())
         snap_deltas: dict[str, Any] = {}
         for pool_nm in POOL_NAMES:
@@ -974,7 +1093,7 @@ def run_phase4b_plus_ablation(
                 for arm_name in ARM_ORDER[1:]
             }
         snap_diags = {
-            k: aggregate_claude_diagnostics([r["claude_diags"][k] for r in snap if "claude_diags" in r and k in r["claude_diags"]])
+            k: aggregate_claude_diagnostics([r["claude_diags"][k] for r in merged if "claude_diags" in r and k in r["claude_diags"]])
             for k in ("ARM_0_base:union", "ARM_2_dup_clusters:union")
         }
         (out_p / "dev280_progress_checkpoint.json").write_text(
@@ -989,21 +1108,32 @@ def run_phase4b_plus_ablation(
             ) + "\n",
             encoding="utf-8",
         )
+        tmp_d280_ckpt = out_p / f"._{ckpt_dev280_pkl.name}.tmp"
+        with open(tmp_d280_ckpt, "wb") as f:
+            pickle.dump({"v1_sha": v1_sha, "v2_sha": v2_sha, "results": merged}, f, protocol=pickle.HIGHEST_PROTOCOL)
+        tmp_d280_ckpt.replace(ckpt_dev280_pkl)
 
-    b12_rows = sort_rows_lpt([(str(r.id), os.path.join(b12_imgs, f"{r.id}.tif"), r.curves, r.zone) for r in dev280.itertuples(index=False)])
-    print(f"Step 4/4: Evaluating 4 arms x 2 pools strictly [nested] on b12-dev280 (n={len(b12_rows)})...", flush=True)
-    b12_results = _run_ext_gpu_pipeline(
-        b12_rows, devices, v1_nets, v2_nets, tmp_prob_str,
-        n_cpu=cpu_workers, inflight_lim=max_inflight, batch_sz=tile_batch,
-        worker_fn=_eval_b12_p4b_plus_worker,
-        worker_init=_init_p4b_plus_eval_worker,
-        worker_initargs=(str(models_pkl_path), metric_dir),
-        log_every=25, label="b12_ext",
-        max_elapsed_s=11.2 * 3600.0,
-        t_global_start=t_global,
-        checkpoint_cb=_dev280_ckpt_cb,
-        checkpoint_every=50,
-    )
+    _write_heartbeat(out_p, "step4_b12_dev280", len(resumed_b12_results), len(all_b12_rows), t_global)
+    print(f"Step 4/4: Evaluating 4 arms x 2 pools strictly [nested] on b12-dev280 (remaining {len(rem_b12_rows)}/{len(all_b12_rows)})...", flush=True)
+    if rem_b12_rows:
+        new_b12_results = _run_ext_gpu_pipeline(
+            rem_b12_rows, devices, v1_nets, v2_nets, tmp_prob_str,
+            n_cpu=cpu_workers, inflight_lim=max_inflight, batch_sz=tile_batch,
+            worker_fn=_eval_b12_p4b_plus_worker,
+            worker_init=_init_p4b_plus_eval_worker,
+            worker_initargs=(str(models_pkl_path), metric_dir),
+            log_every=25, label="b12_ext",
+            max_elapsed_s=11.2 * 3600.0,
+            t_global_start=t_global,
+            checkpoint_cb=_dev280_ckpt_cb,
+            checkpoint_every=50,
+            heartbeat_cb=lambda d, tot: _write_heartbeat(
+                out_p, "step4_b12_dev280", len(resumed_b12_results) + d, len(all_b12_rows), t_global
+            ),
+        )
+        b12_results = resumed_b12_results + new_b12_results
+    else:
+        b12_results = resumed_b12_results
 
     by_wid = {r["wid"]: r["scores"] for r in b12_results}
     cohorts = [
@@ -1088,7 +1218,7 @@ def run_phase4b_plus_ablation(
     summary = {
         "v1_sha": v1_sha,
         "v2_sha": v2_sha,
-        "n_b11_train": len(b11_used_df),
+        "n_b11_train": n_b11_used,
         "n_b12_dev_eval": len(b12_results),
         "n_holdout135_untouched": len(holdout135),
         "edge_feature_dims": {"base": len(EDGE_FEATURE_NAMES), "plus": len(EDGE_FEATURE_NAMES_PLUS)},
@@ -1114,7 +1244,7 @@ def run_phase4b_plus_ablation(
     }
 
     lines = [
-        f"=== PHASE 4B+ PAIRED 4-ARM ABLATION (b11 n={len(b11_used_df)}, b12-dev n={len(b12_results)}, holdout135={len(holdout135)} locked) ===",
+        f"=== PHASE 4B+ PAIRED 4-ARM ABLATION (b11 n={n_b11_used}, b12-dev n={len(b12_results)}, holdout135={len(holdout135)} locked) ===",
         f"EdgeLinker b11 OOF AUC: base={auc_base_all:.4f} (cross={auc_base_cross:.4f}) | v2_extra={auc_plus_all:.4f} (cross={auc_plus_cross:.4f})",
         f"Gate rule: b11_oof_delta >= +{ACCEPT_MIN_B11_DELTA:.3f} & P > {ACCEPT_MIN_B11_P:.2f} & dev280_delta > 0.0 -> winning_arm={best_arm}",
         "",
@@ -1154,6 +1284,9 @@ def run_phase4b_plus_ablation(
     (out_p / "phase4b_plus_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     (out_p / "claude_diagnostics_report.txt").write_text(claude_diag_txt, encoding="utf-8")
     (out_p / "claude_diagnostics_summary.json").write_text(json.dumps(claude_diag_payload, indent=2) + "\n", encoding="utf-8")
+    ckpt_b11_pkl.unlink(missing_ok=True)
+    ckpt_dev280_pkl.unlink(missing_ok=True)
+    _write_heartbeat(out_p, "done", len(all_b12_rows), len(all_b12_rows), t_global)
     print(claude_diag_txt, flush=True)
     print(f"Phase 4b+ DONE in {summary['elapsed_min']:.1f} min -> {out_p / 'phase4b_plus_report.txt'}", flush=True)
     return summary

@@ -56,15 +56,48 @@ def make_tile_blend_weights(
 
 
 def _normalize_2d_vec_hw(vec2: np.ndarray, eps: float = 1e-6) -> np.ndarray:
-    """L2-normalize a `(2, H, W)` vector field; pixels with norm <= eps become 0."""
-    v = vec2.astype(np.float32, copy=False)
-    nrm = np.hypot(v[0], v[1])
-    out = np.zeros_like(v, dtype=np.float32)
-    valid = nrm > float(eps)
-    if np.any(valid):
-        out[0, valid] = v[0, valid] / nrm[valid]
-        out[1, valid] = v[1, valid] / nrm[valid]
-    return out
+    """Branchless float32 L2-normalize a `(..., 2, H, W)` vector field; norm <= eps -> 0."""
+    v = np.asarray(vec2, dtype=np.float32)
+    vx = v[..., 0, :, :]
+    vy = v[..., 1, :, :]
+    n2 = vx * vx + vy * vy
+    eps2 = np.float32(float(eps) * float(eps))
+    inv = np.where(n2 > eps2, np.float32(1.0) / np.sqrt(np.maximum(n2, eps2)), np.float32(0.0))
+    return (v * np.expand_dims(inv, axis=-3)).astype(np.float32, copy=False)
+
+
+def _fuse_ext_tiles_torch(o1_all: Any, o2_all: Any, n_sel: int, cur_bs: int) -> tuple[np.ndarray, np.ndarray]:
+    """GPU-side V-flip TTA logit fusion + dual-tangent normalization for `n_sel` tiles."""
+    import torch
+    import torch.nn.functional as F
+
+    fwd1 = o1_all[:n_sel].float()
+    vf1 = torch.flip(o1_all[cur_bs:cur_bs + n_sel].float(), dims=[-2])
+    fwd2 = o2_all[:n_sel].float()
+    vf2 = torch.flip(o2_all[cur_bs:cur_bs + n_sel].float(), dims=[-2])
+
+    l1 = 0.5 * (fwd1 + vf1)
+    l2_c10 = 0.5 * (fwd2[:, 0] + vf2[:, 0])
+    l2_c15 = 0.5 * (fwd2[:, 1] + vf2[:, 1])
+    ens_mix = 0.45 * l1 + 0.30 * l2_c15 + 0.25 * l2_c10
+    val = 0.5 * (fwd2[:, 2] + vf2[:, 2])
+    m2_p = 0.5 * (fwd2[:, 3] + vf2[:, 3])
+    iz = 0.5 * (fwd2[:, 4] + vf2[:, 4])
+    jmp = 0.5 * (fwd2[:, 5] + vf2[:, 5])
+    probs_t = torch.stack([l2_c10, ens_mix, val, m2_p, iz, jmp], dim=1)
+
+    ul_fwd = F.normalize(fwd2[:, 6:8], p=2.0, dim=1, eps=1e-6)
+    ur_fwd = F.normalize(fwd2[:, 8:10], p=2.0, dim=1, eps=1e-6)
+    dl_vf = F.normalize(vf2[:, 6:8], p=2.0, dim=1, eps=1e-6)
+    dr_vf = F.normalize(vf2[:, 8:10], p=2.0, dim=1, eps=1e-6)
+
+    ul_rec = torch.stack([-dr_vf[:, 0], dr_vf[:, 1]], dim=1)
+    ur_rec = torch.stack([-dl_vf[:, 0], dl_vf[:, 1]], dim=1)
+    ul = F.normalize(0.5 * (ul_fwd + ul_rec), p=2.0, dim=1, eps=1e-6)
+    ur = F.normalize(0.5 * (ur_fwd + ur_rec), p=2.0, dim=1, eps=1e-6)
+    vecs_t = torch.cat([ul, ur], dim=1)
+
+    return probs_t, vecs_t
 
 
 def unflip_v2_dual_tangents_vflip(o2_vf_ch6_to_10: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -166,29 +199,32 @@ class MultiMapExtendedStripAccumulator:
         n_rows = y_ready - self.strip_y0
         if n_rows <= 0:
             return
+        eps_w = np.float32(1e-6)
+        c_lo, c_hi = np.float32(-20.0), np.float32(20.0)
+        one_f, scale_u8, scale_i8 = np.float32(1.0), np.float32(255.0), np.float32(127.0)
         for r0 in range(0, n_rows, row_chunk):
             r1 = min(n_rows, r0 + row_chunk)
-            w_sub = np.maximum(self.w_acc[r0:r1], 1e-6)
-            l_sub = np.clip(self.prob_acc[:, r0:r1] / w_sub[None, :, :], -20.0, 20.0)
-            p_sub = 1.0 / (1.0 + np.exp(-l_sub))
-            self.probs[:, self.strip_y0 + r0:self.strip_y0 + r1] = np.clip(np.rint(p_sub * 255.0), 0.0, 255.0).astype(np.uint8)
+            w_sub = np.maximum(self.w_acc[r0:r1], eps_w)
+            inv_w = (one_f / w_sub)[None, :, :]
+            l_sub = np.clip(self.prob_acc[:, r0:r1] * inv_w, c_lo, c_hi)
+            p_sub = one_f / (one_f + np.exp(-l_sub))
+            self.probs[:, self.strip_y0 + r0:self.strip_y0 + r1] = np.clip(np.rint(p_sub * scale_u8), np.float32(0.0), scale_u8).astype(np.uint8)
 
-            v_sub = self.vec_acc[:, r0:r1] / w_sub[None, :, :]
-            for p_idx in range(self.n_vec_pairs):
-                c0 = 2 * p_idx
-                u_norm = _normalize_2d_vec_hw(v_sub[c0:c0 + 2], eps=1e-4)
-                self.vecs_i8[c0:c0 + 2, self.strip_y0 + r0:self.strip_y0 + r1] = np.clip(
-                    np.rint(u_norm * 127.0), -127.0, 127.0
-                ).astype(np.int8)
+            v_sub = self.vec_acc[:, r0:r1] * inv_w
+            v_pairs = v_sub.reshape(self.n_vec_pairs, 2, r1 - r0, self.W)
+            u_norm = _normalize_2d_vec_hw(v_pairs, eps=1e-4).reshape(self.n_vec_ch, r1 - r0, self.W)
+            self.vecs_i8[:, self.strip_y0 + r0:self.strip_y0 + r1] = np.clip(
+                np.rint(u_norm * scale_i8), np.float32(-127.0), scale_i8
+            ).astype(np.int8)
 
         tail = self.band_h - n_rows
         if tail > 0:
             self.prob_acc[:, :tail] = self.prob_acc[:, n_rows:]
             self.vec_acc[:, :tail] = self.vec_acc[:, n_rows:]
             self.w_acc[:tail] = self.w_acc[n_rows:]
-        self.prob_acc[:, tail:] = 0.0
-        self.vec_acc[:, tail:] = 0.0
-        self.w_acc[tail:] = 0.0
+        self.prob_acc[:, tail:] = np.float32(0.0)
+        self.vec_acc[:, tail:] = np.float32(0.0)
+        self.w_acc[tail:] = np.float32(0.0)
         self.strip_y0 = y_ready
 
     def finish(self) -> tuple[np.ndarray, np.ndarray]:
@@ -196,6 +232,110 @@ class MultiMapExtendedStripAccumulator:
         self.prob_acc = np.zeros(0, dtype=np.float32)
         self.vec_acc = np.zeros(0, dtype=np.float32)
         self.w_acc = np.zeros(0, dtype=np.float32)
+        return self.probs, self.vecs_i8
+
+
+class _CudaExtendedStripAccumulator:
+    """GPU-resident strip accumulator: blends & quantizes on CUDA, copying only final uint8/int8 slices to CPU."""
+
+    def __init__(
+        self,
+        H: int,
+        W: int,
+        device: Any,
+        n_prob_maps: int = 6,
+        n_vec_pairs: int = 2,
+        ov: int = OVERLAP,
+        th: int = CORE_H,
+        ramp_px: int = RAMP_PX,
+        max_batch_tiles: int = 4,
+    ):
+        import torch
+
+        self.torch = torch
+        self.H = int(H)
+        self.W = int(W)
+        self.device = device
+        self.n_prob_maps = int(n_prob_maps)
+        self.n_vec_pairs = int(n_vec_pairs)
+        self.n_vec_ch = 2 * self.n_vec_pairs
+        if int(max_batch_tiles) > 1:
+            self.band_h = min(self.H, (int(max_batch_tiles) + 1) * int(th) + 4 * int(ov))
+        else:
+            self.band_h = min(self.H, int(th) + 4 * int(ov))
+        self.ramp_px = int(ramp_px)
+        self.strip_y0 = 0
+        self.prob_acc = torch.zeros((self.n_prob_maps, self.band_h, self.W), dtype=torch.float32, device=device)
+        self.vec_acc = torch.zeros((self.n_vec_ch, self.band_h, self.W), dtype=torch.float32, device=device)
+        self.w_acc = torch.zeros((self.band_h, self.W), dtype=torch.float32, device=device)
+        self.probs = np.zeros((self.n_prob_maps, self.H, self.W), dtype=np.uint8)
+        self.vecs_i8 = np.zeros((self.n_vec_ch, self.H, self.W), dtype=np.int8)
+        self._weight_cache: dict[tuple[int, int, bool, bool, bool, bool], Any] = {}
+
+    def add_tile(
+        self,
+        y0: int,
+        x0: int,
+        prob_logits_mhw: Any,
+        vec_4hw: Any,
+        top_ramp: bool,
+        bot_ramp: bool,
+        left_ramp: bool,
+        right_ramp: bool,
+    ) -> None:
+        _, hh, ww = prob_logits_mhw.shape
+        ry0 = y0 - self.strip_y0
+        ry1 = ry0 + hh
+        if ry0 < 0 or ry1 > self.band_h:
+            raise ValueError(f"Tile [{y0}:{y0 + hh}] exceeds strip [{self.strip_y0}:{self.strip_y0 + self.band_h}]")
+        key = (int(hh), int(ww), bool(top_ramp), bool(bot_ramp), bool(left_ramp), bool(right_ramp))
+        w = self._weight_cache.get(key)
+        if w is None:
+            w_np = make_tile_blend_weights(hh, ww, top_ramp, bot_ramp, left_ramp, right_ramp, ramp_px=self.ramp_px).astype(np.float32)
+            w = self.torch.from_numpy(w_np).to(self.device)
+            self._weight_cache[key] = w
+        self.prob_acc[:, ry0:ry1, x0:x0 + ww].addcmul_(prob_logits_mhw, w.unsqueeze(0))
+        self.vec_acc[:, ry0:ry1, x0:x0 + ww].addcmul_(vec_4hw, w.unsqueeze(0))
+        self.w_acc[ry0:ry1, x0:x0 + ww].add_(w)
+
+    def flush_up_to(self, y_ready: int, row_chunk: int = 256) -> None:
+        import torch.nn.functional as F
+
+        y_ready = min(self.H, max(self.strip_y0, int(y_ready)))
+        n_rows = y_ready - self.strip_y0
+        if n_rows <= 0:
+            return
+        for r0 in range(0, n_rows, row_chunk):
+            r1 = min(n_rows, r0 + row_chunk)
+            inv_w = (1.0 / self.w_acc[r0:r1].clamp_min(1e-6)).unsqueeze(0)
+            p_sub = self.torch.sigmoid((self.prob_acc[:, r0:r1] * inv_w).clamp(-20.0, 20.0))
+            self.probs[:, self.strip_y0 + r0:self.strip_y0 + r1] = (
+                (p_sub * 255.0).round().clamp(0.0, 255.0).to(self.torch.uint8).cpu().numpy()
+            )
+            v_sub = (self.vec_acc[:, r0:r1] * inv_w).view(self.n_vec_pairs, 2, r1 - r0, self.W)
+            v_nrm = v_sub.pow(2).sum(dim=1, keepdim=True).sqrt()
+            u_norm = self.torch.where(v_nrm > 1e-4, F.normalize(v_sub, p=2.0, dim=1, eps=1e-6), self.torch.zeros_like(v_sub))
+            u_flat = u_norm.view(self.n_vec_ch, r1 - r0, self.W)
+            self.vecs_i8[:, self.strip_y0 + r0:self.strip_y0 + r1] = (
+                (u_flat * 127.0).round().clamp(-127.0, 127.0).to(self.torch.int8).cpu().numpy()
+            )
+
+        tail = self.band_h - n_rows
+        if tail > 0:
+            self.prob_acc[:, :tail].copy_(self.prob_acc[:, n_rows:].clone())
+            self.vec_acc[:, :tail].copy_(self.vec_acc[:, n_rows:].clone())
+            self.w_acc[:tail].copy_(self.w_acc[n_rows:].clone())
+        self.prob_acc[:, tail:].zero_()
+        self.vec_acc[:, tail:].zero_()
+        self.w_acc[tail:].zero_()
+        self.strip_y0 = y_ready
+
+    def finish(self) -> tuple[np.ndarray, np.ndarray]:
+        self.flush_up_to(self.H)
+        self.prob_acc = None
+        self.vec_acc = None
+        self.w_acc = None
+        self._weight_cache.clear()
         return self.probs, self.vecs_i8
 
 
@@ -221,9 +361,15 @@ def predict_well_ext_maps(
     dev_s = str(device)
 
     def _run_pass(cur_bs: int) -> tuple[np.ndarray, np.ndarray]:
-        acc = MultiMapExtendedStripAccumulator(
-            H, W, n_prob_maps=len(EXT_PROB_MAP_NAMES), n_vec_pairs=2, ov=OVERLAP, th=CORE_H, ramp_px=RAMP_PX, max_batch_tiles=cur_bs
-        )
+        use_cuda_acc = dev_s.startswith("cuda") and torch.cuda.is_available()
+        if use_cuda_acc:
+            acc: Any = _CudaExtendedStripAccumulator(
+                H, W, device=device, n_prob_maps=len(EXT_PROB_MAP_NAMES), n_vec_pairs=2, ov=OVERLAP, th=CORE_H, ramp_px=RAMP_PX, max_batch_tiles=cur_bs
+            )
+        else:
+            acc = MultiMapExtendedStripAccumulator(
+                H, W, n_prob_maps=len(EXT_PROB_MAP_NAMES), n_vec_pairs=2, ov=OVERLAP, th=CORE_H, ramp_px=RAMP_PX, max_batch_tiles=cur_bs
+            )
         batch_np = np.empty((2 * cur_bs, CROP_H, CROP_W, 4), dtype=np.uint8)
         with torch.inference_mode():
             for b0 in range(0, len(all_tiles), cur_bs):
@@ -260,36 +406,51 @@ def predict_well_ext_maps(
                 if xm_mod is not None:
                     xm_mod.mark_step()
 
-                o1_np = o1_all.float().cpu().numpy()
-                o2_np = o2_all.float().cpu().numpy()
-                for j, (yi, xi, y0, x0, hh, ww) in enumerate(meta):
-                    l1 = 0.5 * (o1_np[j, :hh, :ww] + o1_np[cur_bs + j, :hh, :ww][::-1, :])
-                    l2_c10 = 0.5 * (o2_np[j, 0, :hh, :ww] + o2_np[cur_bs + j, 0, :hh, :ww][::-1, :])
-                    l2_c15 = 0.5 * (o2_np[j, 1, :hh, :ww] + o2_np[cur_bs + j, 1, :hh, :ww][::-1, :])
-                    ens_mix = 0.45 * l1 + 0.30 * l2_c15 + 0.25 * l2_c10
-                    val = 0.5 * (o2_np[j, 2, :hh, :ww] + o2_np[cur_bs + j, 2, :hh, :ww][::-1, :])
-                    m2_p = 0.5 * (o2_np[j, 3, :hh, :ww] + o2_np[cur_bs + j, 3, :hh, :ww][::-1, :])
-                    iz = 0.5 * (o2_np[j, 4, :hh, :ww] + o2_np[cur_bs + j, 4, :hh, :ww][::-1, :])
-                    jmp = 0.5 * (o2_np[j, 5, :hh, :ww] + o2_np[cur_bs + j, 5, :hh, :ww][::-1, :])
-                    prob_j = np.stack([l2_c10, ens_mix, val, m2_p, iz, jmp], axis=0)
-                    vec_j = fuse_v2_dual_tangents_vtta(
-                        o2_np[j, 6:10, :hh, :ww],
-                        o2_np[cur_bs + j, 6:10, :hh, :ww],
-                    )
-                    acc.add_tile(
-                        y0,
-                        x0,
-                        prob_j,
-                        vec_j,
-                        top_ramp=(yi > 0),
-                        bot_ramp=(yi + 1 < len(ys)),
-                        left_ramp=(xi > 0),
-                        right_ramp=(xi + 1 < len(xs)),
-                    )
-                next_idx = b0 + n_sel
-                if next_idx < len(all_tiles):
-                    acc.flush_up_to(max(0, all_tiles[next_idx][1] - OVERLAP))
+                if dev_s.startswith("cuda") and hasattr(o2_all, "flip"):
+                    probs_b, vecs_b = _fuse_ext_tiles_torch(o1_all, o2_all, n_sel, cur_bs)
+                    for j, (yi, xi, y0, x0, hh, ww) in enumerate(meta):
+                        if y0 + hh > acc.strip_y0 + acc.band_h:
+                            acc.flush_up_to(y0)
+                        acc.add_tile(
+                            y0,
+                            x0,
+                            probs_b[j, :, :hh, :ww],
+                            vecs_b[j, :, :hh, :ww],
+                            top_ramp=(yi > 0),
+                            bot_ramp=(yi + 1 < len(ys)),
+                            left_ramp=(xi > 0),
+                            right_ramp=(xi + 1 < len(xs)),
+                        )
                 else:
+                    o1_np = o1_all.float().cpu().numpy()
+                    o2_np = o2_all.float().cpu().numpy()
+                    for j, (yi, xi, y0, x0, hh, ww) in enumerate(meta):
+                        if y0 + hh > acc.strip_y0 + acc.band_h:
+                            acc.flush_up_to(y0)
+                        l1 = np.float32(0.5) * (o1_np[j, :hh, :ww] + o1_np[cur_bs + j, :hh, :ww][::-1, :])
+                        l2_c10 = np.float32(0.5) * (o2_np[j, 0, :hh, :ww] + o2_np[cur_bs + j, 0, :hh, :ww][::-1, :])
+                        l2_c15 = np.float32(0.5) * (o2_np[j, 1, :hh, :ww] + o2_np[cur_bs + j, 1, :hh, :ww][::-1, :])
+                        ens_mix = np.float32(0.45) * l1 + np.float32(0.30) * l2_c15 + np.float32(0.25) * l2_c10
+                        val = np.float32(0.5) * (o2_np[j, 2, :hh, :ww] + o2_np[cur_bs + j, 2, :hh, :ww][::-1, :])
+                        m2_p = np.float32(0.5) * (o2_np[j, 3, :hh, :ww] + o2_np[cur_bs + j, 3, :hh, :ww][::-1, :])
+                        iz = np.float32(0.5) * (o2_np[j, 4, :hh, :ww] + o2_np[cur_bs + j, 4, :hh, :ww][::-1, :])
+                        jmp = np.float32(0.5) * (o2_np[j, 5, :hh, :ww] + o2_np[cur_bs + j, 5, :hh, :ww][::-1, :])
+                        prob_j = np.stack([l2_c10, ens_mix, val, m2_p, iz, jmp], axis=0)
+                        vec_j = fuse_v2_dual_tangents_vtta(
+                            o2_np[j, 6:10, :hh, :ww],
+                            o2_np[cur_bs + j, 6:10, :hh, :ww],
+                        )
+                        acc.add_tile(
+                            y0,
+                            x0,
+                            prob_j,
+                            vec_j,
+                            top_ramp=(yi > 0),
+                            bot_ramp=(yi + 1 < len(ys)),
+                            left_ramp=(xi > 0),
+                            right_ramp=(xi + 1 < len(xs)),
+                        )
+                if b0 + n_sel >= len(all_tiles):
                     acc.flush_up_to(H)
         return acc.finish()
 
