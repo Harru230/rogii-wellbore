@@ -297,7 +297,7 @@ Testy: `163 passed, 10 skipped` (`~5 min` na Macu; torch části skip). Přidán
 
 ## 8. `2026-12-11` — Kompletní Phase 5 Pipeline (GPU-ready, předáno na A6000)
 
-Vše níže je hotové a otestované **bez GPU** (`183 passed, 11 skipped`); dlouhé běhy čekají na ranní autopilot.
+Vše níže je hotové a otestované **bez GPU** (`185 passed, 11 skipped`); dlouhé běhy čekají na ranní autopilot.
 
 ### 8.1 Multi-scale query decoder
 - `src/window_query_segmenter.py`: `DEFAULT_ATTN_STRIDES=(32,)`, `MULTISCALE_ATTN_STRIDES=(16,32)`, per-level `mem_proj` + learned `level_emb`, token concat.

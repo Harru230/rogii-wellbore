@@ -711,7 +711,7 @@ No GPU run yet. Added and locally verified (`.venv`, Python 3.9, no torch):
 - `scripts/kaggle_sub_phase5.py --smoke-synthetic`: resume, partial zip, all format limits.
 - `scripts/run_pc_autopilot.sh`: one-command WSL2 gate (SHA checks, pytest, smoke, overfit > 0.90, optional full train + fusion).
 
-Tests: `183 passed, 11 skipped` locally (`torch` paths skip on macOS).
+Tests: `185 passed, 11 skipped` locally (`423 s`, macOS, no GPU) (`torch` paths skip on macOS).
 
 ## 2026-12-11 (later) — autopilot hardening + no second v2 pass
 
