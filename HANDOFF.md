@@ -292,3 +292,54 @@ Statická revize odhalila tři chyby, které by první GPU běh shodily nebo ti�
 Testy: `163 passed, 10 skipped` (`~5 min` na Macu; torch části skip). Přidány: `test_decode_stride4_mask_backmaps_to_full_resolution`, `test_padded_window_keeps_model_and_gt_masks_aligned`, `test_select_query_masks_crops_padding`.
 
 **Zbývá před během:** potvrdit na A6000, že `smoke` projde (peak VRAM, `s/okno`), a teprve pak pustit `overfit` gate na 16 nejtěžších oknech (train PQ > `0.90`).
+
+---
+
+## 8. `2026-12-11` — Kompletní Phase 5 Pipeline (GPU-ready, předáno na A6000)
+
+Vše níže je hotové a otestované **bez GPU** (`183 passed, 11 skipped`); dlouhé běhy čekají na ranní autopilot.
+
+### 8.1 Multi-scale query decoder
+- `src/window_query_segmenter.py`: `DEFAULT_ATTN_STRIDES=(32,)`, `MULTISCALE_ATTN_STRIDES=(16,32)`, per-level `mem_proj` + learned `level_emb`, token concat.
+- `--attn-stride 16,32` v `scripts/train_phase5_query_inst.py`; volba se ukládá do EMA/checkpointu (`attn_strides`), takže `load_phase5_model` vždy zrekonstruuje přesnou architekturu.
+- `estimate_attention_tokens` dokumentuje cenu: full `1728×3500` okno ≈ `5.9k` tokenů při `32`, ≈ `23.7k + 5.9k` při `(16,32)`.
+
+### 8.2 Whole-well inference (`src/phase5_infer.py`)
+- `1600 px` okna + `±64` kontext, volitelná `2×` V-flip TTA (`fuse_predictions`), `numpy_select_masks` (crop paddingu), `decode_masks_to_curves` → `snap` na `v2_c10`.
+- Nově **seam stitching**: `stitch_window_chains` + `chains_to_curves` spojí půlky jedné křivky přes hranici oken (jinak metrika počítá 2 duplicate). `pack_chains_to_slots` zachová identitu instance napříč okny.
+- `clip_parts_to_band` řeže pouze na scored band (context se nikdy nedostane do submission).
+- CLI `scripts/infer_phase5_full_well.py` (torch adaptery, JSONL resume, `--mock`).
+
+### 8.3 Čtyřstreamová fúze
+- `src/phase5_streams.py`: `QueryInstanceTracks + MCF_k2 + C4b_c10 + C4b_ens`; `query_p_obj`, `query_mask_iou_with_c4b`, `n_agreeing_streams` (symmetric `2 px` coverage, bez GT).
+- `WindowRanker2Round` má opt-in `extra_feature_names` (frozen 26/40(+6) kontrakt beze změny; `extract_window_candidates` beze změny).
+- `scripts/train_phase5_fusion_ranker.py`: b11 5-fold OOF, nested threshold tuning, dev280 párový bootstrap (`10k`, gate `P > 0.95`), pkl obsahuje i `linker` pro MCF_k2; `--mock` běží celý protokol na CPU.
+
+### 8.4 Test-time self-training (`scripts/phase5_selftrain.py`)
+- Ultra-clean okna: každá vybraná křivka `R2 >= 0.85` proti `v2_c10` **a** nízká entropie modelových masek (`<= 0.35`); pseudo-targety jen z predikcí.
+- 1-epoch fine-tune `lr=2e-5`, EMA, deterministický 70/30 replay `b01..b10`; `--analog` měří recept na `fresh200` (GT pouze pro čtení skóre).
+
+### 8.5 Parita a 1,000-well submission
+- `scripts/audit_phase5_eval_sub_parity.py`: raw eval JSON vs slot-packed sub JSON, `max_abs_pq_diff == 0`, `100/100` shoda (`--mock` ověřeno).
+- `scripts/kaggle_sub_phase5.py`: JSONL po každém vrtu (`fsync`), partial zip každých 25 vrtů, resume dle SHA signatury, všechny limity (`<=300` křivek, `<=5M` bodů, `<=1M` coord, `<=2M` délka, `1000` unikátních ID, `0` prázdných) přes `src/curve_pq._parse_curves`.
+
+### 8.6 Ranní autopilot
+`scripts/run_pc_autopilot.sh` (WSL2, `set -euo pipefail`) v jednom příkazu:
+1. najde `DATA` (musí mít `train_curves_b12.csv`) a oba weights,
+2. ověří SHA prefixy `87af2f3f` / `c4987bd4` a okamžitě abortuje,
+3. zkontroluje/zkompiluje `src/libmetric_native.so`,
+4. pustí torch pytest, 5-oknový smoke (včetně nejvyššího vrtu) a 16-oknový overfit gate (`>0.90`),
+5. při zeleném gatu spustí full train (`--attn-stride 16,32`) + fusion ranker,
+6. zapíše vše do `$OUT/SUMMARY_FOR_AGENT.txt` a commitne jen tracked změny.
+
+**Zbývá už jen:** ráno pustit jeden příkaz na A6000 a poslat `SUMMARY_FOR_AGENT.txt`.
+
+### 8.7 Poslední úpravy před ranním během (`2026-12-11`)
+- **`libmetric`:** `run_pc_autopilot.sh` používá `sha256_of()` fallback (`sha256sum` → `shasum -a 256`), takže jde spustit i mimo WSL2.
+- **Fatal cesta vždy zapíše summary:** každý hard-abort (chybí `DATA`/weights, špatná SHA, pytest, smoke, overfit gate) volá `fatal()` a ještě před `exit` zapíše `SUMMARY_FOR_AGENT.txt` s důvodem + tailem logu. Ráno tedy nikdy nezůstane prázdný výstup.
+- **Dlouhé kroky jsou stavové, ne fatální:** `train`, `fusion`, `parity`, `selftrain`, `submit` mají vlastní `STATUS_*`; selhání jednoho nezahodí summary ani už hotové checkpointy.
+- **Bez druhého `v2` průchodu:** `make_full_well_map_fn` (`src/phase5_streams.py`) recykluje už spočítané `p4b` uint8 mapy (`v2_c10`, `valley_u8`, `mult2_u8`) a jen je řeže na okno + škáluje `1/255`. Fusion i submission tak neplatí druhý full-well `v2` forward.
+- **`curve_objs` z inference:** `infer_well` vrací `curve_objs` (průměrné `p_obj` přes okna daného chainu) místo dummy `1.0`, takže `query_p_obj` ve fúzi je skutečná modelová jistota.
+- **Submission je gated:** `7d` se pustí jen když `DATA` obsahuje `sample_submission.csv`; jinak `skipped (no sample_submission.csv under DATA)`.
+- **Self-training je opt-in:** `PHASE5_SELFTRAIN=1` (default `0`), protože potřebuje už natrénovaný checkpoint; `SELFTRAIN_ANALOG=1` navíc změří recept na `fresh200` (GT jen pro skóre, nikdy do tréninku).
+- **Reporty v summary:** `phase5_smoke_report.json`, `phase5_overfit_report.json`, `phase5_run_report.json`, `phase5_fusion_report.json`, `phase5_parity_report.json`, `phase5_selftrain_report.json`, `phase5_selftrain_analog.json`, `phase5_sub_report.json` + taily všech logů.

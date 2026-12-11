@@ -699,3 +699,23 @@ Run: Google Colab `G4` (`NVIDIA RTX PRO 6000 Blackwell`, `95.0 GB VRAM`, `176.9 
 - **SHA-256:** `f9dfa9c19e96821a19f1753ef808a183d8c114fd65b760c5efbcfc643ebced65`.
 - **Dvoufázový běh na Kaggle `2x T4`:** Part 1 (`adamppal/rogii-sub-phase4b-p4b4`, `428/1000` největších vrtů za `11.4h`) -> Part 2 (`adamppal/rogii-sub-phase4b-p4b4-part2`, zbývajících `572/1000` vrtů za `212.1 min` / `3.54h`).
 - **Další spuštěný běh:** `Phase 4b+` 4-ramenná párová ablace (`adamppal/rogii-phase4b-plus-ablation`) na Kaggle `2x T4`.
+
+## 2026-12-11 — Phase 5 pipeline (CPU-only build + mock verification)
+
+No GPU run yet. Added and locally verified (`.venv`, Python 3.9, no torch):
+- `src/phase5_infer.py` whole-well inference: 1600 px windows, ±64 context, V-flip TTA, seam stitching, identity slot packing. Mock end-to-end PQ `> 0.95` on a stem/jump/wrap curve.
+- `src/phase5_streams.py`: four stream union (`query_instance`, `mcf_k2`, `c4b_c10`, `c4b_ens`) + 3 fusion features.
+- `scripts/train_phase5_fusion_ranker.py --mock`: b11 OOF + nested thresholds + 10k paired bootstrap path (synthetic records).
+- `scripts/phase5_selftrain.py --mock`: clean-window selection + 70/30 replay.
+- `scripts/audit_phase5_eval_sub_parity.py --mock`: `max_abs_pq_diff = 0.0`, 100 % agreement.
+- `scripts/kaggle_sub_phase5.py --smoke-synthetic`: resume, partial zip, all format limits.
+- `scripts/run_pc_autopilot.sh`: one-command WSL2 gate (SHA checks, pytest, smoke, overfit > 0.90, optional full train + fusion).
+
+Tests: `183 passed, 11 skipped` locally (`torch` paths skip on macOS).
+
+## 2026-12-11 (later) — autopilot hardening + no second v2 pass
+
+- `make_full_well_map_fn` reuses the frozen `p4b` uint8 maps (`v2_c10`, `valley_u8`, `mult2_u8`) for Phase 5 windows: slice-then-float (a full-well float32 triple would be ~840 MB) and `1/255` scaling. Fusion ranker and submission no longer run a second full-well `v2` model.
+- `infer_well` now propagates `curve_objs` (mean query `p_obj` per stitched chain); fusion `query_p_obj` was previously a fake `1 - 0.01*i` ramp.
+- `scripts/run_pc_autopilot.sh`: every hard abort writes `SUMMARY_FOR_AGENT.txt`; long steps (`train`, `fusion`, `parity`, `selftrain`, `submit`) record `STATUS_*` instead of killing the summary; submission is skipped when `sample_submission.csv` is absent.
+- New CPU test: `make_full_well_map_fn` slice/scale/clamp.

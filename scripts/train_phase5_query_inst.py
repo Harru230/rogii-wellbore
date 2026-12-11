@@ -63,6 +63,7 @@ from src.ckpt_resume import (
 )
 from src.window_query_segmenter import (
     CONTEXT_PX,
+    DEFAULT_ATTN_STRIDES,
     INPUT_CHANNEL_NAMES,
     MASK_STRIDE,
     N_QUERIES,
@@ -72,6 +73,7 @@ from src.window_query_segmenter import (
     build_window_query_segmenter,
     compute_frozen_v2_maps,
     decode_masks_to_curves,
+    estimate_attention_tokens,
     load_frozen_v2_model,
     local_zone_rects,
     localize_curves,
@@ -366,6 +368,7 @@ def run_phase5(
     ema_decay: float = EMA_DECAY,
     backbone: str = "convnext_base.fb_in1k",
     n_queries: int = N_QUERIES,
+    attn_strides: tuple[int, ...] = DEFAULT_ATTN_STRIDES,
     pretrained: bool = True,
     grad_checkpointing: bool = False,
     max_wells: int = 0,
@@ -410,15 +413,19 @@ def run_phase5(
         torch.backends.cudnn.benchmark = True
     v2_model = load_frozen_v2_model(str(v2_path), device=device)
 
+    attn_strides = tuple(int(s) for s in attn_strides)
+    print(f"[phase5] attn_strides={attn_strides}", flush=True)
     model = build_window_query_segmenter(
         backbone=backbone,
         n_queries=int(n_queries),
+        attn_strides=attn_strides,
         pretrained=bool(pretrained),
         grad_checkpointing=bool(grad_checkpointing),
     ).to(device)
     ema = build_window_query_segmenter(
         backbone=backbone,
         n_queries=int(n_queries),
+        attn_strides=attn_strides,
         pretrained=False,
         grad_checkpointing=False,
     ).to(device)
@@ -439,6 +446,7 @@ def run_phase5(
                 "v2_sha": v2_sha,
                 "backbone": backbone,
                 "n_queries": int(n_queries),
+                "attn_strides": list(attn_strides),
             },
             epoch_index=epoch_index,
             chunk_pos=chunk_pos,
@@ -537,6 +545,10 @@ def run_phase5(
             "v2_sha": v2_sha,
             "channels": list(INPUT_CHANNEL_NAMES),
             "backbone": backbone,
+            "attn_strides": list(attn_strides),
+            "attn_tokens_full_window": estimate_attention_tokens(
+                WINDOW_H + 2 * CONTEXT_PX, 3500, attn_strides
+            ),
         }
         (out_p / "phase5_smoke_report.json").write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(rep, indent=2), flush=True)
@@ -581,7 +593,7 @@ def run_phase5(
         pqs = evaluate_windows(ema, device, samples, v2_model=v2_model, v2_cache_dir=cache_p, obj_thr=obj_thr, mask_thr=mask_thr)
         gate = overfit_gate_decision(pqs, threshold=float(overfit_threshold), min_windows=min(10, len(samples)))
         atomic_torch_save(_payload(0, int(overfit_steps), int(overfit_steps), False), out_p / "last.pt")
-        atomic_torch_save({"model": ema.state_dict(), "v2_sha": v2_sha, "backbone": backbone, "n_queries": int(n_queries)}, out_p / FINAL_EMA_NAME)
+        atomic_torch_save({"model": ema.state_dict(), "v2_sha": v2_sha, "backbone": backbone, "n_queries": int(n_queries), "attn_strides": list(attn_strides)}, out_p / FINAL_EMA_NAME)
         rep = {
             "mode": "overfit",
             "windows": len(samples),
@@ -667,7 +679,7 @@ def run_phase5(
         (out_p / "phase5_run_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     final_p = out_p / FINAL_EMA_NAME
-    atomic_torch_save({"model": ema.state_dict(), "v2_sha": v2_sha, "backbone": backbone, "n_queries": int(n_queries)}, final_p)
+    atomic_torch_save({"model": ema.state_dict(), "v2_sha": v2_sha, "backbone": backbone, "n_queries": int(n_queries), "attn_strides": list(attn_strides)}, final_p)
     report["final_ema"] = str(final_p)
     report["elapsed_min_total"] = round((time.time() - t_start) / 60.0, 2)
     (out_p / "phase5_run_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -689,6 +701,11 @@ def main() -> None:
     ap.add_argument("--ema-decay", type=float, default=EMA_DECAY)
     ap.add_argument("--backbone", default="convnext_base.fb_in1k")
     ap.add_argument("--n-queries", type=int, default=N_QUERIES)
+    ap.add_argument(
+        "--attn-stride",
+        default=",".join(str(s) for s in DEFAULT_ATTN_STRIDES),
+        help="comma-separated backbone strides for query cross-attention, e.g. '16,32'",
+    )
     ap.add_argument("--no-pretrained", action="store_true")
     ap.add_argument("--grad-checkpointing", action="store_true")
     ap.add_argument("--max-wells", type=int, default=0)
@@ -723,6 +740,7 @@ def main() -> None:
         ema_decay=args.ema_decay,
         backbone=args.backbone,
         n_queries=args.n_queries,
+        attn_strides=tuple(int(s) for s in args.attn_stride.split(",") if s.strip()),
         pretrained=not args.no_pretrained,
         grad_checkpointing=bool(args.grad_checkpointing),
         max_wells=args.max_wells,

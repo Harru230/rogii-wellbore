@@ -49,6 +49,11 @@ MIN_LEN = 50.0
 CONTEXT_PX = 64
 N_QUERIES = 36
 MASK_STRIDE = 4
+DEFAULT_ATTN_STRIDES: tuple[int, ...] = (32,)
+# Stride-16 memory is the fine-detail level (32x32 px per token at stride 32 vs
+# 16x16 px); stride 32 keeps global context. Multi-scale = both levels, which
+# removes the "stride-32 only" ceiling on close crossings and shared stems.
+MULTISCALE_ATTN_STRIDES: tuple[int, ...] = (16, 32)
 GT_MASK_RADIUS = 2.5
 INPUT_CHANNEL_NAMES: tuple[str, ...] = (
     "r",
@@ -367,8 +372,48 @@ def trace_mask_polylines(
                 tracks.append({"pts": [(0.5 * (s + e), float(y))], "x": 0.5 * (s + e), "y": y})
 
     parts = [np.asarray(t["pts"], dtype=np.float64) for t in tracks if len(t["pts"]) >= int(min_points)]
-    parts.extend(horizontal)
-    return _join_adjacent_parts(parts, max_dy=2.0, max_dx=24.0)
+    parts.extend(_merge_horizontal_segments(horizontal))
+    # A rasterised seam is ~2-3 rows thick, so allow a 4-row endpoint gap; the
+    # 24-px x-gate still prevents unrelated parallel curves from being joined.
+    return _join_adjacent_parts(parts, max_dy=4.0, max_dx=24.0)
+
+
+def _merge_horizontal_segments(
+    segments: list[np.ndarray],
+    *,
+    max_dy: float = 2.0,
+) -> list[np.ndarray]:
+    """Collapse the per-row wide-run seams of one jump into a single centreline.
+
+    A thick near-horizontal transition paints several adjacent wide rows; left
+    unmerged they become a zig-zag whose two endpoints both sit on the same
+    side, so the seam can never be stitched to the two stubs and the decoded
+    curve would need a `None` (`I1` violation). Grouping rows `<= max_dy`
+    apart and averaging their extents yields one straight seam whose left and
+    right endpoints are close to the stubs above/below.
+    """
+    if not segments:
+        return []
+    ordered = sorted(segments, key=lambda a: (float(a[0, 1]), float(a[0, 0])))
+    groups: list[dict[str, Any]] = []
+    for seg in ordered:
+        a = np.asarray(seg, dtype=np.float64)
+        if a.shape != (2, 2):
+            continue
+        y = float(a[0, 1])
+        if groups and abs(y - float(groups[-1]["y1"])) <= float(max_dy):
+            groups[-1]["segs"].append(a)
+            groups[-1]["y1"] = y
+        else:
+            groups.append({"y1": y, "segs": [a]})
+    out: list[np.ndarray] = []
+    for g in groups:
+        arrs = g["segs"]
+        xs = np.concatenate([a[:, 0] for a in arrs])
+        ys = np.concatenate([a[:, 1] for a in arrs])
+        y_mid = float(np.median(ys))
+        out.append(np.array([[float(xs.min()), y_mid], [float(xs.max()), y_mid]], dtype=np.float64))
+    return out
 
 
 def _assign(cost: np.ndarray, forbid: float) -> tuple[list[int], list[int]]:
@@ -761,6 +806,56 @@ def build_phase5_input(
     return np.concatenate([img.transpose(2, 0, 1), rx[None], maps], axis=0)
 
 
+def estimate_attention_tokens(
+    height: int,
+    width: int,
+    strides: Sequence[int] = DEFAULT_ATTN_STRIDES,
+) -> dict[str, Any]:
+    """Token budget of the query decoder at the decoder-relevant resolutions.
+
+    Pure numpy so the memory contract can be unit-tested without a GPU. The
+    returned `per_stride` counts are `ceil(h/s) * ceil(w/s)`; `total` is the
+    concatenated key/value length. A full `1728 x 3500` window is ~5.9k tokens
+    at stride 32 (the old default) and ~29.6k at `(16, 32)`.
+    """
+    h = max(1, int(height))
+    w = max(1, int(width))
+    per = {int(s): int(math.ceil(h / s)) * int(math.ceil(w / s)) for s in strides}
+    return {
+        "per_stride": per,
+        "total": int(sum(per.values())),
+        "strides": tuple(int(s) for s in strides),
+    }
+
+
+def load_phase5_model(weights: str, device: Any = "cuda", *, eval_mode: bool = True):
+    """Rebuild the exact Phase 5 architecture recorded in an EMA checkpoint.
+
+    The checkpoint stores `backbone`, `n_queries` and `attn_strides`; older
+    payloads without `attn_strides` fall back to the historical stride-32
+    decoder. Model-only payloads (`{"model": state_dict}`) are accepted too.
+    """
+    import torch
+
+    ckpt = torch.load(weights, map_location="cpu", weights_only=False)
+    if isinstance(ckpt, dict) and "model" in ckpt:
+        state, meta = ckpt["model"], ckpt
+    else:
+        state, meta = ckpt, {}
+    attn = meta.get("attn_strides", DEFAULT_ATTN_STRIDES) or DEFAULT_ATTN_STRIDES
+    model = build_window_query_segmenter(
+        backbone=str(meta.get("backbone", "convnext_base.fb_in1k")),
+        n_queries=int(meta.get("n_queries", N_QUERIES)),
+        attn_strides=tuple(int(s) for s in attn),
+        pretrained=False,
+    )
+    model.load_state_dict(state)
+    model = model.to(device)
+    if eval_mode:
+        model.eval()
+    return model
+
+
 def build_window_query_segmenter(
     *,
     backbone: str = "convnext_base.fb_in1k",
@@ -772,13 +867,28 @@ def build_window_query_segmenter(
     decoder_ch: int = 128,
     pretrained: bool = True,
     grad_checkpointing: bool = False,
+    attn_strides: Sequence[int] = DEFAULT_ATTN_STRIDES,
 ):
-    """ConvNeXt backbone + FPN pixel decoder + Mask2Former-style query decoder."""
+    """ConvNeXt backbone + FPN pixel decoder + Mask2Former-style query decoder.
+
+    `attn_strides` selects which backbone levels feed the query cross-attention.
+    `(32,)` is the global/most memory-cheap level, `(16, 32)` adds the fine
+    level so two curves can stay separate through a tight crossing or a shared
+    stem (the stride-32-only bottleneck). Tokens from every level are projected
+    to `d_model`, tagged with a learned level embedding and concatenated; the
+    decoder itself is unchanged, so inference stays a single Transformer.
+    """
     import timm
     import torch
     import torch.nn as nn
     import torch.nn.functional as F
     from torch.utils.checkpoint import checkpoint as ckpt_fn
+
+    strides_req = tuple(int(s) for s in attn_strides)
+    if not strides_req or any(s <= 0 for s in strides_req):
+        raise ValueError(f"attn_strides must be positive ints, got {attn_strides!r}")
+    if len(set(strides_req)) != len(strides_req):
+        raise ValueError(f"attn_strides must be unique, got {attn_strides!r}")
 
     class WindowQuerySegmenter(nn.Module):
         def __init__(self) -> None:
@@ -793,12 +903,22 @@ def build_window_query_segmenter(
             chs = list(self.encoder.feature_info.channels())
             reds = list(self.encoder.feature_info.reduction())
             self.strides = tuple(int(r) for r in reds)
+            missing = [s for s in strides_req if s not in self.strides]
+            if missing:
+                raise ValueError(
+                    f"attn_strides {missing} not available in backbone {backbone!r} "
+                    f"(available {self.strides})"
+                )
+            self.attn_strides = strides_req
             self.lat = nn.ModuleList([nn.Conv2d(chs[i], decoder_ch, 1) for i in (0, 1, 2)])
             self.smooth = nn.ModuleList([nn.Conv2d(decoder_ch, decoder_ch, 3, padding=1) for _ in (0, 1, 2)])
-            # Query cross-attention runs on the stride-32 level: a full 1600 px
-            # window is ~6k tokens there vs ~24k at stride 16, which turns the
-            # attention matrix from ~9 GB into a few hundred MB (`I3` safety).
-            self.mem_proj = nn.Conv2d(chs[-1], d_model, 1)
+            # One projection per requested attention level + a learned per-level
+            # embedding so the decoder can tell stride-16 detail tokens from
+            # stride-32 global tokens after concatenation.
+            self.mem_proj = nn.ModuleList(
+                [nn.Conv2d(chs[self.strides.index(s)], d_model, 1) for s in strides_req]
+            )
+            self.level_emb = nn.Parameter(torch.zeros(len(strides_req), d_model))
             self.query = nn.Embedding(int(n_queries), d_model)
             self.dec = nn.TransformerDecoder(
                 nn.TransformerDecoderLayer(d_model, int(n_heads), dim_feedforward=4 * d_model, dropout=0.0, batch_first=True, norm_first=True),
@@ -827,9 +947,14 @@ def build_window_query_segmenter(
             s8 = self._merge(feats, 1, s16)
             s4 = self._merge(feats, 0, s8)
             q = self.query.weight.unsqueeze(0).expand(x.shape[0], -1, -1)
-            s32 = feats[-1]
-            mem = self.mem_proj(s32).flatten(2).transpose(1, 2)
-            mem = mem + _sincos_2d(s32.shape[-2], s32.shape[-1], mem.shape[-1], mem.dtype, mem.device)
+            toks = []
+            for li, s in enumerate(self.attn_strides):
+                f = feats[self.strides.index(s)]
+                m = self.mem_proj[li](f).flatten(2).transpose(1, 2)
+                m = m + _sincos_2d(f.shape[-2], f.shape[-1], m.shape[-1], m.dtype, m.device)
+                m = m + self.level_emb[li].to(dtype=m.dtype).view(1, 1, -1)
+                toks.append(m)
+            mem = toks[0] if len(toks) == 1 else torch.cat(toks, dim=1)
             if self.grad_ckpt and self.training:
                 q = ckpt_fn(lambda qq: self.dec(qq, mem), q, use_reentrant=False)
             else:

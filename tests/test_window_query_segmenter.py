@@ -17,8 +17,11 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.window_query_segmenter import (
     CONTEXT_PX,
+    DEFAULT_ATTN_STRIDES,
+    MULTISCALE_ATTN_STRIDES,
     WINDOW_H,
     ScoringWindow,
+    estimate_attention_tokens,
     build_window_instance_targets,
     decode_masks_to_curves,
     globalize_parts,
@@ -228,6 +231,59 @@ def test_decode_stride4_mask_backmaps_to_full_resolution() -> None:
     assert len(curves) == 1
     pq = score_window_pq([gt], curves, h, w)
     assert pq is not None and pq > 0.90
+
+
+def test_attention_token_budget_documents_multiscale_cost() -> None:
+    full = (WINDOW_H + 2 * CONTEXT_PX, 3500)
+    s32 = estimate_attention_tokens(*full, strides=DEFAULT_ATTN_STRIDES)
+    ms = estimate_attention_tokens(*full, strides=MULTISCALE_ATTN_STRIDES)
+    assert DEFAULT_ATTN_STRIDES == (32,)
+    assert 5_000 < s32["total"] < 7_000, s32
+    assert ms["per_stride"][32] == s32["per_stride"][32]
+    # ceil() makes stride-16 ≈ 4x stride-32 (exact only for multiples of 32).
+    assert abs(ms["per_stride"][16] - 4 * ms["per_stride"][32]) <= (3500 + 31) // 32
+    assert ms["total"] == ms["per_stride"][16] + ms["per_stride"][32]
+    # multi-scale is ~5x the tokens but still far below the ~93k of a stride-4
+    # decoder pass (which was never used for attention); keeps the contract visible.
+    assert ms["total"] < 40_000
+    assert estimate_attention_tokens(0, 0)["total"] == 1
+
+
+def _shared_stem_crossing_wrap_fixture():
+    """3 curves on one stem, one crossing, one horizontal wrap-style jump (no `None`)."""
+    h, w = 800, 600
+    stem = [(300.0, 20.0), (300.0, 260.0)]
+    a = [np.asarray(stem + [(60.0, 760.0)], dtype=np.float64)]
+    b = [np.asarray(stem + [(300.0, 300.0), (560.0, 300.0), (560.0, 720.0)], dtype=np.float64)]
+    c = [np.asarray([(70.0, 700.0), (530.0, 100.0)], dtype=np.float64)]
+    curves = [a, b, c]
+
+    def _ridge():
+        import cv2
+
+        acc = np.zeros((h, w), dtype=np.uint8)
+        for curve in curves:
+            for part in curve:
+                acc = cv2.polylines(acc, [np.round(part).astype(np.int32)], False, 255, 3)
+        return np.clip(cv2.GaussianBlur(acc.astype(np.float32) / 255.0, (0, 0), 1.4), 0.0, 1.0)
+
+    masks = [rasterize_parts(curve, h, w, stride=1, radius=1.4) for curve in curves]
+    return h, w, curves, b, masks, _ridge()
+
+
+def test_shared_stem_crossing_and_wrap_jump_scores_above_098() -> None:
+    h, w, curves, wrap_curve, masks, ridge = _shared_stem_crossing_wrap_fixture()
+    pred = decode_masks_to_curves(masks, ridge, mask_stride=1, mask_thr=0.5)
+    assert len(pred) == 3, "each instance must survive as its own curve"
+    pq = score_window_pq(curves, pred, h, w)
+    assert pq is not None and pq > 0.98, pq
+    # I1: the horizontal jump must be inside one part, not a `None` gap.
+    wrap_pred = decode_masks_to_curves([masks[1]], ridge, mask_stride=1, mask_thr=0.5)
+    assert len(wrap_pred) == 1
+    assert not any(x is None for x in wrap_pred[0]), "wrap jump must not insert None"
+    parts = trace_mask_polylines(masks[1])
+    assert any(float(np.ptp(p[:, 0])) > 200.0 for p in parts)
+    assert score_window_pq([wrap_curve], wrap_pred, h, w) > 0.98
 
 
 def test_score_window_pq_returns_none_without_gt() -> None:

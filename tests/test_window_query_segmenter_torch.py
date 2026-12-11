@@ -17,9 +17,11 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.window_query_segmenter import (
     INPUT_CHANNEL_NAMES,
+    MULTISCALE_ATTN_STRIDES,
     N_QUERIES,
     build_window_query_segmenter,
     compute_frozen_v2_maps,
+    estimate_attention_tokens,
     hungarian_curve_matching,
     select_query_masks,
     window_query_loss,
@@ -44,6 +46,31 @@ def test_model_forward_shapes_and_independent_sigmoid_masks() -> None:
     assert float(probs.min()) >= 0.0 and float(probs.max()) <= 1.0
     # independent sigmoid: a softmax across queries would force rows to sum to 1
     assert not torch.allclose(probs.sum(dim=1), torch.ones_like(probs[:, 0]), atol=1e-3)
+
+
+def test_multiscale_attention_shapes_and_memory_contract() -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("timm")
+    model = build_window_query_segmenter(
+        pretrained=False, n_queries=N_QUERIES, attn_strides=MULTISCALE_ATTN_STRIDES
+    ).eval()
+    assert model.attn_strides == (16, 32)
+    assert len(model.mem_proj) == 2
+    assert model.level_emb.shape == (2, 256)
+    x = _tiny_input()
+    with torch.no_grad():
+        out = model(x)
+    assert out["mask_logits"].shape == (1, N_QUERIES, 256 // 4, 320 // 4)
+    # The decoder key/value length must be exactly the sum of both levels.
+    budget = estimate_attention_tokens(256, 320, MULTISCALE_ATTN_STRIDES)
+    tokens = [f.shape[-2] * f.shape[-1] for f in model.encoder(x)]
+    assert budget["per_stride"][16] == tokens[2]
+    assert budget["per_stride"][32] == tokens[3]
+    # Level embeddings and per-level projections must receive gradients.
+    out["mask_logits"].float().mean().backward()
+    assert model.mem_proj[0].weight.grad is not None
+    assert model.mem_proj[1].weight.grad is not None
+    assert model.level_emb.grad is not None
 
 
 def test_loss_is_finite_and_backpropagates() -> None:

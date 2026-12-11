@@ -2137,11 +2137,14 @@ def _build_r2_features_and_prior_kept(
     cands_ordered: list[dict[str, Any]],
     r1_scores: np.ndarray,
     use_dup_clusters: bool = False,
+    extra_feature_names: tuple[str, ...] = (),
 ) -> tuple[np.ndarray, list[list[int]]]:
     """Build strictly label-free Round-2 features from R1 ordering/scores + geometry alone."""
     m = len(cands_ordered)
     n_base = len(R2_FEATURE_NAMES)
-    n_tot = len(R2_FEATURE_NAMES_PLUS) if use_dup_clusters else n_base
+    n_dup = len(R2_CLUSTER_FEATURE_NAMES) if use_dup_clusters else 0
+    n_extra = len(extra_feature_names)
+    n_tot = n_base + n_dup + n_extra
     X_r2 = np.zeros((m, n_tot), dtype=np.float32)
     prior_kept_per_rank: list[list[int]] = []
     if m == 0:
@@ -2155,13 +2158,18 @@ def _build_r2_features_and_prior_kept(
         for rank, cand in enumerate(cands_ordered):
             prior_kept_per_rank.append(list(kept_indices))
             X_r2[rank, :n_base] = _compute_r2_row_against_kept(cand, rank, m, r1_scores, top_iz, kept_cands)
+            if n_extra:
+                vals = cand.get("fusion_features")
+                if vals is not None:
+                    a = np.asarray(vals, dtype=np.float32).reshape(-1)
+                    X_r2[rank, n_base + n_dup :] = a[:n_extra]
             s_r1 = float(r1_scores[rank])
             cap_avail = float(X_r2[rank, cap_idx])
             if (rank == 0 and s_r1 >= 0.14) or (s_r1 >= 0.24 and cap_avail >= 0.22):
                 kept_cands.append(cand)
                 kept_indices.append(rank)
         if use_dup_clusters:
-            X_r2[:, n_base:] = _compute_window_dup_cluster_features(cands_ordered, r1_scores)
+            X_r2[:, n_base : n_base + n_dup] = _compute_window_dup_cluster_features(cands_ordered, r1_scores)
     finally:
         for c in missing_tree:
             c.pop("tree", None)
@@ -2172,18 +2180,33 @@ def _build_r2_features_for_window(
     cands_ordered: list[dict[str, Any]],
     r1_scores: np.ndarray,
     use_dup_clusters: bool = False,
+    extra_feature_names: tuple[str, ...] = (),
 ) -> np.ndarray:
     """Compute Round-2 competition features for descending R1-sorted candidates in one window."""
-    return _build_r2_features_and_prior_kept(cands_ordered, r1_scores, use_dup_clusters=use_dup_clusters)[0]
+    return _build_r2_features_and_prior_kept(
+        cands_ordered,
+        r1_scores,
+        use_dup_clusters=use_dup_clusters,
+        extra_feature_names=extra_feature_names,
+    )[0]
 
 
 class WindowRanker2Round:
     """2-Round `(curve, window k)` LightGBM/HistGBDT ranker predicting marginal Hungarian gain."""
 
-    def __init__(self, seed: int = 2026, accept_train_delta: float = 0.38, use_dup_clusters: bool = False):
+    def __init__(
+        self,
+        seed: int = 2026,
+        accept_train_delta: float = 0.38,
+        use_dup_clusters: bool = False,
+        extra_feature_names: tuple[str, ...] = (),
+    ):
         self.seed = int(seed)
         self.accept_train_delta = float(accept_train_delta)
         self.use_dup_clusters = bool(use_dup_clusters)
+        # Phase 5 fusion extras are appended after the frozen 40(+6) columns;
+        # an empty tuple keeps every Phase 4b caller byte-identical.
+        self.extra_feature_names = tuple(str(n) for n in extra_feature_names)
         self.r1_models: list[Any] = []
         self.r2_models: list[Any] = []
 
@@ -2204,6 +2227,7 @@ class WindowRanker2Round:
         well_win_records: list[dict[str, Any]],
         oof_r1: np.ndarray,
         use_dup_clusters: bool = False,
+        extra_feature_names: tuple[str, ...] = (),
     ) -> np.ndarray:
         """Assemble stacked Round-2 feature matrix from R1 OOF scores strictly without reading GT."""
         offset = 0
@@ -2215,8 +2239,15 @@ class WindowRanker2Round:
             order = sorted(range(m), key=lambda idx: (-float(scores_w[idx]), idx))
             cands_ord = [wr["cands"][idx] for idx in order]
             scores_ord = scores_w[order]
-            blocks.append(_build_r2_features_for_window(cands_ord, scores_ord, use_dup_clusters=use_dup_clusters))
-        n_feat = len(R2_FEATURE_NAMES_PLUS) if use_dup_clusters else len(R2_FEATURE_NAMES)
+            blocks.append(
+                _build_r2_features_for_window(
+                    cands_ord,
+                    scores_ord,
+                    use_dup_clusters=use_dup_clusters,
+                    extra_feature_names=extra_feature_names,
+                )
+            )
+        n_feat = (len(R2_FEATURE_NAMES_PLUS) if use_dup_clusters else len(R2_FEATURE_NAMES)) + len(extra_feature_names)
         return np.vstack(blocks).astype(np.float32) if blocks else np.zeros((0, n_feat), dtype=np.float32)
 
     def fit_oof(self, well_win_records: list[dict[str, Any]], n_splits: int = 5) -> np.ndarray:
@@ -2278,7 +2309,10 @@ class WindowRanker2Round:
             wr["_ord_cands"] = cands_ord
 
             X2_w, prior_kept_per_rank = _build_r2_features_and_prior_kept(
-                cands_ord, scores_ord, use_dup_clusters=getattr(self, "use_dup_clusters", False),
+                cands_ord,
+                scores_ord,
+                use_dup_clusters=getattr(self, "use_dup_clusters", False),
+                extra_feature_names=getattr(self, "extra_feature_names", ()),
             )
             X2_blocks.append(X2_w)
             for rank, cand in enumerate(cands_ord):
@@ -2350,7 +2384,10 @@ class WindowRanker2Round:
             cands_ord = [cands[idx] for idx in order]
             scores_ord = r1_scores[order]
             X2 = _build_r2_features_for_window(
-                cands_ord, scores_ord, use_dup_clusters=getattr(self, "use_dup_clusters", False),
+                cands_ord,
+                scores_ord,
+                use_dup_clusters=getattr(self, "use_dup_clusters", False),
+                extra_feature_names=getattr(self, "extra_feature_names", ()),
             )
             r2_scores = (
                 np.mean([self._predict_reg(m, X2) for m in self.r2_models], axis=0)
