@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -81,3 +82,85 @@ def test_select_overfit_samples_prefers_many_curves(tmp_path: Path) -> None:
     assert len(picks) == 3
     assert picks[0][0]["wid"] == "w2"
     assert all(isinstance(p[1], int) and isinstance(p[2], int) for p in picks)
+
+
+def test_effective_grad_accum_collapses_gate_modes() -> None:
+    from scripts.train_phase5_query_inst import effective_grad_accum
+
+    # A 300-step overfit run with grad_accum=8 did only 37 optimizer updates and
+    # `dice` never moved. Gates must update on every step; train keeps 8.
+    assert effective_grad_accum("overfit", 8) == 1
+    assert effective_grad_accum("smoke", 8) == 1
+    assert effective_grad_accum("train", 8) == 8
+    assert effective_grad_accum("train", 0) == 1
+
+
+def test_default_alloc_conf_disables_expandable_segments_on_wsl(monkeypatch) -> None:
+    from scripts import train_phase5_query_inst as mod
+
+    monkeypatch.setattr(mod.platform, "release", lambda: "5.15.90.1-microsoft-standard-WSL2")
+    assert mod.default_alloc_conf() == "expandable_segments:False"
+    monkeypatch.setattr(mod.platform, "release", lambda: "6.8.0-45-generic")
+    assert mod.default_alloc_conf() == "expandable_segments:True"
+
+
+def test_apply_alloc_conf_drops_inherited_expandable_on_wsl(monkeypatch) -> None:
+    from scripts import train_phase5_query_inst as mod
+
+    monkeypatch.setattr(mod.platform, "release", lambda: "5.15.90.1-microsoft-standard-WSL2")
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True,max_split_size_mb:512")
+    conf = mod.apply_alloc_conf()
+    assert "expandable_segments:True" not in conf
+    assert conf.endswith("expandable_segments:False")
+    assert "max_split_size_mb:512" in conf
+    assert os.environ["PYTORCH_CUDA_ALLOC_CONF"] == conf
+
+
+def test_v2_disk_cache_roundtrip(tmp_path: Path) -> None:
+    from scripts.train_phase5_query_inst import V2DiskCache
+
+    cache = V2DiskCache(tmp_path / "c", budget_gb=1.0)
+    maps = np.arange(3 * 8 * 10, dtype=np.uint8).reshape(3, 8, 10)
+    rgb = np.full((8, 10, 3), 7, dtype=np.uint8)
+    cache.put("w1_0_8_10", maps, rgb)
+    got = cache.get("w1_0_8_10")
+    assert got is not None
+    assert np.array_equal(got[0], maps)
+    assert np.array_equal(got[1], rgb)
+    assert cache.get("missing") is None
+
+
+def test_v2_disk_cache_evicts_oldest(tmp_path: Path) -> None:
+    from scripts.train_phase5_query_inst import V2DiskCache
+
+    cache = V2DiskCache(tmp_path / "c", budget_gb=1.0)
+    maps = np.zeros((48, 48, 3), dtype=np.uint8)
+    rgb = np.zeros((48, 48, 3), dtype=np.uint8)
+    cache.put("a", maps, rgb)
+    os.utime(cache._path("a"), (1, 1))
+    cache.budget = cache.bytes  # room for exactly one file
+    cache.put("b", maps, rgb)
+    assert not cache._path("a").exists()
+    assert cache._path("b").is_file()
+
+
+def test_v2_disk_cache_zero_budget_disables_storage(tmp_path: Path) -> None:
+    from scripts.train_phase5_query_inst import V2DiskCache
+
+    cache = V2DiskCache(tmp_path / "c", budget_gb=0.0)
+    maps = np.zeros((4, 4, 3), dtype=np.uint8)
+    cache.put("a", maps, maps)
+    assert cache.get("a") is None
+    assert not list((tmp_path / "c").glob("*.npz"))
+
+
+def test_bucket_hw_collapses_window_shapes() -> None:
+    from scripts.train_phase5_query_inst import _bucket_hw
+
+    assert _bucket_hw(1728, 3500) == (1728, 3584)
+    assert _bucket_hw(1664, 3501) == (1728, 3584)
+    assert _bucket_hw(464, 256) == (576, 256)
+    for h, w in ((1, 1), (1600, 3584), (1729, 3585), (1728, 1024)):
+        bh, bw = _bucket_hw(h, w)
+        assert bh >= h and bw >= w
+        assert bh % 32 == 0 and bw % 32 == 0

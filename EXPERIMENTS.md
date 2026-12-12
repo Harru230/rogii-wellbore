@@ -728,3 +728,45 @@ Tests: `185 passed, 11 skipped` locally (`423 s`, macOS, no GPU) (`torch` paths 
 - `test_padded_window_keeps_model_and_gt_masks_aligned` compared `(1, n_queries, 64, 80)` with `(1, k, 64, 80)`; it now asserts batch `[0]` and spatial `[-2:]` only.
 
 New `tests/test_phase5_lazy_imports.py` walks the AST of every Phase 5 module and fails if a function uses `torch`/`timm`/`cv2`/`pd`/`ortools` without an import in its own or an enclosing scope. This class of bug is invisible on the CPU-only Mac, so it now fails locally. Autopilot step 4 runs it.
+
+## 2026-12-12 — A6000 run 2: mask-loss plateau, WSL2 RAM blow-up, 49 h ETA
+
+First live Phase 5 run (commit `3d263ad`, RTX A6000 46 GB, WSL2, Py 3.14). All 60 tests and the smoke passed, then the overfit run plateaued and WSL2 died at step ~100.
+
+Measured: smoke `14.755 s/window`, `peak_vram 10.443 GB`, `est_full_run_hours 49.18`, attention `29 592` tokens at `(16,32)`. Overfit: `dice 0.992 -> 0.940` over 100 logged steps, `gt=24..34`, GPU-Util 22 %, VRAM 17.3 GB, then `vmmemWSL 36.7 GB` -> Windows Resource-Exhaustion-Detector.
+
+### 1. `dice` plateau (root cause: focal dominated Dice + 37 optimizer updates)
+
+`window_query_loss` summed an **un-normalised** focal term over the whole decoder grid. A curve band is ~0.2-0.5 % of the grid, so ~99.8 % of the focal mass was background: every logit was pushed to -inf in a few steps and the Dice term lost its sigmoid gradient (`dice` is reported as `1 - coefficient`, so `0.94-0.99` = coefficient 0.01-0.06).
+
+Second, and equally important: the overfit gate ran with `grad_accum=8`, so 300 "steps" were **37 AdamW updates**.
+
+Fixes:
+- focal is now class-balanced: foreground cells are scaled by `n_neg / n_pos` (capped at 1000), i.e. the usual `BCEWithLogitsLoss(pos_weight=...)`. `parts["pos_weight"]` is logged.
+- mask loss is computed in **fp32** (bf16 sums over ~4e5 cells/query are not trustworthy) and Dice is vectorised over all matched pairs (removed ~170 per-pair `.sum()` CPU syncs per step).
+- `parts["dice_coef"]` is logged next to `dice`.
+- gates (`smoke`, `overfit`) always use `grad_accum=1` (`effective_grad_accum()`); the long `train` keeps `--grad-accum`.
+- overfit/smoke log `rss` so host-RAM growth is visible before it kills WSL.
+- `window_query_loss` now warns once if a single window has more GT curves than queries. `gt=24..34` is **per window** (batch is always 1), not a batch sum; 34 < `N_QUERIES=36` so nothing was unmatched in this run.
+
+### 2. WSL2 RAM blow-up
+
+- `PYTORCH_CUDA_ALLOC_CONF` is no longer hard-coded to `expandable_segments:True`. `apply_alloc_conf()` keeps it on native Linux, forces `expandable_segments:False` on WSL (`platform.release()` contains `microsoft`/`wsl`), and strips an inherited `expandable_segments:True` (the documented `CUDA_ERROR_UNKNOWN` in `cuMemSetAccess`).
+- Overfit caches windows as **float16** (16 x 169 MB -> 1.4 GB) and the prepared list keeps one tensor per window; `gc.collect()` after preparation.
+
+### 3. Throughput (49.2 h -> target 10-14 h)
+
+- `cudnn.benchmark=True` was tuning **every distinct well width/height**. Windows are now padded to fixed `(h, w)` buckets (`_bucket_hw`, 576-row / 256-col buckets -> 1728/1152/576 x ~3584) before the model, so autotuning happens a handful of times. Padded cells are already excluded by `valid`/`crop_hw`.
+- train mode gets a uint8 `(v2 maps, RGB crop)` **LRU disk cache** (`V2DiskCache`, `--v2-cache-gb`, default 20 GB, autopilot passes 40 GB). `np.savez_compressed` keeps a 1728x3500 window at a few MB, so warm steps skip the TIFF decode and the tiled v2 forward. `--v2-cache-dir` still uses the float16 cache for smoke/overfit (accurate ridge for the snap).
+- TF32 matmul/cudnn + `set_float32_matmul_precision("high")`.
+- smoke now measures cold and warm passes separately and reports `data_seconds_per_window`, `step_seconds_per_window`, `est_full_run_hours_cold`; `est_full_run_hours` is the **warm** number (`estimate_basis: warm_cache`), which is what the 3-epoch budget must use.
+- `_window_arrays` crops before `convert` (avoids a second full-image RGB copy; Pillow still decodes the whole TIFF, which is why the RGB cache matters).
+
+### 4. Frozen-`v2` stacking shift
+
+`augment_v2_channels()` jitters `[v2_c10, valley, mult2]` only: per-channel scale 0.85-1.15, ±0.02 shift, 0.02 noise, 10 % channel dropout (zeroing). It is called **only in `mode="train"`**; overfit, smoke, inference and the submission path never call it (`--no-augment` disables it). This stops Phase 5 from leaning on in-sample sharpness of the `b01..b10` v2 maps.
+
+### Verification
+
+- `tests/test_window_query_segmenter_torch.py::test_loss_recovers_sparse_masks_in_a_few_steps`: 1.3 % foreground, 6 queries, 120 Adam steps -> `dice_coef > 0.5` (the old loss sits at ~0.01). The file now runs locally too (separate `numpy<2` venv).
+- New CPU tests: `_bucket_hw`, `effective_grad_accum`, `default_alloc_conf`/`apply_alloc_conf`, `V2DiskCache` roundtrip + LRU eviction, `augment_v2_channels` channel isolation/dropout.

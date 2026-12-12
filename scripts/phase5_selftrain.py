@@ -271,6 +271,7 @@ def finetune(
         window_query_loss,
     )
     from scripts.train_phase5_query_inst import (
+        _bucket_hw,
         _ema_update,
         _select_overfit_samples,
         _to_torch,
@@ -322,7 +323,8 @@ def finetune(
         else:
             x7, tgt = pseudo[pick - len(real_picks)]
             kind = "pseudo"
-        x_t, gt = _to_torch([x7], [tgt], device)
+        # Bucket from the tensor itself: the pseudo branch has no `well`/`_win`.
+        x_t, gt = _to_torch([x7], [tgt], device, bucket_hw=_bucket_hw(x7.shape[1], x7.shape[2]))
         with torch.autocast("cuda", dtype=torch.bfloat16) if str(device).startswith("cuda") else _nullctx():
             pred = model(x_t)
             loss, parts = window_query_loss(pred, gt["masks"], gt["obj"], gt["overlap"], gt["valid"])

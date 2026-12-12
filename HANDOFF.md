@@ -343,3 +343,13 @@ Vše níže je hotové a otestované **bez GPU** (`185 passed, 11 skipped`); dlo
 - **Submission je gated:** `7d` se pustí jen když `DATA` obsahuje `sample_submission.csv`; jinak `skipped (no sample_submission.csv under DATA)`.
 - **Self-training je opt-in:** `PHASE5_SELFTRAIN=1` (default `0`), protože potřebuje už natrénovaný checkpoint; `SELFTRAIN_ANALOG=1` navíc změří recept na `fresh200` (GT jen pro skóre, nikdy do tréninku).
 - **Reporty v summary:** `phase5_smoke_report.json`, `phase5_overfit_report.json`, `phase5_run_report.json`, `phase5_fusion_report.json`, `phase5_parity_report.json`, `phase5_selftrain_report.json`, `phase5_selftrain_analog.json`, `phase5_sub_report.json` + taily všech logů.
+
+### 8.8 A6000 běh 2 — loss plateau, WSL2 RAM, 49 h ETA (`2026-12-12`)
+
+První živý běh (`3d263ad`) prošel 60/60 testy + smoke, ale overfit zamrzl na `dice 0.94-0.99` a WSL2 spadlo na `vmmemWSL 36.7 GB`. Opraveno v jednom commitu:
+
+- **Mask loss:** fokální člen se už nesčítá přes celou mřížku bez normalizace (pruh křivky je ~0.2-0.5 % pixelů, takže 99.8 % gradientu byla background a logity šly do -inf, kde Dice nemá gradient). Foreground buňky se váží `n_neg / n_pos` (cap 1000), mask loss je fp32 a Dice je vektorizovaný (bez ~170 CPU synců na krok). Overfit/smoke jedou s `grad_accum=1` — dřív 300 kroků znamenalo jen 37 AdamW updatů. `parts` nově loguje `dice_coef` a `pos_weight`; warning, pokud má okno víc GT křivek než queries (`gt=24..34` je per okno, batch je vždy 1).
+- **WSL2:** `apply_alloc_conf()` drží `expandable_segments:True` na nativním Linuxu, na WSL (`platform.release()` obsahuje `microsoft`/`wsl`) ho vynutí na `False` a odstraní i zděděnou hodnotu (`CUDA_ERROR_UNKNOWN` v `cuMemSetAccess`). Overfit drží okna jako float16 (`1.4 GB` místo `2.7 GB`) a loguje `rss`.
+- **Rychlost:** `cudnn.benchmark=True` re-tunoval každou jinou šířku/výšku vrtu. Okna se teď paddí na pevné buckety (`_bucket_hw`, 576/256 -> 1728/1152/576 x ~3584). Train má uint8 `(v2 maps, rgb)` LRU cache (`--v2-cache-gb`, autopilot 40 GB, `savez_compressed`), takže warm krok neplatí TIFF decode ani tiled v2 forward. Navíc TF32 a `set_float32_matmul_precision("high")`. Smoke měří cold i warm pass: `est_full_run_hours` je nově warm (`estimate_basis: warm_cache`), `est_full_run_hours_cold` zůstává cold.
+- **v2 stacking shift:** `augment_v2_channels()` jitteruje jen `[v2_c10, valley, mult2]` (scale 0.85-1.15, ±0.02 shift, 0.02 noise, 10 % channel dropout) a volá se **jen v `mode="train"`**; overfit/smoke/inference/submission ho nikdy nepoužívají (`--no-augment` vypne).
+- **Autopilot:** `total_mem` -> `total_memory`, nový `PHASE5_V2_CACHE_GB` (default 40), pytest nově pouští i `tests/test_train_phase5_query_inst.py`.

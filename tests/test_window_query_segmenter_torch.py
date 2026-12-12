@@ -170,3 +170,39 @@ def test_compute_frozen_v2_maps_shape_and_range() -> None:
     assert maps.dtype == np.float16
     assert float(maps.min()) >= 0.0 and float(maps.max()) <= 1.0
     assert torch.isfinite(torch.from_numpy(maps.astype(np.float32))).all()
+
+
+def test_loss_recovers_sparse_masks_in_a_few_steps() -> None:
+    """Regression for the A6000 plateau: dice froze at 0.94-0.99 (coefficient ~0.02).
+
+    The un-normalised focal term summed ~99 % background and collapsed every
+    logit before Dice could pull the matched queries up. With class balancing
+    the same tiny problem must be solved in ~100 Adam steps.
+    """
+    torch = pytest.importorskip("torch")
+    torch.manual_seed(0)
+    q, h, w = 6, 96, 128
+    logits = torch.nn.Parameter(torch.full((1, q, h, w), -4.0))
+    obj_logits = torch.nn.Parameter(torch.zeros(1, q))
+    gt = torch.zeros(1, 2, h, w)
+    gt[0, 0, 8:88, 20:21] = 1.0  # ~1.3 % foreground, like a real curve band
+    gt[0, 1, 8:88, 100:101] = 1.0
+    gt_obj = torch.ones(1, 2)
+    overlap = torch.zeros(1, h, w)
+    valid = torch.ones(1, h, w)
+    opt = torch.optim.Adam([logits, obj_logits], lr=0.05)
+    parts: dict[str, float] = {}
+    for _ in range(120):
+        opt.zero_grad()
+        loss, parts = window_query_loss(
+            {"mask_logits": logits, "objectness_logits": obj_logits},
+            gt,
+            gt_obj,
+            overlap,
+            valid,
+        )
+        loss.backward()
+        opt.step()
+    assert parts["pos_weight"] > 10.0
+    assert parts["n_matched"] == 2
+    assert parts["dice_coef"] > 0.5, parts

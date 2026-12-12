@@ -26,12 +26,44 @@ import gc
 import json
 import math
 import os
+import platform
 import sys
 import time
 from pathlib import Path
 from typing import Any
 
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+def is_wsl() -> bool:
+    rel = platform.release().lower()
+    return "microsoft" in rel or "wsl" in rel
+
+
+def default_alloc_conf() -> str:
+    """`expandable_segments` is broken inside WSL2 (CUDA_ERROR_UNKNOWN in cuMemSetAccess).
+
+    Keep it on native Linux (less fragmentation for 10-20 GB windows) and turn
+    it off when the kernel release says Microsoft/WSL.
+    """
+    return "expandable_segments:False" if is_wsl() else "expandable_segments:True"
+
+
+def apply_alloc_conf() -> str:
+    """Set `PYTORCH_CUDA_ALLOC_CONF`, overriding an inherited expandable-segments flag on WSL."""
+    parts = [
+        p.strip()
+        for p in os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "").split(",")
+        if p.strip()
+    ]
+    if is_wsl():
+        parts = [p for p in parts if not p.lower().startswith("expandable_segments")]
+    if not any(p.lower().startswith("expandable_segments") for p in parts):
+        parts.append(default_alloc_conf())
+    conf = ",".join(parts)
+    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = conf
+    return conf
+
+
+apply_alloc_conf()
 
 import numpy as np
 import pandas as pd
@@ -71,6 +103,7 @@ from src.window_query_segmenter import (
     build_phase5_input,
     build_window_instance_targets,
     build_window_query_segmenter,
+    augment_v2_channels,
     compute_frozen_v2_maps,
     decode_masks_to_curves,
     estimate_attention_tokens,
@@ -186,6 +219,85 @@ def build_window_index(
     return idx
 
 
+def _rss_gb() -> float:
+    """Resident set size of this process in GB (Linux `/proc`, 0.0 elsewhere)."""
+    try:
+        with open("/proc/self/status", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    return float(line.split()[1]) / 1e6
+    except OSError:
+        pass
+    return 0.0
+
+
+class V2DiskCache:
+    """uint8 `(maps, rgb)` window cache with an LRU byte budget (`mode='train'`).
+
+    In train mode the frozen `v2` maps are recomputed for every sampled window
+    on every step; the cold path (TIFF decode + tiled v2 forward + GT build) is
+    the dominant part of the smoke `seconds_per_window`. Caching the maps plus
+    the decoded RGB crop as uint8 removes both from warm steps and is 4x
+    smaller than the float16 cache used by the overfit gate.
+    """
+
+    def __init__(self, root: str | Path | None, budget_gb: float = 0.0) -> None:
+        self.budget = max(0, int(float(budget_gb) * 1e9))
+        # A zero budget means "no cache", not "unbounded": an un-evicted cache
+        # would refill whatever disk/RAM the run was supposed to stay inside.
+        self.root = Path(root) if (root and self.budget) else None
+        self.bytes = 0
+        if self.root is not None:
+            self.root.mkdir(parents=True, exist_ok=True)
+            self.bytes = sum(p.stat().st_size for p in self.root.glob("*.npz"))
+
+    def _path(self, key: str) -> Path:
+        assert self.root is not None
+        return self.root / f"{key}.npz"
+
+    def get(self, key: str) -> tuple[np.ndarray, np.ndarray] | None:
+        if self.root is None:
+            return None
+        p = self._path(key)
+        if not p.is_file():
+            return None
+        try:
+            with np.load(p) as z:
+                return z["maps_u8"], z["rgb_u8"]
+        except (OSError, ValueError, KeyError):
+            p.unlink(missing_ok=True)
+            return None
+
+    def put(self, key: str, maps_u8: np.ndarray, rgb_u8: np.ndarray) -> None:
+        if self.root is None:
+            return
+        p = self._path(key)
+        tmp = p.with_suffix(".tmp.npz")
+        # The maps are smooth probabilities and the RGB crop is a rendered chart,
+        # so zlib shrinks a 1728x3500 window from ~36 MB to a few MB: the same
+        # budget caches several times more windows.
+        np.savez_compressed(tmp, maps_u8=maps_u8, rgb_u8=rgb_u8)
+        os.replace(tmp, p)
+        self.bytes += p.stat().st_size
+        self._evict(keep=p)
+
+    def _evict(self, keep: Path | None = None) -> None:
+        if not self.budget or self.bytes <= self.budget:
+            return
+        assert self.root is not None
+        for q in sorted(self.root.glob("*.npz"), key=lambda z: z.stat().st_mtime):
+            if self.bytes <= self.budget:
+                return
+            if keep is not None and q == keep:
+                continue
+            try:
+                sz = q.stat().st_size
+                q.unlink()
+                self.bytes -= sz
+            except OSError:
+                continue
+
+
 def _window_arrays(
     well: dict[str, Any],
     ya: int,
@@ -194,6 +306,7 @@ def _window_arrays(
     v2_model: Any,
     device: Any,
     v2_cache_dir: Path | None = None,
+    train_cache: V2DiskCache | None = None,
 ) -> tuple[np.ndarray, dict[str, Any], Any]:
     """Load one window: `7ch` input, GT instance targets, window object, `v2_c10` ridge."""
     zone = np.asarray(json.loads(well["zone"]), dtype=np.float64).reshape(-1, 4)
@@ -201,22 +314,41 @@ def _window_arrays(
     win = next(w for w in wins if w.y_score0 == int(ya))
     h = win.height
     w = int(well["width"])
-    with Image.open(well["path"]) as im:
-        rgb = np.asarray(im.convert("RGB").crop((0, win.y_ctx0, w, win.y_ctx1)), dtype=np.uint8)
-    if rgb.shape[0] != h:
-        raise RuntimeError(f"{well['wid']}: decoded rows {rgb.shape[0]} != window height {h}")
+    key = f"{well['wid']}_{win.y_ctx0}_{win.y_ctx1}_{w}"
+
+    rgb: np.ndarray | None = None
+    maps: np.ndarray | None = None
+    if train_cache is not None:
+        hit = train_cache.get(key)
+        if hit is not None and hit[1].shape[:2] == (h, w):
+            maps_u8, rgb = hit
+            maps = maps_u8.astype(np.float32) * (1.0 / 255.0)
+    if rgb is None:
+        # Pillow's `crop` still loads the whole TIFF, but cropping before
+        # `convert` avoids a second full-image RGB copy. The uint8 cache above
+        # is what actually removes the decode from warm steps.
+        with Image.open(well["path"]) as im:
+            rgb = np.asarray(
+                im.crop((0, win.y_ctx0, w, win.y_ctx1)).convert("RGB"), dtype=np.uint8
+            )
+        if rgb.shape[0] != h:
+            raise RuntimeError(f"{well['wid']}: decoded rows {rgb.shape[0]} != window height {h}")
     rel_u8 = np.rint(rel_x_values(w) * GX_LUT_SCALE).astype(np.uint8)
 
-    maps = None
-    if v2_cache_dir is not None:
-        cp = v2_cache_dir / f"{well['wid']}_{win.y_ctx0}_{win.y_ctx1}_{w}.npz"
-        if cp.is_file():
-            maps = np.load(cp)["maps"]
     if maps is None:
-        maps = compute_frozen_v2_maps(v2_model, rgb, rel_u8, device)
-        if v2_cache_dir is not None:
-            v2_cache_dir.mkdir(parents=True, exist_ok=True)
-            np.savez(cp, maps=maps)
+        cp = v2_cache_dir / f"{key}.npz" if v2_cache_dir is not None else None
+        if cp is not None and cp.is_file():
+            maps = np.load(cp)["maps"]
+        if maps is None:
+            maps = compute_frozen_v2_maps(v2_model, rgb, rel_u8, device)
+            if cp is not None:
+                v2_cache_dir.mkdir(parents=True, exist_ok=True)
+                np.savez(cp, maps=maps)
+        if train_cache is not None:
+            maps_u8 = np.clip(np.rint(np.asarray(maps, dtype=np.float32) * 255.0), 0.0, 255.0).astype(
+                np.uint8
+            )
+            train_cache.put(key, maps_u8, rgb)
     x7 = build_phase5_input(rgb, rel_u8, maps)
 
     parsed = [split_parts(c) for c in json.loads(well["curves"])]
@@ -224,11 +356,31 @@ def _window_arrays(
     return x7, tgt, win, maps[0]
 
 
-def _to_torch(batch_x: list[np.ndarray], tgts: list[dict[str, Any]], device: Any) -> tuple[Any, dict[str, Any]]:
+def _bucket_hw(height: int, width: int, *, h_bucket: int = 576, w_bucket: int = 256) -> tuple[int, int]:
+    """Fixed `(h, w)` bucket for a window, so cudnn autotunes a handful of shapes.
+
+    Interior windows are `1600 + 2*64 = 1728` rows, so with a 576 bucket the
+    whole run uses `1728 / 1152 / 576` heights instead of one shape per well.
+    """
+    h = int(math.ceil(max(1, int(height)) / float(h_bucket))) * int(h_bucket)
+    w = int(math.ceil(max(1, int(width)) / float(w_bucket))) * int(w_bucket)
+    return max(h, int(height)), max(w, int(width))
+
+
+def _to_torch(
+    batch_x: list[np.ndarray],
+    tgts: list[dict[str, Any]],
+    device: Any,
+    *,
+    bucket_hw: tuple[int, int] | None = None,
+) -> tuple[Any, dict[str, Any]]:
     """Pad one window to a `x32` multiple so backbone strides and GT masks align.
 
     ConvNeXt's stem uses `floor(H/4)`, so an unpadded odd width would give
     `floor(W/4) != ceil(W/4)` masks and the loss/dice einsum would crash.
+    `bucket_hw` rounds up to a fixed training shape (`cudnn.benchmark` would
+    otherwise re-tune every distinct well width, which dominated the A6000 step
+    time).
     """
     import torch
 
@@ -236,8 +388,14 @@ def _to_torch(batch_x: list[np.ndarray], tgts: list[dict[str, Any]], device: Any
         raise ValueError("Phase 5 training runs one 1600px window per step; batch padding is not supported")
     h = max(x.shape[1] for x in batch_x)
     w = max(x.shape[2] for x in batch_x)
-    pad_h = int(math.ceil(h / 32.0)) * 32
-    pad_w = int(math.ceil(w / 32.0)) * 32
+    if bucket_hw is not None:
+        pad_h = int(bucket_hw[0])
+        pad_w = int(bucket_hw[1])
+        if pad_h < h or pad_w < w:
+            raise ValueError(f"bucket_hw {bucket_hw} smaller than window {(h, w)}")
+    else:
+        pad_h = int(math.ceil(h / 32.0)) * 32
+        pad_w = int(math.ceil(w / 32.0)) * 32
     x_pad = np.zeros((1, len(INPUT_CHANNEL_NAMES), pad_h, pad_w), dtype=np.float32)
     x_pad[0, :, :h, :w] = batch_x[0]
     h4, w4 = pad_h // MASK_STRIDE, pad_w // MASK_STRIDE
@@ -288,7 +446,7 @@ def evaluate_windows(
             x7, tgt, win, ridge = _window_arrays(well, ya, yb, v2_model=v2_model, device=device, v2_cache_dir=v2_cache_dir)
             if cached_x7 is not None:
                 x7 = cached_x7
-            x_t, _ = _to_torch([x7], [tgt], device)
+            x_t, _ = _to_torch([x7], [tgt], device, bucket_hw=_bucket_hw(win.height, int(well["width"])))
             with torch.autocast("cuda", dtype=torch.bfloat16) if str(device).startswith("cuda") else _nullctx():
                 pred = model(x_t)
             masks = select_query_masks(
@@ -354,6 +512,18 @@ def _select_overfit_samples(
     return out
 
 
+def effective_grad_accum(mode: str, grad_accum: int) -> int:
+    """Optimizer updates per logged step.
+
+    `smoke`/`overfit` are small-set gates, not throughput benchmarks: with the
+    default `grad_accum=8` a 300-step overfit run did only 37 AdamW updates,
+    which is why `dice` never left its initial plateau. Every gate step must be
+    an update; the long `train` run keeps the requested accumulation.
+    """
+    g = max(1, int(grad_accum))
+    return 1 if str(mode) in ("smoke", "overfit") else g
+
+
 def run_phase5(
     *,
     data_root: str | Path,
@@ -374,6 +544,8 @@ def run_phase5(
     max_wells: int = 0,
     refresh_index: bool = False,
     v2_cache_dir: str | Path | None = None,
+    v2_cache_gb: float = 20.0,
+    augment: bool = True,
     auto_resume: bool = True,
     resume_ckpt: str = "",
     skip_sha_check: bool = False,
@@ -397,6 +569,13 @@ def run_phase5(
     cache_p = Path(v2_cache_dir) if v2_cache_dir else None
     if mode in ("overfit", "smoke") and cache_p is None:
         cache_p = out_p / "v2_window_cache"
+    # Train uses a separate uint8 cache: the overfit cache is float16 (accurate
+    # ridge for the snap) and only ever holds 10-20 windows.
+    train_cache = (
+        V2DiskCache((Path(v2_cache_dir) / "train_u8") if v2_cache_dir else out_p / "v2_train_cache", v2_cache_gb)
+        if mode == "train"
+        else None
+    )
 
     v2_path = Path(v2_weights) if v2_weights else Path(find("convnext_tiny_v2_b01_b10_ema.pt", str(data_root)))
     v2_sha = sha256_file(v2_path)
@@ -411,6 +590,13 @@ def run_phase5(
     use_cuda = str(device).startswith("cuda")
     if use_cuda:
         torch.backends.cudnn.benchmark = True
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        try:
+            torch.set_float32_matmul_precision("high")
+        except (AttributeError, RuntimeError):
+            pass
+    print(f"[phase5] alloc_conf={os.environ.get('PYTORCH_CUDA_ALLOC_CONF', '')} rss={_rss_gb():.2f}GB", flush=True)
     v2_model = load_frozen_v2_model(str(v2_path), device=device)
 
     attn_strides = tuple(int(s) for s in attn_strides)
@@ -433,8 +619,13 @@ def run_phase5(
     ema.eval()
 
     opt = torch.optim.AdamW(model.parameters(), lr=float(lr), weight_decay=0.01)
-    total_steps = max(1, int(epochs) * max(1, int(windows_per_epoch)) // max(1, int(grad_accum)))
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_steps, eta_min=1e-6)
+    accum = effective_grad_accum(mode, grad_accum)
+    if mode == "overfit":
+        total_opt_steps = max(1, int(overfit_steps) // accum)
+        print(f"[phase5] overfit grad_accum={accum} -> {total_opt_steps} optimizer steps", flush=True)
+    else:
+        total_opt_steps = max(1, int(epochs) * max(1, int(windows_per_epoch)) // accum)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_opt_steps, eta_min=1e-6)
 
     def _payload(epoch_index: int, chunk_pos: int, total_chunks: int, in_epoch: bool) -> dict[str, Any]:
         return build_ckpt_payload(
@@ -517,9 +708,16 @@ def run_phase5(
         t0 = time.time()
         model.train()
         opt.zero_grad(set_to_none=True)
+        data_s, step_s = 0.0, 0.0
         for k, (well, ya, yb) in enumerate(picks):
+            if use_cuda:
+                torch.cuda.synchronize()
+            d0 = time.time()
             x7, tgt, win, ridge = _window_arrays(well, ya, yb, v2_model=v2_model, device=device, v2_cache_dir=cache_p)
-            x_t, gt = _to_torch([x7], [tgt], device)
+            x_t, gt = _to_torch([x7], [tgt], device, bucket_hw=_bucket_hw(win.height, int(well["width"])))
+            if use_cuda:
+                torch.cuda.synchronize()
+            d1 = time.time()
             with torch.autocast("cuda", dtype=torch.bfloat16) if use_cuda else _nullctx():
                 pred = model(x_t)
                 loss, parts = window_query_loss(pred, gt["masks"], gt["obj"], gt["overlap"], gt["valid"])
@@ -528,20 +726,52 @@ def run_phase5(
             opt.step()
             opt.zero_grad(set_to_none=True)
             _ema_update(ema, model, float(ema_decay))
+            if use_cuda:
+                torch.cuda.synchronize()
+            data_s += d1 - d0
+            step_s += time.time() - d1
             global_step += 1
             print(
                 f"[smoke {k + 1}/{len(picks)}] {well['wid']} win@y={ya} W={well['width']} "
-                f"h={win.height} loss={parts['loss']:.3f} gt={int(parts['n_gt'])} t={(time.time() - t0):.1f}s",
+                f"h={win.height} loss={parts['loss']:.3f} dice={parts['dice_coef']:.3f} "
+                f"gt={int(parts['n_gt'])} t={(time.time() - t0):.1f}s",
                 flush=True,
             )
         per_window = (time.time() - t0) / max(1, len(picks))
+        # Second pass over the same windows: v2 maps + RGB crop are cached now,
+        # which is the steady state of the long train run (it is what the
+        # 10-14 h budget must be measured on).
+        warm_s = 0.0
+        for k, (well, ya, yb) in enumerate(picks):
+            if use_cuda:
+                torch.cuda.synchronize()
+            d0 = time.time()
+            x7, tgt, win, ridge = _window_arrays(well, ya, yb, v2_model=v2_model, device=device, v2_cache_dir=cache_p)
+            x_t, gt = _to_torch([x7], [tgt], device, bucket_hw=_bucket_hw(win.height, int(well["width"])))
+            with torch.autocast("cuda", dtype=torch.bfloat16) if use_cuda else _nullctx():
+                pred = model(x_t)
+                loss, parts = window_query_loss(pred, gt["masks"], gt["obj"], gt["overlap"], gt["valid"])
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+            opt.zero_grad(set_to_none=True)
+            _ema_update(ema, model, float(ema_decay))
+            if use_cuda:
+                torch.cuda.synchronize()
+            warm_s += time.time() - d0
+        per_window_warm = warm_s / max(1, len(picks))
         peak_gb = float(torch.cuda.max_memory_allocated() / 1e9) if use_cuda else 0.0
         rep = {
             "mode": "smoke",
             "windows": len(picks),
             "seconds_per_window": round(per_window, 3),
+            "seconds_per_window_warm": round(per_window_warm, 3),
+            "data_seconds_per_window": round(data_s / max(1, len(picks)), 3),
+            "step_seconds_per_window": round(step_s / max(1, len(picks)), 3),
             "peak_vram_gb": round(peak_gb, 3),
-            "est_full_run_hours": round(per_window * int(windows_per_epoch) * int(epochs) / 3600.0, 2),
+            "est_full_run_hours": round(per_window_warm * int(windows_per_epoch) * int(epochs) / 3600.0, 2),
+            "est_full_run_hours_cold": round(per_window * int(windows_per_epoch) * int(epochs) / 3600.0, 2),
+            "estimate_basis": "warm_cache",
             "v2_sha": v2_sha,
             "channels": list(INPUT_CHANNEL_NAMES),
             "backbone": backbone,
@@ -557,24 +787,31 @@ def run_phase5(
     if mode == "overfit":
         picks = _select_overfit_samples(wells, idx, int(overfit_windows))
         samples: list[tuple[dict[str, Any], int, int, np.ndarray]] = []
-        prepared: list[tuple[np.ndarray, dict[str, Any]]] = []
+        prepared: list[tuple[np.ndarray, dict[str, Any], tuple[int, int]]] = []
         for well, ya, yb in picks:
             x7, tgt, win, ridge = _window_arrays(well, ya, yb, v2_model=v2_model, device=device, v2_cache_dir=cache_p)
+            # float16 halves the resident set (16 x 169 MB -> 1.4 GB) and the
+            # cast happens inside `_to_torch` anyway.
+            x7 = np.asarray(x7, dtype=np.float16)
             samples.append((well, ya, yb, x7))
-            prepared.append((x7, tgt))
-        print(f"[phase5 overfit] prepared {len(samples)} windows (cache={cache_p})", flush=True)
+            prepared.append((x7, tgt, _bucket_hw(win.height, int(well["width"]))))
+        print(
+            f"[phase5 overfit] prepared {len(samples)} windows (cache={cache_p}) rss={_rss_gb():.2f}GB",
+            flush=True,
+        )
+        gc.collect()
         model.train()
         opt.zero_grad(set_to_none=True)
         last_step, last_s = 0, time.time()
         t0 = time.time()
         for step in range(int(overfit_steps)):
-            x7b, tgt = prepared[step % len(prepared)]
-            x_t, gt = _to_torch([x7b], [tgt], device)
+            x7b, tgt, bucket = prepared[step % len(prepared)]
+            x_t, gt = _to_torch([x7b], [tgt], device, bucket_hw=bucket)
             with torch.autocast("cuda", dtype=torch.bfloat16) if use_cuda else _nullctx():
                 pred = model(x_t)
                 loss, parts = window_query_loss(pred, gt["masks"], gt["obj"], gt["overlap"], gt["valid"])
-            (loss / max(1, int(grad_accum))).backward()
-            if (step + 1) % max(1, int(grad_accum)) == 0 or step + 1 == int(overfit_steps):
+            (loss / float(accum)).backward()
+            if (step + 1) % accum == 0 or step + 1 == int(overfit_steps):
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step()
                 opt.zero_grad(set_to_none=True)
@@ -584,7 +821,13 @@ def run_phase5(
                 last_step, last_s = _maybe_save(0, step + 1, int(overfit_steps), last_step, last_s)
             if step == 0 or (step + 1) % max(1, int(log_every)) == 0:
                 loss_hist.append({"step": float(step + 1), **{k: float(v) for k, v in parts.items()}})
-                print(f"[overfit {step + 1}/{overfit_steps}] loss={parts['loss']:.3f} dice={parts['dice']:.3f} gt={int(parts['n_gt'])}", flush=True)
+                print(
+                    f"[overfit {step + 1}/{overfit_steps}] loss={parts['loss']:.3f} "
+                    f"dice={parts['dice']:.3f} dice_coef={parts['dice_coef']:.3f} "
+                    f"focal={parts['mask_focal']:.3f} pw={parts['pos_weight']:.1f} "
+                    f"gt={int(parts['n_gt'])} rss={_rss_gb():.2f}GB",
+                    flush=True,
+                )
             if int(overfit_eval_every) > 0 and (step + 1) % int(overfit_eval_every) == 0:
                 pqs = evaluate_windows(ema, device, samples, v2_model=v2_model, v2_cache_dir=cache_p, obj_thr=obj_thr, mask_thr=mask_thr)
                 gate = overfit_gate_decision(pqs, threshold=float(overfit_threshold), min_windows=min(10, len(samples)))
@@ -625,15 +868,23 @@ def run_phase5(
             i = chunks[ci]
             well = wells[idx["well_ids"][i]]
             x7, tgt, win, ridge = _window_arrays(
-                well, int(idx["ya"][i]), int(idx["yb"][i]), v2_model=v2_model, device=device, v2_cache_dir=cache_p
+                well,
+                int(idx["ya"][i]),
+                int(idx["yb"][i]),
+                v2_model=v2_model,
+                device=device,
+                v2_cache_dir=cache_p,
+                train_cache=train_cache,
             )
-            x_t, gt = _to_torch([x7], [tgt], device)
+            if augment:
+                augment_v2_channels(x7, rng)
+            x_t, gt = _to_torch([x7], [tgt], device, bucket_hw=_bucket_hw(win.height, int(well["width"])))
             with torch.autocast("cuda", dtype=torch.bfloat16) if use_cuda else _nullctx():
                 pred = model(x_t)
                 loss, parts = window_query_loss(pred, gt["masks"], gt["obj"], gt["overlap"], gt["valid"])
-            (loss / max(1, int(grad_accum))).backward()
+            (loss / float(accum)).backward()
             ep_losses.append(parts["loss"])
-            if (ci + 1) % max(1, int(grad_accum)) == 0 or ci + 1 == len(chunks):
+            if (ci + 1) % accum == 0 or ci + 1 == len(chunks):
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step()
                 opt.zero_grad(set_to_none=True)
@@ -645,7 +896,9 @@ def run_phase5(
                 mean_recent = float(np.mean(ep_losses[-max(1, log_every):])) if ep_losses else 0.0
                 print(
                     f"[phase5 ep={ep} {ci + 1}/{len(chunks)}] step={global_step} loss={mean_recent:.4f} "
-                    f"gt={int(parts['n_gt'])} elapsed={(time.time() - ep_t0) / 60.0:.1f}min",
+                    f"dice_coef={parts['dice_coef']:.3f} gt={int(parts['n_gt'])} "
+                    f"cache={train_cache.bytes / 1e9:.1f}GB rss={_rss_gb():.2f}GB "
+                    f"elapsed={(time.time() - ep_t0) / 60.0:.1f}min",
                     flush=True,
                 )
                 (out_p / "phase5_heartbeat.json").write_text(
@@ -711,6 +964,17 @@ def main() -> None:
     ap.add_argument("--max-wells", type=int, default=0)
     ap.add_argument("--refresh-index", action="store_true")
     ap.add_argument("--v2-cache-dir", default="")
+    ap.add_argument(
+        "--v2-cache-gb",
+        type=float,
+        default=20.0,
+        help="LRU budget for the uint8 train-mode v2/rgb cache (0 disables it)",
+    )
+    ap.add_argument(
+        "--no-augment",
+        action="store_true",
+        help="disable train-only jitter of the frozen v2 channels (never used by gates/inference)",
+    )
     ap.add_argument("--resume", default="")
     ap.add_argument("--no-auto-resume", action="store_true")
     ap.add_argument("--skip-sha-check", action="store_true")
@@ -746,6 +1010,8 @@ def main() -> None:
         max_wells=args.max_wells,
         refresh_index=bool(args.refresh_index),
         v2_cache_dir=args.v2_cache_dir or None,
+        v2_cache_gb=args.v2_cache_gb,
+        augment=not args.no_augment,
         auto_resume=not args.no_auto_resume,
         resume_ckpt=args.resume,
         skip_sha_check=bool(args.skip_sha_check),

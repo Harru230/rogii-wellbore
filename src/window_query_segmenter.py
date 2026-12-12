@@ -65,6 +65,9 @@ INPUT_CHANNEL_NAMES: tuple[str, ...] = (
     "v2_mult2",
 )
 V2_FROZEN_CHANNELS: tuple[int, int, int] = (0, 2, 3)  # logits -> c10, valley, mult2
+# Index (in `INPUT_CHANNEL_NAMES`) of the frozen v2 maps inside the 7ch input.
+V2_INPUT_CHANNELS: tuple[int, int, int] = (4, 5, 6)
+DEFAULT_POS_WEIGHT_CAP = 1000.0
 
 
 @dataclass(frozen=True)
@@ -806,6 +809,42 @@ def build_phase5_input(
     return np.concatenate([img.transpose(2, 0, 1), rx[None], maps], axis=0)
 
 
+def augment_v2_channels(
+    x7: np.ndarray,
+    rng: np.random.Generator,
+    *,
+    scale_range: tuple[float, float] = (0.85, 1.15),
+    shift: float = 0.02,
+    noise_std: float = 0.02,
+    channel_drop_p: float = 0.10,
+    channels: Sequence[int] = V2_INPUT_CHANNELS,
+) -> np.ndarray:
+    """Train-only jitter of the three frozen `v2` channels, in place.
+
+    `v2_c10 / valley / mult2` are computed by an in-sample model (`b01..b10`),
+    so Phase 5 sees maps that are sharper and cleaner than at test time. Small
+    per-channel scale/shift/noise plus channel dropout forces the model to keep
+    using RGB and makes the `v2` stack less of a shortcut. Inference and the
+    overfit gate never call this.
+    """
+    x = np.asarray(x7)
+    if not np.issubdtype(x.dtype, np.floating):
+        raise TypeError(f"augment_v2_channels expects a float input, got {x.dtype}")
+    lo, hi = float(scale_range[0]), float(scale_range[1])
+    for ch in channels:
+        if ch >= x.shape[0]:
+            continue
+        band = x[ch]
+        band *= float(rng.uniform(lo, hi))
+        band += float(rng.uniform(-shift, shift))
+        if noise_std > 0.0:
+            band += rng.standard_normal(band.shape, dtype=band.dtype) * float(noise_std)
+        if channel_drop_p > 0.0 and rng.random() < float(channel_drop_p):
+            band.fill(0.0)
+        np.clip(band, 0.0, 1.0, out=band)
+    return x
+
+
 def estimate_attention_tokens(
     height: int,
     width: int,
@@ -1026,8 +1065,27 @@ def window_query_loss(
     w_focal: float = 2.0,
     w_cls: float = 1.0,
     overlap_weight: float = 3.0,
+    focal_alpha: float = 0.25,
+    focal_gamma: float = 2.0,
+    pos_weight: float = 0.0,
+    pos_weight_cap: float = DEFAULT_POS_WEIGHT_CAP,
 ) -> tuple[Any, dict[str, float]]:
-    """Matched Dice + focal mask loss (crossing pixels x3) + focal objectness."""
+    """Matched Dice + class-balanced focal mask loss + focal objectness.
+
+    A curve band is ~0.2-0.5 % of the decoder grid. The old un-normalised focal
+    term therefore summed ~99.8 % background and pushed every logit to -inf
+    within a few steps, after which the Dice term had no sigmoid gradient left
+    to recover the mask (`dice` froze at 0.94-0.99 = coefficient ~0.01-0.06).
+
+    Two changes fix that:
+
+    * the foreground cell weight is scaled by `n_neg / n_pos` (the usual
+      `BCEWithLogitsLoss(pos_weight=...)`), so positives and background
+      contribute comparable gradient mass,
+    * Dice is vectorised over all matched pairs (fp32, no per-pair CPU sync).
+
+    `pos_weight=0` means auto-balance; a positive value overrides it.
+    """
     import torch
     import torch.nn.functional as F
 
@@ -1037,38 +1095,57 @@ def window_query_loss(
     if b != 1:
         raise ValueError("window_query_loss expects batch size 1 (one 1600px window per step)")
     k = int(gt_masks.shape[1])
-    prob = torch.sigmoid(logits)
+    if k > q:
+        _warn_more_gt_than_queries(k, q)
+    # fp32 masks: bf16 sums over ~4e5 cells per query are not trustworthy.
+    logits_f = logits.float()
+    prob = torch.sigmoid(logits_f)
     weight = 1.0 + float(overlap_weight) * overlap.float()
-    mask_w = (valid.float() * weight).unsqueeze(1)
+    mask_w = valid.float() * weight  # (b, h, w)
 
     pairs = hungarian_curve_matching(prob, gt_masks, torch.sigmoid(obj_logits))
     matched = torch.zeros((b, q), dtype=torch.bool, device=logits.device)
     gi = torch.zeros((b, q), dtype=torch.long, device=logits.device)
+    tgt_masks = torch.zeros_like(logits_f)
+    qi_list: list[int] = []
+    kj_list: list[int] = []
     for qi, kj in pairs:
         matched[0, qi] = True
         gi[0, qi] = kj
-
-    tgt_masks = torch.zeros_like(logits)
-    for qi, kj in pairs:
         tgt_masks[0, qi] = gt_masks[0, kj].float()
+        qi_list.append(int(qi))
+        kj_list.append(int(kj))
+    n_pairs = len(qi_list)
 
     denom = mask_w.sum().clamp_min(1.0)
-    # focal BCE (alpha=0.25, gamma=2) on masks, weighted by valid * overlap
-    bce = F.binary_cross_entropy_with_logits(logits, tgt_masks, reduction="none")
-    pt = torch.where(tgt_masks > 0.5, prob, 1.0 - prob)
-    focal = (0.25 * (1.0 - pt).pow(2.0) * bce * mask_w).sum() / denom
+    pos = tgt_masks > 0.5
+    pt = torch.where(pos, prob, 1.0 - prob)
+    cell = (1.0 - pt).pow(float(focal_gamma)) * F.binary_cross_entropy_with_logits(
+        logits_f, tgt_masks, reduction="none"
+    )
+    n_pos = pos.sum()
+    if float(pos_weight) > 0.0:
+        pw = float(pos_weight)
+    else:
+        n_neg = pos.numel() - n_pos
+        pw = float((n_neg / n_pos.clamp_min(1).float()).clamp_(1.0, float(pos_weight_cap)))
+    pos_term = (cell * pos).sum() * float(focal_alpha) * pw
+    neg_term = (cell * (~pos)).sum() * (1.0 - float(focal_alpha))
+    focal = (pos_term + neg_term) / denom
 
-    dice_loss = logits.new_zeros(())
-    n_pairs = 0
-    for qi, kj in pairs:
-        pm = prob[0, qi]
-        gm = gt_masks[0, kj].float()
-        wgt = mask_w[0, 0]
-        inter = (pm * gm * wgt).sum()
-        dice_loss = dice_loss + (1.0 - (2.0 * inter + 1.0) / ((pm * wgt).sum() + (gm * wgt).sum() + 1.0))
-        n_pairs += 1
+    dice_loss = logits_f.new_zeros(())
+    dice_coef = 0.0
     if n_pairs:
-        dice_loss = dice_loss / n_pairs
+        qi_t = torch.as_tensor(qi_list, dtype=torch.long, device=logits.device)
+        kj_t = torch.as_tensor(kj_list, dtype=torch.long, device=logits.device)
+        pm = prob[0].index_select(0, qi_t)  # (P, h, w)
+        gm = gt_masks[0].float().index_select(0, kj_t)
+        w2 = mask_w[0]
+        inter = (pm * gm * w2).sum((-1, -2))
+        den = (pm * w2).sum((-1, -2)) + (gm * w2).sum((-1, -2))
+        dice = (2.0 * inter + 1.0) / (den + 1.0)
+        dice_loss = (1.0 - dice).mean()
+        dice_coef = float(dice.mean().detach().item())
 
     if k:
         tgt = torch.zeros((b, q), dtype=torch.float32, device=obj_logits.device)
@@ -1081,12 +1158,29 @@ def window_query_loss(
     parts = {
         "loss": float(total.detach().item()),
         "dice": float(dice_loss.detach().item()),
+        "dice_coef": dice_coef,
         "mask_focal": float(focal.detach().item()),
         "obj_focal": float(cls_focal.detach().item()),
+        "pos_weight": float(pw),
         "n_gt": float(k),
         "n_matched": float(n_pairs),
     }
     return total, parts
+
+
+_GT_OVER_QUERY_WARNED = False
+
+
+def _warn_more_gt_than_queries(k: int, q: int) -> None:
+    global _GT_OVER_QUERY_WARNED
+    if _GT_OVER_QUERY_WARNED:
+        return
+    _GT_OVER_QUERY_WARNED = True
+    print(
+        f"[window_query_loss] WARNING {k} GT curves > {q} queries in one window; "
+        "the extra GT cannot be matched. Raise --n-queries.",
+        flush=True,
+    )
 
 
 def _focal_bce(logits: Any, target: Any, alpha: float = 0.25, gamma: float = 2.0) -> Any:

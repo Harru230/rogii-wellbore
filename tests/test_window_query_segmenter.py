@@ -310,3 +310,26 @@ def test_overfit_gate_requires_threshold_and_min_windows() -> None:
     assert too_low["passed"] is False
     nothing = overfit_gate_decision([None, None], threshold=0.90, min_windows=1)
     assert nothing["passed"] is False and nothing["mean_pq"] == 0.0
+
+
+def test_augment_v2_channels_only_touches_frozen_maps() -> None:
+    from src.window_query_segmenter import augment_v2_channels
+
+    rng0 = np.random.default_rng(0)
+    x7 = rng0.random((7, 24, 32)).astype(np.float32)
+    before = x7.copy()
+    out = augment_v2_channels(x7, np.random.default_rng(1), channel_drop_p=0.0)
+    assert out is x7
+    # RGB + rel_x must be untouched, the three frozen v2 channels must move.
+    assert np.array_equal(x7[:4], before[:4])
+    assert not np.array_equal(x7[4:], before[4:])
+    assert float(x7[4:].min()) >= 0.0 and float(x7[4:].max()) <= 1.0
+
+
+def test_augment_v2_channels_dropout_can_zero_a_channel() -> None:
+    from src.window_query_segmenter import augment_v2_channels
+
+    x7 = np.ones((7, 8, 8), dtype=np.float32)
+    augment_v2_channels(x7, np.random.default_rng(0), noise_std=0.0, channel_drop_p=1.0)
+    assert np.array_equal(x7[4:], np.zeros((3, 8, 8), dtype=np.float32))
+    assert np.array_equal(x7[:4], np.ones((4, 8, 8), dtype=np.float32))

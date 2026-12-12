@@ -9,6 +9,7 @@
 #   W2=/path/convnext_tiny_v2_b01_b10_ema.pt
 #   OUT=/path/to/run_dir        (default: $HOME/rogii_autopilot_runs/<timestamp>)
 #   PHASE5_EPOCHS=3             PHASE5_WINDOWS=4000
+#   PHASE5_V2_CACHE_GB=40       uint8 train-mode v2/rgb LRU cache budget (0 disables)
 #   PHASE5_FULL_TRAIN=1         set 0 for the gates only (smoke + overfit)
 #   PHASE5_FUSION=1             set 0 to skip the four-stream fusion-ranker
 #   PHASE5_PARITY=1             set 0 to skip the 50-well eval==sub audit
@@ -154,7 +155,7 @@ try:
         "cuda_available": bool(torch.cuda.is_available()),
         "cuda_version": torch.version.cuda,
         "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
-        "vram_gb": round(torch.cuda.get_device_properties(0).total_mem / 1e9, 2) if torch.cuda.is_available() else None,
+        "vram_gb": round(torch.cuda.get_device_properties(0).total_memory / 1e9, 2) if torch.cuda.is_available() else None,
         "bf16": bool(torch.cuda.is_bf16_supported()) if torch.cuda.is_available() else False,
     }
 except Exception as exc:
@@ -174,7 +175,7 @@ if [ "${SKIP_PYTEST:-0}" != "1" ]; then
   set +e
   "$PY" -m pytest -q tests/test_window_query_segmenter_torch.py tests/test_phase5_infer.py \
       tests/test_phase5_streams.py tests/test_phase5_scripts.py tests/test_phase5_lazy_imports.py \
-      tests/test_window_query_segmenter.py \
+      tests/test_window_query_segmenter.py tests/test_train_phase5_query_inst.py \
       > "$OUT/logs/pytest.log" 2>&1
   RC=$?
   set -e
@@ -237,6 +238,7 @@ if [ "${PHASE5_FULL_TRAIN:-1}" = "1" ]; then
     --data-root "$DATA" --out-dir "$OUT/phase5/train" --v2-weights "$W2" \
     --mode train --epochs "${PHASE5_EPOCHS:-3}" --windows-per-epoch "${PHASE5_WINDOWS:-4000}" \
     --attn-stride 16,32 --grad-checkpointing \
+    --v2-cache-gb "${PHASE5_V2_CACHE_GB:-40}" \
     >> "$OUT/logs/phase5_train.log" 2>&1
   RC=$?
   set -e
