@@ -75,13 +75,56 @@ def test_build_window_index_weights_and_cache(tmp_path: Path) -> None:
     assert full_again["n_windows"] == 4
 
 
-def test_select_overfit_samples_prefers_many_curves(tmp_path: Path) -> None:
-    wells = [_well("w1", 200, 3300, 1), _well("w2", 200, 3300, 6)]
+def test_select_overfit_samples_is_a_stratified_mix(tmp_path: Path) -> None:
+    wells = [_well("w1", 200, 3300, 1), _well("w2", 200, 3300, 4), _well("w3", 200, 3300, 7)]
     idx = build_window_index(wells, tmp_path)
-    picks = _select_overfit_samples(wells, idx, 3)
-    assert len(picks) == 3
-    assert picks[0][0]["wid"] == "w2"
+    picks = _select_overfit_samples(wells, idx, 6)
+    assert len(picks) == 6
+    # The gate must not be only the 24-34 curve extremes: round-robin covers
+    # the 1-2 / 3-4 / >=5 buckets.
+    assert {p[0]["wid"] for p in picks} == {"w1", "w2", "w3"}
     assert all(isinstance(p[1], int) and isinstance(p[2], int) for p in picks)
+    # `stratif=False` keeps the old hardest-first order (smoke timing pass).
+    hard = _select_overfit_samples(wells, idx, 3, stratify=False)
+    assert all(p[0]["wid"] == "w3" for p in hard)
+
+
+def test_select_train_pool_is_deterministic_and_unique() -> None:
+    from scripts.train_phase5_query_inst import _select_train_pool
+
+    idx = {"n_windows": 1000, "weights": [1.0] * 1000}
+    a = _select_train_pool(idx, 120, seed=7)
+    b = _select_train_pool(idx, 120, seed=7)
+    assert a == b
+    assert len(a) == 120
+    assert len(set(a)) == 120
+    assert _select_train_pool(idx, 2000, seed=7).__len__() == 1000
+
+
+def test_oracle_decode_pq_recovers_synthetic_gt() -> None:
+    from src.window_query_segmenter import (
+        ScoringWindow,
+        build_window_instance_targets,
+        rasterize_parts,
+    )
+    from scripts.train_phase5_query_inst import oracle_decode_pq
+
+    h, w = 240, 200
+    y = np.arange(10, h - 10, dtype=np.float64)
+    curve = np.column_stack([40.0 + 0.4 * y, y])
+    win = ScoringWindow(index=0, y_score0=0, y_score1=h, y_ctx0=0, y_ctx1=h)
+    zone = np.array([[0.0, 0.0, float(w), float(h)]], dtype=np.float64)
+    tgt = build_window_instance_targets([[curve]], zone, win, w)
+    ridge = rasterize_parts([curve], h, w, stride=1, radius=1.2).astype(np.float32)
+    well = {
+        "wid": "synthetic",
+        "width": w,
+        "zone": json.dumps(zone.tolist()),
+        "curves": json.dumps([curve.tolist()]),
+    }
+    pq, n_pred = oracle_decode_pq(tgt, ridge, win, well)
+    assert n_pred == 1
+    assert pq is not None and pq > 0.95
 
 
 def test_effective_grad_accum_collapses_gate_modes() -> None:

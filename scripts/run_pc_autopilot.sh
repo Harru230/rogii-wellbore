@@ -8,7 +8,8 @@
 #   W1=/path/resnet34d_b01_b10_ema.pt
 #   W2=/path/convnext_tiny_v2_b01_b10_ema.pt
 #   OUT=/path/to/run_dir        (default: $HOME/rogii_autopilot_runs/<timestamp>)
-#   PHASE5_EPOCHS=3             PHASE5_WINDOWS=4000
+#   PHASE5_EPOCHS=5             PHASE5_WINDOWS=2400      PHASE5_GRAD_ACCUM=4
+#                               (fixed warm pool: one cold pass + 5 warm epochs ~= 10-13 h on A6000)
 #   PHASE5_V2_CACHE_GB=40       uint8 train-mode v2/rgb LRU cache budget (0 disables)
 #   PHASE5_FULL_TRAIN=1         set 0 for the gates only (smoke + overfit)
 #   PHASE5_FUSION=1             set 0 to skip the four-stream fusion-ranker
@@ -203,12 +204,14 @@ fi
 cp -f "$OUT/phase5/smoke/phase5_smoke_report.json" "$OUT/" 2>/dev/null || true
 
 # ---------------------------------------------------------------- 6. overfit gate
-say "6/8 Phase 5 overfit gate (16 windows, target mean_pq > 0.90)"
+say "6/8 Phase 5 overfit gate (8 mixed windows, oracle decode + raw model, target mean_pq > 0.90)"
 set +e
 "$PY" -u scripts/train_phase5_query_inst.py \
   --data-root "$DATA" --out-dir "$OUT/phase5/overfit" --v2-weights "$W2" \
-  --mode overfit --overfit-windows 16 --overfit-steps 300 --overfit-eval-every 100 \
-  --overfit-threshold 0.90 --attn-stride 16,32 --grad-checkpointing \
+  --mode overfit --overfit-windows 8 --overfit-steps 1200 --overfit-eval-every 200 \
+  --overfit-threshold 0.90 --oracle-threshold 0.95 \
+  --backbone-lr-mult 0.15 --warmup-steps 100 \
+  --attn-stride 16,32 --grad-checkpointing \
   > "$OUT/logs/phase5_overfit.log" 2>&1
 RC=$?
 set -e
@@ -232,11 +235,12 @@ STATUS_SELFTRAIN="skipped"
 P5_CKPT="$OUT/phase5/train/phase5_query_inst_ema.pt"
 
 if [ "${PHASE5_FULL_TRAIN:-1}" = "1" ]; then
-  say "7/8 Phase 5 full train (b01..b10, ${PHASE5_EPOCHS:-3} epochs)"
+  say "7/8 Phase 5 full train (b01..b10, ${PHASE5_EPOCHS:-5} epochs x ${PHASE5_WINDOWS:-2400} pool)"
   set +e
   "$PY" -u scripts/train_phase5_query_inst.py \
     --data-root "$DATA" --out-dir "$OUT/phase5/train" --v2-weights "$W2" \
-    --mode train --epochs "${PHASE5_EPOCHS:-3}" --windows-per-epoch "${PHASE5_WINDOWS:-4000}" \
+    --mode train --epochs "${PHASE5_EPOCHS:-5}" --windows-per-epoch "${PHASE5_WINDOWS:-2400}" \
+    --grad-accum "${PHASE5_GRAD_ACCUM:-4}" \
     --attn-stride 16,32 --grad-checkpointing \
     --v2-cache-gb "${PHASE5_V2_CACHE_GB:-40}" \
     >> "$OUT/logs/phase5_train.log" 2>&1

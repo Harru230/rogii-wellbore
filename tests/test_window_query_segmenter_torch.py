@@ -203,6 +203,11 @@ def test_loss_recovers_sparse_masks_in_a_few_steps() -> None:
         )
         loss.backward()
         opt.step()
-    assert parts["pos_weight"] > 10.0
+    # Point sampling stratifies half the cells onto GT foreground, so the
+    # class-balanced BCE must fall and Dice must rise without a huge pos_weight.
     assert parts["n_matched"] == 2
+    assert parts["mask_bce"] < 2.5, parts
     assert parts["dice_coef"] > 0.5, parts
+    pred = {"mask_logits": logits.detach(), "objectness_logits": obj_logits.detach()}
+    masks = select_query_masks(pred, obj_thr=0.5, mask_thr=0.45, min_area=1)
+    assert len(masks) >= 2, "objectness must clear the inference threshold after the overfit steps"

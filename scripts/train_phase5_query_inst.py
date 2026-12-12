@@ -297,6 +297,17 @@ class V2DiskCache:
             except OSError:
                 continue
 
+    def clear(self) -> None:
+        """Drop every cached window (used when a fresh, fixed train pool is built)."""
+        if self.root is None:
+            return
+        for q in self.root.glob("*.npz"):
+            try:
+                q.unlink()
+            except OSError:
+                continue
+        self.bytes = 0
+
 
 def _window_arrays(
     well: dict[str, Any],
@@ -435,12 +446,18 @@ def evaluate_windows(
     v2_cache_dir: Path | None,
     obj_thr: float = 0.5,
     mask_thr: float = 0.45,
-) -> list[float | None]:
-    """Decode + official `Curve-PQ` on already-cached/loaded windows (batch 1)."""
+) -> list[dict[str, Any]]:
+    """Decode + official `Curve-PQ` on already-cached/loaded windows (batch 1).
+
+    Returns per-window diagnostics, not just PQ: a `0.0` gate is uninformative
+    unless we know whether it was zero selected masks (`p_obj` below `obj_thr`),
+    zero decoded curves, or wrong geometry.
+    """
     import torch
 
+    was_training = bool(getattr(model, "training", False))
     model.eval()
-    out: list[float | None] = []
+    out: list[dict[str, Any]] = []
     with torch.inference_mode():
         for well, ya, yb, cached_x7 in samples:
             x7, tgt, win, ridge = _window_arrays(well, ya, yb, v2_model=v2_model, device=device, v2_cache_dir=v2_cache_dir)
@@ -449,6 +466,8 @@ def evaluate_windows(
             x_t, _ = _to_torch([x7], [tgt], device, bucket_hw=_bucket_hw(win.height, int(well["width"])))
             with torch.autocast("cuda", dtype=torch.bfloat16) if str(device).startswith("cuda") else _nullctx():
                 pred = model(x_t)
+            obj = torch.sigmoid(pred["objectness_logits"])[0].float()
+            mask_prob_max = float(torch.sigmoid(pred["mask_logits"]).max().item())
             masks = select_query_masks(
                 pred,
                 obj_thr=obj_thr,
@@ -466,8 +485,22 @@ def evaluate_windows(
                 int(well["width"]),
                 zone=zone_local if zone_local.size else None,
             )
-            out.append(pq if pq is None else float(pq))
-    model.train()
+            out.append(
+                {
+                    "well": str(well["wid"]),
+                    "ya": int(ya),
+                    "pq": float(pq) if pq is not None else None,
+                    "n_pred_curves": int(len(curves)),
+                    "n_gt_curves": int(tgt["n_curves"]),
+                    "n_selected_masks": int(len(masks)),
+                    "p_obj_min": float(obj.min().item()),
+                    "p_obj_mean": float(obj.mean().item()),
+                    "p_obj_max": float(obj.max().item()),
+                    "mask_prob_max": mask_prob_max,
+                }
+            )
+    if was_training:
+        model.train()
     return out
 
 
@@ -495,21 +528,84 @@ def _select_overfit_samples(
     wells: list[dict[str, Any]],
     idx: dict[str, Any],
     n_windows: int,
+    *,
+    stratify: bool = True,
 ) -> list[tuple[dict[str, Any], int, int]]:
-    """Pick the hardest windows: most curves first (shared stems/crossings live there)."""
-    order = sorted(range(len(idx["weights"])), key=lambda i: (-idx["n_curves"][i], idx["weights"][i]))
-    out: list[tuple[dict[str, Any], int, int]] = []
+    """Pick a small, representative gate set (not only the 24-34-curve extremes).
+
+    A gate made only of the densest windows tests the shared-stem/crossing case
+    but says nothing about the common 1-3 curve window. With `stratify` the
+    picker round-robins three curve-count buckets (1-2, 3-4, >=5) and takes the
+    hardest window inside each, so a failed gate cannot hide behind one regime.
+
+    `stratify=False` keeps the old "hardest first" order (smoke timing pass).
+    """
+    rows: list[tuple[dict[str, Any], int, int, int, float]] = []
     seen: set[tuple[str, int]] = set()
-    for i in order:
+    for i in range(len(idx["weights"])):
         well = wells[idx["well_ids"][i]]
         key = (well["wid"], int(idx["ya"][i]))
         if key in seen:
             continue
         seen.add(key)
-        out.append((well, int(idx["ya"][i]), int(idx["yb"][i])))
-        if len(out) >= int(n_windows):
+        rows.append(
+            (
+                well,
+                int(idx["ya"][i]),
+                int(idx["yb"][i]),
+                int(idx["n_curves"][i]),
+                float(idx["weights"][i]),
+            )
+        )
+    if n_windows <= 0:
+        return []
+    if not stratify:
+        rows.sort(key=lambda r: (-r[3], -r[4]))
+        return [(w, a, b) for w, a, b, _, _ in rows[: int(n_windows)]]
+
+    # Hardest-first inside each bucket; round-robin across buckets so the gate
+    # mix is balanced even when one bucket is much larger than the others.
+    buckets = {
+        "low": sorted((r for r in rows if r[3] <= 2), key=lambda r: (-r[4], -r[3])),
+        "mid": sorted((r for r in rows if 3 <= r[3] <= 4), key=lambda r: (-r[4], -r[3])),
+        "high": sorted((r for r in rows if r[3] >= 5), key=lambda r: (-r[4], -r[3])),
+    }
+    queues = [buckets[k] for k in ("low", "mid", "high") if buckets[k]]
+    out: list[tuple[dict[str, Any], int, int]] = []
+    pos = 0
+    while len(out) < int(n_windows) and any(queues):
+        q = queues[pos % len(queues)]
+        if q:
+            w, a, b, _, _ = q.pop(0)
+            out.append((w, a, b))
+        pos += 1
+        if not any(queues):
             break
     return out
+
+
+def _select_train_pool(idx: dict[str, Any], size: int, seed: int) -> list[int]:
+    """Fixed, weighted pool of `(well, window)` indices reused across epochs.
+
+    The old loop re-sampled 4000 fresh windows every epoch, so the uint8 cache
+    almost never hit (two 4k draws from ~194k overlap by ~80 windows) and every
+    epoch paid the cold `v2` + TIFF cost (~38 h for 3x4000). Sampling one pool
+    once and reshaping it per epoch turns epochs 2..E into warm cache passes.
+    """
+    n = max(0, int(size))
+    total = int(idx["n_windows"])
+    if n <= 0 or total <= 0:
+        return []
+    w = np.asarray(idx["weights"], dtype=np.float64)
+    w = w / float(w.sum())
+    rng = np.random.default_rng(int(seed))
+    if n >= total:
+        # A pool larger than the index is just a weighted permutation of all
+        # windows; drawing with replacement and de-duplicating would silently
+        # shrink it and waste cache budget.
+        return [int(i) for i in rng.choice(total, size=total, replace=False, p=w)]
+    picks = rng.choice(total, size=n, replace=False, p=w)
+    return [int(i) for i in picks]
 
 
 def effective_grad_accum(mode: str, grad_accum: int) -> int:
@@ -524,6 +620,80 @@ def effective_grad_accum(mode: str, grad_accum: int) -> int:
     return 1 if str(mode) in ("smoke", "overfit") else g
 
 
+def _make_optimizer(model: Any, lr: float, backbone_lr_mult: float) -> Any:
+    """AdamW with a smaller LR for the pretrained ConvNeXt than the fresh decoder.
+
+    The query decoder, FPN and mask heads are randomly initialised while
+    `convnext_base.fb_in1k` already fits the input distribution. Training both at
+    the same LR either destabilises the backbone or starves the decoder.
+    """
+    import torch
+
+    backbone_params = [p for p in model.encoder.parameters() if p.requires_grad]
+    backbone_ids = {id(p) for p in backbone_params}
+    decoder_params = [p for p in model.parameters() if p.requires_grad and id(p) not in backbone_ids]
+    groups = [
+        {"params": backbone_params, "lr": float(lr) * float(backbone_lr_mult), "name": "backbone"},
+        {"params": decoder_params, "lr": float(lr), "name": "decoder"},
+    ]
+    return torch.optim.AdamW(groups, weight_decay=0.01)
+
+
+def _lr_lambda(
+    warmup_steps: int,
+    total_steps: int,
+    *,
+    constant: bool,
+    eta_min_ratio: float = 0.01,
+):
+    """Linear warmup then constant (gates) or cosine (long train).
+
+    The old overfit schedule was a cosine annealing to `1e-6`; at 300 steps it
+    dropped the LR before the randomly initialised decoder could move.
+    """
+    warmup = max(1, int(warmup_steps))
+    total = max(1, int(total_steps))
+
+    def fn(step: int) -> float:
+        s = float(step)
+        if s < warmup:
+            return max(1e-3, s / warmup)
+        if constant or total <= warmup:
+            return 1.0
+        prog = min(1.0, (s - warmup) / max(1.0, total - warmup))
+        return eta_min_ratio + (1.0 - eta_min_ratio) * 0.5 * (1.0 + math.cos(math.pi * prog))
+
+    return fn
+
+
+def oracle_decode_pq(
+    tgt: dict[str, Any],
+    ridge: np.ndarray,
+    win: Any,
+    well: dict[str, Any],
+) -> tuple[float | None, int]:
+    """Decode *GT* masks through the exact inference path and score them.
+
+    If the rasterised GT band cannot be recovered by
+    `decode_masks_to_curves` + `score_window_pq` (mean `> 0.95`), no model can
+    pass the gate and the bug is in decode/coordinates/thresholds, not training.
+    """
+    width = int(well["width"])
+    masks = np.asarray(tgt["masks"])
+    curves = decode_masks_to_curves(masks, ridge, mask_stride=MASK_STRIDE, mask_thr=0.5)
+    zone = np.asarray(json.loads(well["zone"]), dtype=np.float64).reshape(-1, 4)
+    zone_local = local_zone_rects(zone, win, width)
+    gt_local = localize_curves([split_parts(c) for c in json.loads(well["curves"])], win.y_ctx0)
+    pq = score_window_pq(
+        gt_local,
+        curves,
+        win.height,
+        width,
+        zone=zone_local if zone_local.size else None,
+    )
+    return (float(pq) if pq is not None else None), len(curves)
+
+
 def run_phase5(
     *,
     data_root: str | Path,
@@ -535,6 +705,9 @@ def run_phase5(
     windows_per_epoch: int = 4000,
     grad_accum: int = 8,
     lr: float = 2e-4,
+    backbone_lr_mult: float = 0.15,
+    warmup_steps: int = 100,
+    num_points: int = 12544,
     ema_decay: float = EMA_DECAY,
     backbone: str = "convnext_base.fb_in1k",
     n_queries: int = N_QUERIES,
@@ -553,10 +726,11 @@ def run_phase5(
     save_every_min: float = DEFAULT_SAVE_EVERY_MIN,
     log_every: int = 20,
     smoke_windows: int = 5,
-    overfit_windows: int = 16,
-    overfit_steps: int = 300,
-    overfit_eval_every: int = 100,
+    overfit_windows: int = 8,
+    overfit_steps: int = 1200,
+    overfit_eval_every: int = 200,
     overfit_threshold: float = 0.90,
+    oracle_threshold: float = 0.95,
     obj_thr: float = 0.5,
     mask_thr: float = 0.45,
     seed: int = SEED,
@@ -618,14 +792,120 @@ def run_phase5(
     ema.load_state_dict(model.state_dict())
     ema.eval()
 
-    opt = torch.optim.AdamW(model.parameters(), lr=float(lr), weight_decay=0.01)
     accum = effective_grad_accum(mode, grad_accum)
-    if mode == "overfit":
+
+    # ---- fixed train pool: one cold cache pass, then warm epochs -----------
+    pool_indices: list[int] = []
+    if mode == "train":
+        pool_file = out_p / "phase5_train_pool.json"
+        try:
+            meta = json.loads(pool_file.read_text(encoding="utf-8")) if pool_file.is_file() else {}
+        except (json.JSONDecodeError, OSError):
+            meta = {}
+        same_pool = (
+            int(meta.get("requested", -1)) == int(windows_per_epoch)
+            and int(meta.get("seed", -1)) == int(seed)
+            and isinstance(meta.get("indices"), list)
+        )
+        if same_pool and bool(meta.get("warming_done", False)):
+            pool_indices = [int(i) for i in meta["indices"]]
+            cached_gb = train_cache.bytes / 1e9 if train_cache is not None else 0.0
+            print(
+                f"[phase5] train pool reused: {len(pool_indices)} windows (cache={cached_gb:.1f}GB)",
+                flush=True,
+            )
+        else:
+            # A partial (interrupted) warm pass resumes from the persisted list
+            # instead of clearing the cache and paying the cold cost again.
+            partial = same_pool and not bool(meta.get("warming_done", False))
+            if partial:
+                requested = [int(i) for i in meta["indices"]]
+                print(f"[phase5] resuming warm pass with {len(requested)} windows", flush=True)
+            else:
+                requested = _select_train_pool(idx, int(windows_per_epoch), seed + 2000)
+                pool_file.write_text(
+                    json.dumps(
+                        {
+                            "requested": int(windows_per_epoch),
+                            "seed": int(seed),
+                            "indices": requested,
+                            "warming_done": False,
+                            "cache_gb": float(v2_cache_gb),
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                if train_cache is not None:
+                    train_cache.clear()
+            kept: list[int] = []
+            added_bytes = 0
+            t_warm = time.time()
+            for j, i in enumerate(requested):
+                b0 = train_cache.bytes if train_cache is not None else 0
+                well = wells[idx["well_ids"][i]]
+                _window_arrays(
+                    well,
+                    int(idx["ya"][i]),
+                    int(idx["yb"][i]),
+                    v2_model=v2_model,
+                    device=device,
+                    v2_cache_dir=cache_p,
+                    train_cache=train_cache,
+                )
+                kept.append(int(i))
+                if train_cache is not None:
+                    added_bytes += max(0, train_cache.bytes - b0)
+                    if train_cache.budget and added_bytes > 0.90 * train_cache.budget:
+                        print(
+                            f"[phase5] WARN train pool truncated to {len(kept)}/{len(requested)} windows "
+                            f"({train_cache.bytes/1e9:.1f}GB > 90% of {v2_cache_gb:.1f}GB); "
+                            "raise --v2-cache-gb or lower --windows-per-epoch",
+                            flush=True,
+                        )
+                        break
+                if (j + 1) % 50 == 0 or j + 1 == len(requested):
+                    el = (time.time() - t_warm) / 60.0
+                    cached_gb = (train_cache.bytes / 1e9) if train_cache is not None else 0.0
+                    print(
+                        f"[phase5 warm cache {len(kept)}/{len(requested)}] "
+                        f"{cached_gb:.1f}GB elapsed={el:.1f}min",
+                        flush=True,
+                    )
+            pool_indices = kept
+            pool_file.write_text(
+                json.dumps(
+                    {
+                        "requested": int(windows_per_epoch),
+                        "seed": int(seed),
+                        "indices": pool_indices,
+                        "warming_done": True,
+                        "cache_gb": float(v2_cache_gb),
+                        "cache_bytes": int(train_cache.bytes) if train_cache is not None else 0,
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+        if not pool_indices:
+            raise RuntimeError("train pool is empty (no windows selected)")
+        total_opt_steps = max(1, int(epochs) * int(math.ceil(len(pool_indices) / float(accum))))
+        print(
+            f"[phase5] train pool={len(pool_indices)} epochs={epochs} grad_accum={accum} "
+            f"-> {total_opt_steps} optimizer steps",
+            flush=True,
+        )
+    elif mode == "overfit":
         total_opt_steps = max(1, int(overfit_steps) // accum)
         print(f"[phase5] overfit grad_accum={accum} -> {total_opt_steps} optimizer steps", flush=True)
     else:
-        total_opt_steps = max(1, int(epochs) * max(1, int(windows_per_epoch)) // accum)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_opt_steps, eta_min=1e-6)
+        total_opt_steps = 1
+
+    opt = _make_optimizer(model, float(lr), float(backbone_lr_mult))
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt,
+        _lr_lambda(warmup_steps, total_opt_steps, constant=(mode == "overfit")),
+    )
 
     def _payload(epoch_index: int, chunk_pos: int, total_chunks: int, in_epoch: bool) -> dict[str, Any]:
         return build_ckpt_payload(
@@ -695,7 +975,7 @@ def run_phase5(
         return last_step, last_s
 
     if mode == "smoke":
-        picks = _select_overfit_samples(wells, idx, int(smoke_windows))
+        picks = _select_overfit_samples(wells, idx, int(smoke_windows), stratify=False)
         # `HANDOFF.md`: the smoke benchmark must include the highest well.
         tallest = max(range(len(wells)), key=lambda wi: wells[wi]["height"])
         tall_rows = [i for i in range(idx["n_windows"]) if idx["well_ids"][i] == tallest]
@@ -760,18 +1040,35 @@ def run_phase5(
                 torch.cuda.synchronize()
             warm_s += time.time() - d0
         per_window_warm = warm_s / max(1, len(picks))
+        per_window_data_cold = data_s / max(1, len(picks))
         peak_gb = float(torch.cuda.max_memory_allocated() / 1e9) if use_cuda else 0.0
+        pool = int(windows_per_epoch)
+        # Train samples ONE fixed pool, pays the cold data pass once, then runs
+        # `epochs` warm passes over the same cache. The old estimate assumed all
+        # `3*4000` windows were warm, which is impossible when every epoch draws
+        # fresh windows (two 4k draws from ~194k overlap by ~80).
+        plan_hours = (pool * per_window_data_cold + int(epochs) * pool * per_window_warm) / 3600.0
+        plan_steps = int(epochs) * int(math.ceil(pool / float(max(1, int(grad_accum)))))
         rep = {
             "mode": "smoke",
             "windows": len(picks),
             "seconds_per_window": round(per_window, 3),
             "seconds_per_window_warm": round(per_window_warm, 3),
-            "data_seconds_per_window": round(data_s / max(1, len(picks)), 3),
+            "data_seconds_per_window": round(per_window_data_cold, 3),
             "step_seconds_per_window": round(step_s / max(1, len(picks)), 3),
             "peak_vram_gb": round(peak_gb, 3),
-            "est_full_run_hours": round(per_window_warm * int(windows_per_epoch) * int(epochs) / 3600.0, 2),
-            "est_full_run_hours_cold": round(per_window * int(windows_per_epoch) * int(epochs) / 3600.0, 2),
-            "estimate_basis": "warm_cache",
+            "est_full_run_hours": round(plan_hours, 2),
+            "est_full_run_hours_cold": round(per_window * pool * int(epochs) / 3600.0, 2),
+            "est_full_run_hours_warm_only": round(per_window_warm * pool * int(epochs) / 3600.0, 2),
+            "estimate_basis": "pool_once_then_warm_cache",
+            "train_plan": {
+                "pool_windows": pool,
+                "epochs": int(epochs),
+                "grad_accum": max(1, int(grad_accum)),
+                "optimizer_steps": plan_steps,
+                "cold_data_pass_hours": round(pool * per_window_data_cold / 3600.0, 2),
+                "warm_epochs_hours": round(int(epochs) * pool * per_window_warm / 3600.0, 2),
+            },
             "v2_sha": v2_sha,
             "channels": list(INPUT_CHANNEL_NAMES),
             "backbone": backbone,
@@ -784,10 +1081,41 @@ def run_phase5(
         print(json.dumps(rep, indent=2), flush=True)
         return rep
 
+    def _diag_summary(diags: list[dict[str, Any]]) -> dict[str, Any]:
+        pq = [float(d["pq"]) for d in diags if d["pq"] is not None]
+        return {
+            "mean_pq": float(np.mean(pq)) if pq else 0.0,
+            "n_windows": len(diags),
+            "n_pred_per_win": float(np.mean([d["n_pred_curves"] for d in diags])) if diags else 0.0,
+            "n_gt_per_win": float(np.mean([d["n_gt_curves"] for d in diags])) if diags else 0.0,
+            "n_selected_per_win": float(np.mean([d["n_selected_masks"] for d in diags])) if diags else 0.0,
+            "p_obj_min": float(min(d["p_obj_min"] for d in diags)) if diags else 0.0,
+            "p_obj_mean": float(np.mean([d["p_obj_mean"] for d in diags])) if diags else 0.0,
+            "p_obj_max": float(max(d["p_obj_max"] for d in diags)) if diags else 0.0,
+            "mask_prob_max": float(max(d["mask_prob_max"] for d in diags)) if diags else 0.0,
+        }
+
+    def _log_eval(tag: str, diags: list[dict[str, Any]]) -> dict[str, Any]:
+        gate = overfit_gate_decision(
+            [d["pq"] for d in diags],
+            threshold=float(overfit_threshold),
+            min_windows=min(10, len(diags)),
+        )
+        s = _diag_summary(diags)
+        print(
+            f"[overfit eval {tag}] mean_pq={gate['mean_pq']:.4f} passed={gate['passed']} "
+            f"pred/win={s['n_pred_per_win']:.1f} gt/win={s['n_gt_per_win']:.1f} "
+            f"sel/win={s['n_selected_per_win']:.1f} p_obj={s['p_obj_min']:.3f}/{s['p_obj_mean']:.3f}/{s['p_obj_max']:.3f} "
+            f"mask_prob_max={s['mask_prob_max']:.3f} lr={opt.param_groups[-1]['lr']:.2e}",
+            flush=True,
+        )
+        return {"step": int(tag.split(":")[0]) if ":" in tag else 0, "overfit_gate": gate, "summary": s, "windows": diags}
+
     if mode == "overfit":
         picks = _select_overfit_samples(wells, idx, int(overfit_windows))
         samples: list[tuple[dict[str, Any], int, int, np.ndarray]] = []
         prepared: list[tuple[np.ndarray, dict[str, Any], tuple[int, int]]] = []
+        oracle_rows: list[dict[str, Any]] = []
         for well, ya, yb in picks:
             x7, tgt, win, ridge = _window_arrays(well, ya, yb, v2_model=v2_model, device=device, v2_cache_dir=cache_p)
             # float16 halves the resident set (16 x 169 MB -> 1.4 GB) and the
@@ -795,10 +1123,40 @@ def run_phase5(
             x7 = np.asarray(x7, dtype=np.float16)
             samples.append((well, ya, yb, x7))
             prepared.append((x7, tgt, _bucket_hw(win.height, int(well["width"]))))
+            pq, n_pred = oracle_decode_pq(tgt, ridge, win, well)
+            oracle_rows.append(
+                {
+                    "well": str(well["wid"]),
+                    "ya": int(ya),
+                    "pq": pq,
+                    "n_pred_curves": int(n_pred),
+                    "n_gt_curves": int(tgt["n_curves"]),
+                }
+            )
+        oracle_vals = [r["pq"] for r in oracle_rows if r["pq"] is not None]
+        oracle_mean = float(np.mean(oracle_vals)) if oracle_vals else 0.0
         print(
             f"[phase5 overfit] prepared {len(samples)} windows (cache={cache_p}) rss={_rss_gb():.2f}GB",
             flush=True,
         )
+        for r in oracle_rows:
+            print(
+                f"[oracle] {r['well']} win@y={r['ya']} pq={r['pq']} pred={r['n_pred_curves']} gt={r['n_gt_curves']}",
+                flush=True,
+            )
+        print(f"[oracle] mean_pq={oracle_mean:.4f} (threshold {float(oracle_threshold):.2f})", flush=True)
+        report["oracle_check"] = {
+            "mean_pq": oracle_mean,
+            "threshold": float(oracle_threshold),
+            "passed": bool(oracle_mean >= float(oracle_threshold)),
+            "windows": oracle_rows,
+        }
+        if float(oracle_threshold) > 0 and oracle_mean < float(oracle_threshold):
+            (out_p / "phase5_overfit_report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+            raise RuntimeError(
+                f"oracle decode check failed: GT masks decode to mean_pq={oracle_mean:.4f} "
+                f"< {float(oracle_threshold):.2f}; fix decode/coordinates/thresholds before training"
+            )
         gc.collect()
         model.train()
         opt.zero_grad(set_to_none=True)
@@ -809,7 +1167,9 @@ def run_phase5(
             x_t, gt = _to_torch([x7b], [tgt], device, bucket_hw=bucket)
             with torch.autocast("cuda", dtype=torch.bfloat16) if use_cuda else _nullctx():
                 pred = model(x_t)
-                loss, parts = window_query_loss(pred, gt["masks"], gt["obj"], gt["overlap"], gt["valid"])
+                loss, parts = window_query_loss(
+                    pred, gt["masks"], gt["obj"], gt["overlap"], gt["valid"], num_points=int(num_points)
+                )
             (loss / float(accum)).backward()
             if (step + 1) % accum == 0 or step + 1 == int(overfit_steps):
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -824,26 +1184,31 @@ def run_phase5(
                 print(
                     f"[overfit {step + 1}/{overfit_steps}] loss={parts['loss']:.3f} "
                     f"dice={parts['dice']:.3f} dice_coef={parts['dice_coef']:.3f} "
-                    f"focal={parts['mask_focal']:.3f} pw={parts['pos_weight']:.1f} "
+                    f"bce={parts['mask_bce']:.3f} obj={parts['obj_focal']:.3f} "
                     f"gt={int(parts['n_gt'])} rss={_rss_gb():.2f}GB",
                     flush=True,
                 )
             if int(overfit_eval_every) > 0 and (step + 1) % int(overfit_eval_every) == 0:
-                pqs = evaluate_windows(ema, device, samples, v2_model=v2_model, v2_cache_dir=cache_p, obj_thr=obj_thr, mask_thr=mask_thr)
-                gate = overfit_gate_decision(pqs, threshold=float(overfit_threshold), min_windows=min(10, len(samples)))
-                print(f"[overfit eval {step + 1}] mean_pq={gate['mean_pq']:.4f} passed={gate['passed']}", flush=True)
-                report["epochs"].append({"step": step + 1, "overfit_gate": gate})
-        pqs = evaluate_windows(ema, device, samples, v2_model=v2_model, v2_cache_dir=cache_p, obj_thr=obj_thr, mask_thr=mask_thr)
-        gate = overfit_gate_decision(pqs, threshold=float(overfit_threshold), min_windows=min(10, len(samples)))
+                # Gate on the RAW model: with EMA decay 0.9985 the EMA is still
+                # ~initialisation after a few hundred steps, which produced the
+                # `mean_pq=0.0000` evaluations on the A6000.
+                diags = evaluate_windows(model, device, samples, v2_model=v2_model, v2_cache_dir=cache_p, obj_thr=obj_thr, mask_thr=mask_thr)
+                report["epochs"].append(_log_eval(f"{step + 1}", diags))
+        diags = evaluate_windows(model, device, samples, v2_model=v2_model, v2_cache_dir=cache_p, obj_thr=obj_thr, mask_thr=mask_thr)
+        final_eval = _log_eval(f"{int(overfit_steps)}:final", diags)
+        gate = final_eval["overfit_gate"]
+        report["epochs"].append(final_eval)
         atomic_torch_save(_payload(0, int(overfit_steps), int(overfit_steps), False), out_p / "last.pt")
         atomic_torch_save({"model": ema.state_dict(), "v2_sha": v2_sha, "backbone": backbone, "n_queries": int(n_queries), "attn_strides": list(attn_strides)}, out_p / FINAL_EMA_NAME)
+        atomic_torch_save({"model": model.state_dict(), "v2_sha": v2_sha, "backbone": backbone, "n_queries": int(n_queries), "attn_strides": list(attn_strides)}, out_p / "phase5_overfit_model.pt")
         rep = {
             "mode": "overfit",
             "windows": len(samples),
             "steps": int(overfit_steps),
             "elapsed_min": round((time.time() - t0) / 60.0, 2),
             "mean_pq": gate["mean_pq"],
-            "per_window_pq": pqs,
+            "per_window_pq": [d["pq"] for d in diags],
+            "oracle_check": report["oracle_check"],
             "gate": gate,
             "loss_hist": loss_hist,
         }
@@ -851,16 +1216,23 @@ def run_phase5(
         print(json.dumps({k: rep[k] for k in ("windows", "steps", "elapsed_min", "mean_pq", "gate")}, indent=2), flush=True)
         return rep
 
+    report["train_plan"] = {
+        "pool_windows": len(pool_indices),
+        "epochs": int(epochs),
+        "grad_accum": int(accum),
+        "optimizer_steps": int(total_opt_steps),
+        "cache_bytes": int(train_cache.bytes) if train_cache is not None else 0,
+        "lr": float(lr),
+        "backbone_lr_mult": float(backbone_lr_mult),
+        "warmup_steps": int(warmup_steps),
+    }
     last_step, last_s = global_step, time.time()
     for ep in range(start_ep, int(epochs)):
-        local = np.random.default_rng(seed + 1000 + ep)
-        picks = local.choice(
-            idx["n_windows"],
-            size=int(windows_per_epoch),
-            replace=int(windows_per_epoch) > idx["n_windows"],
-            p=np.asarray(idx["weights"], dtype=np.float64) / float(np.sum(idx["weights"])),
-        )
-        chunks = [int(k) for k in picks]
+        # Same fixed pool every epoch, reshuffled: epochs 2..E are warm cache
+        # passes (~0.8 s/window) instead of a fresh cold draw (~11 s/window).
+        local = np.random.default_rng(seed + 3000 + ep)
+        order = local.permutation(len(pool_indices))
+        chunks = [int(pool_indices[int(j)]) for j in order]
         ep_t0 = time.time()
         ep_losses: list[float] = []
         opt.zero_grad(set_to_none=True)
@@ -881,7 +1253,9 @@ def run_phase5(
             x_t, gt = _to_torch([x7], [tgt], device, bucket_hw=_bucket_hw(win.height, int(well["width"])))
             with torch.autocast("cuda", dtype=torch.bfloat16) if use_cuda else _nullctx():
                 pred = model(x_t)
-                loss, parts = window_query_loss(pred, gt["masks"], gt["obj"], gt["overlap"], gt["valid"])
+                loss, parts = window_query_loss(
+                    pred, gt["masks"], gt["obj"], gt["overlap"], gt["valid"], num_points=int(num_points)
+                )
             (loss / float(accum)).backward()
             ep_losses.append(parts["loss"])
             if (ci + 1) % accum == 0 or ci + 1 == len(chunks):
@@ -897,7 +1271,7 @@ def run_phase5(
                 print(
                     f"[phase5 ep={ep} {ci + 1}/{len(chunks)}] step={global_step} loss={mean_recent:.4f} "
                     f"dice_coef={parts['dice_coef']:.3f} gt={int(parts['n_gt'])} "
-                    f"cache={train_cache.bytes / 1e9:.1f}GB rss={_rss_gb():.2f}GB "
+                    f"cache={(train_cache.bytes / 1e9) if train_cache is not None else 0.0:.1f}GB rss={_rss_gb():.2f}GB "
                     f"elapsed={(time.time() - ep_t0) / 60.0:.1f}min",
                     flush=True,
                 )
@@ -948,9 +1322,22 @@ def main() -> None:
     ap.add_argument("--mode", choices=("train", "smoke", "overfit"), default="train")
     ap.add_argument("--batches", default=",".join(DEFAULT_BATCHES))
     ap.add_argument("--epochs", type=int, default=3)
-    ap.add_argument("--windows-per-epoch", type=int, default=4000)
+    ap.add_argument(
+        "--windows-per-epoch",
+        type=int,
+        default=4000,
+        help="size of the FIXED train pool; every epoch reshuffles the same pool so epochs 2..E hit the warm cache",
+    )
     ap.add_argument("--grad-accum", type=int, default=8)
     ap.add_argument("--lr", type=float, default=2e-4)
+    ap.add_argument(
+        "--backbone-lr-mult",
+        type=float,
+        default=0.15,
+        help="LR multiplier for the pretrained ConvNeXt relative to the fresh query decoder",
+    )
+    ap.add_argument("--warmup-steps", type=int, default=100, help="linear LR warmup before constant/cosine schedule")
+    ap.add_argument("--num-points", type=int, default=12544, help="Mask2Former point samples per matched mask")
     ap.add_argument("--ema-decay", type=float, default=EMA_DECAY)
     ap.add_argument("--backbone", default="convnext_base.fb_in1k")
     ap.add_argument("--n-queries", type=int, default=N_QUERIES)
@@ -982,10 +1369,16 @@ def main() -> None:
     ap.add_argument("--save-every-min", type=float, default=DEFAULT_SAVE_EVERY_MIN)
     ap.add_argument("--log-every", type=int, default=20)
     ap.add_argument("--smoke-windows", type=int, default=5)
-    ap.add_argument("--overfit-windows", type=int, default=16)
-    ap.add_argument("--overfit-steps", type=int, default=300)
-    ap.add_argument("--overfit-eval-every", type=int, default=100)
+    ap.add_argument("--overfit-windows", type=int, default=8, help="small representative gate set (mixed curve counts)")
+    ap.add_argument("--overfit-steps", type=int, default=1200)
+    ap.add_argument("--overfit-eval-every", type=int, default=200)
     ap.add_argument("--overfit-threshold", type=float, default=0.90)
+    ap.add_argument(
+        "--oracle-threshold",
+        type=float,
+        default=0.95,
+        help="GT-mask decode+PQ sanity check that must pass before overfit training (0 disables)",
+    )
     ap.add_argument("--obj-thr", type=float, default=0.5)
     ap.add_argument("--mask-thr", type=float, default=0.45)
     ap.add_argument("--seed", type=int, default=SEED)
@@ -1001,6 +1394,9 @@ def main() -> None:
         windows_per_epoch=args.windows_per_epoch,
         grad_accum=args.grad_accum,
         lr=args.lr,
+        backbone_lr_mult=args.backbone_lr_mult,
+        warmup_steps=args.warmup_steps,
+        num_points=args.num_points,
         ema_decay=args.ema_decay,
         backbone=args.backbone,
         n_queries=args.n_queries,
@@ -1023,6 +1419,7 @@ def main() -> None:
         overfit_steps=args.overfit_steps,
         overfit_eval_every=args.overfit_eval_every,
         overfit_threshold=args.overfit_threshold,
+        oracle_threshold=args.oracle_threshold,
         obj_thr=args.obj_thr,
         mask_thr=args.mask_thr,
         seed=args.seed,

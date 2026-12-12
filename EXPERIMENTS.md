@@ -770,3 +770,35 @@ Fixes:
 
 - `tests/test_window_query_segmenter_torch.py::test_loss_recovers_sparse_masks_in_a_few_steps`: 1.3 % foreground, 6 queries, 120 Adam steps -> `dice_coef > 0.5` (the old loss sits at ~0.01). The file now runs locally too (separate `numpy<2` venv).
 - New CPU tests: `_bucket_hw`, `effective_grad_accum`, `default_alloc_conf`/`apply_alloc_conf`, `V2DiskCache` roundtrip + LRU eviction, `augment_v2_channels` channel isolation/dropout.
+
+## 2026-12-13 — A6000 run 3: `mean_pq = 0.0000` on the overfit gate
+
+The overfit gate (16 windows, `gt=24..34`, 300 steps, `lr=2e-4`) returned `mean_pq = 0.0000` at 100/200/300 while `dice_coef` only moved `0.008 -> 0.124` (`pw = 454..1000`). Five independent causes, fixed in the order the brief required:
+
+### 1. Oracle decode check (proved the decode path first)
+
+`oracle_decode_pq()` in `scripts/train_phase5_query_inst.py` feeds the **GT** instance masks of exactly the overfit windows through the same `decode_masks_to_curves` + `score_window_pq` used by the eval. If GT masks cannot score `mean_pq > 0.95`, no model can pass the gate and the bug is in decode/coordinates/thresholds. It runs before the loop, is written to `phase5_overfit_report.json` (`oracle_check`), and hard-fails the run below `--oracle-threshold` (default `0.95`, `0` disables). A synthetic CPU regression test covers a fractional-slope curve (`tests/test_train_phase5_query_inst.py::test_oracle_decode_pq_recovers_synthetic_gt`).
+
+### 2. Eval used the EMA, not the model
+
+With `EMA_DECAY=0.9985`, the EMA after 300 steps is still ~initialisation. Overfit evaluation now runs the **raw `model`** (`evaluate_windows` restores the previous train/eval mode instead of forcing `train()`), and the final `phase5_overfit_model.pt` is saved next to the EMA.
+
+### 3. `pos_weight = 454..1000` replaced by point-sampled BCE + Dice
+
+A curve band is ~0.1 % of the decoder grid, so a whole-grid mean BCE is ~all background and the huge `pos_weight` destabilises the logits. `window_query_loss` now uses the Mask2Former recipe: `MASK_LOSS_NUM_POINTS=12544` point samples per matched mask, half stratified onto GT foreground and half uniform (`_stratified_point_coords`, `_grid_sample_points`), then a mean over the two strata (class-balanced without a large weight) plus the existing Dice and objectness focal. The objectness focal `alpha` defaults to the realised positive fraction `clamp(k/q, 0.1, 0.9)` so ~30 matched queries are not suppressed. This keeps our sigmoid-per-query architecture and the Hungarian matcher; no softmax over classes, no Meta COCO weights, `convnext_base.fb_in1k` [MIT] stays.
+
+### 4. Representative gate set, 1200 steps, warmup + constant LR
+
+- `_select_overfit_samples(..., stratify=True)` round-robins curve-count buckets (`1-2`, `3-4`, `>=5`) and takes the hardest window inside each, so the gate is not only the 24-34 curve extremes. `stratify=False` keeps hardest-first for smoke timing.
+- Overfit defaults: `--overfit-windows 8 --overfit-steps 1200 --overfit-eval-every 200`.
+- `_make_optimizer` puts the pretrained backbone in its own param group at `lr * --backbone-lr-mult` (default `0.15`); `_lr_lambda` does linear warmup (`--warmup-steps 100`) then **constant** LR for overfit (cosine only for the long train). The old cosine-to-`1e-6` dropped the LR before the random decoder could move.
+
+### 5. Budget audit: fixed warm pool instead of 12 000 fresh windows
+
+`est_full_run_hours` (2.77 h warm) assumed all `3 * 4000` windows were warm, but two 4k draws from ~194k windows overlap by ~80, so every epoch was cold (~38 h). `_select_train_pool` now draws **one** weighted pool (`--windows-per-epoch`), persists it to `phase5_train_pool.json`, warms the uint8 cache once, and reshuffles the same pool every epoch. The smoke estimate is now `pool*cold + epochs*pool*warm` (`estimate_basis: pool_once_then_warm_cache`, with `est_full_run_hours_cold` = the pessimistic `pool*epochs*cold`) and reports `train_plan.optimizer_steps`.
+
+At the measured `11.45 s` cold / `0.831 s` warm on the A6000, autopilot defaults `5 epochs x 2400 pool, grad_accum 4`: cold 7.6 h + 5 warm epochs 2.8 h = **10.4 h**, `3000` optimizer steps. The pool is truncated at 90 % of `--v2-cache-gb` (40 GB holds ~2400 compressed windows).
+
+### Diagnostics in every eval
+
+Each overfit eval now logs `mean_pq`, `passed`, `pred/win`, `gt/win`, `sel/win`, `p_obj min/mean/max`, `mask_prob_max` and the LR, and the per-window rows (PQ, `n_pred_curves`, `n_gt_curves`, selected masks, `p_obj`, `mask_prob_max`) are stored in the report. A `0.0` is no longer uninformative: zero masks selected, zero decoded curves and wrong geometry look different.

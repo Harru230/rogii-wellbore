@@ -67,7 +67,12 @@ INPUT_CHANNEL_NAMES: tuple[str, ...] = (
 V2_FROZEN_CHANNELS: tuple[int, int, int] = (0, 2, 3)  # logits -> c10, valley, mult2
 # Index (in `INPUT_CHANNEL_NAMES`) of the frozen v2 maps inside the 7ch input.
 V2_INPUT_CHANNELS: tuple[int, int, int] = (4, 5, 6)
-DEFAULT_POS_WEIGHT_CAP = 1000.0
+# Mask2Former samples a fixed set of points per matched mask so the loss does
+# not depend on the decoder grid size. Curve bands are ~0.1 % of the grid, so a
+# plain uniform sample would be ~99.9 % background; we stratify half the points
+# onto GT foreground cells, which makes a plain mean a class-balanced estimate.
+MASK_LOSS_NUM_POINTS = 12544
+MASK_LOSS_FG_RATIO = 0.5
 
 
 @dataclass(frozen=True)
@@ -1054,6 +1059,56 @@ def hungarian_curve_matching(mask_prob: Any, gt_masks: Any, objectness_prob: Any
     return pairs
 
 
+def _normalize_point_coords(rows: Any, cols: Any, height: int, width: int) -> Any:
+    """Integer cell centres -> `grid_sample` coords in `[-1, 1]` (`align_corners=False`)."""
+    import torch
+
+    x = (cols.to(torch.float32) + 0.5) * (2.0 / float(width)) - 1.0
+    y = (rows.to(torch.float32) + 0.5) * (2.0 / float(height)) - 1.0
+    return torch.stack([x, y], dim=-1)
+
+
+def _grid_sample_points(feature: Any, coords: Any) -> Any:
+    """Bilinear gather at `coords`; `feature` `(P,1,H,W)`, `coords` `(P,N,2)` -> `(P,N)`."""
+    import torch.nn.functional as F
+
+    # output is (P, 1, 1, N): drop both singleton spatial axes, keep the points.
+    return F.grid_sample(
+        feature, coords[:, None, :, :], mode="bilinear", padding_mode="border", align_corners=False
+    ).squeeze(1).squeeze(1)
+
+
+def _stratified_point_coords(gt_pairs: Any, num_points: int, fg_ratio: float) -> Any:
+    """Mask2Former point sample, stratified onto GT foreground for thin curves.
+
+    A curve band is ~0.1 % of the decoder grid, so Mask2Former's uniform random
+    sample would draw almost no positives and the BCE term would collapse to a
+    background-only fit. Half of the points are therefore drawn from the GT
+    foreground cells (with replacement) and half uniformly from the grid; a
+    plain mean over the two equal strata is class balanced without a
+    `pos_weight` in the hundreds.
+    """
+    import torch
+
+    p, h, w = gt_pairs.shape
+    n_fg = int(round(float(num_points) * float(fg_ratio)))
+    n_bg = max(0, int(num_points) - n_fg)
+    flat_fg = (gt_pairs > 0.5).reshape(p, -1).to(torch.float32)
+    # `multinomial` needs a positive row sum; rows without GT (should not occur
+    # for a matched pair) fall back to a uniform tiny floor.
+    empty = (flat_fg.sum(dim=1) <= 0).to(torch.float32).unsqueeze(1) * 1e-6
+    sel = torch.multinomial(flat_fg + empty, n_fg, replacement=True) if n_fg > 0 else None
+    if sel is not None:
+        fg_rows = torch.div(sel, w, rounding_mode="floor")
+        fg_cols = sel % w
+    rows = [fg_rows] if sel is not None else []
+    cols = [fg_cols] if sel is not None else []
+    if n_bg > 0:
+        rows.append(torch.randint(0, h, (p, n_bg), device=gt_pairs.device))
+        cols.append(torch.randint(0, w, (p, n_bg), device=gt_pairs.device))
+    return _normalize_point_coords(torch.cat(rows, dim=1), torch.cat(cols, dim=1), h, w)
+
+
 def window_query_loss(
     pred: dict[str, Any],
     gt_masks: Any,
@@ -1061,30 +1116,34 @@ def window_query_loss(
     overlap: Any,
     valid: Any,
     *,
-    w_dice: float = 2.0,
-    w_focal: float = 2.0,
+    w_dice: float = 5.0,
+    w_bce: float = 2.0,
     w_cls: float = 1.0,
     overlap_weight: float = 3.0,
-    focal_alpha: float = 0.25,
-    focal_gamma: float = 2.0,
-    pos_weight: float = 0.0,
-    pos_weight_cap: float = DEFAULT_POS_WEIGHT_CAP,
+    num_points: int = MASK_LOSS_NUM_POINTS,
+    fg_ratio: float = MASK_LOSS_FG_RATIO,
+    obj_alpha: float | None = None,
+    obj_gamma: float = 2.0,
 ) -> tuple[Any, dict[str, float]]:
-    """Matched Dice + class-balanced focal mask loss + focal objectness.
+    """Mask2Former-style point-sampled BCE + Dice on matched queries.
 
-    A curve band is ~0.2-0.5 % of the decoder grid. The old un-normalised focal
-    term therefore summed ~99.8 % background and pushed every logit to -inf
-    within a few steps, after which the Dice term had no sigmoid gradient left
-    to recover the mask (`dice` froze at 0.94-0.99 = coefficient ~0.01-0.06).
+    Replaces the previous whole-grid focal term with a dynamic `pos_weight` in
+    the hundreds. On a real window a curve band is ~0.1 % of the grid, so
+    `n_neg / n_pos` reached 454-1000 and the positive term dominated; the logits
+    over-saturated and `mean_pq` stayed at 0.0.
 
-    Two changes fix that:
+    This follows the Mask2Former recipe for a single class with independent
+    sigmoid queries (never a softmax across queries):
 
-    * the foreground cell weight is scaled by `n_neg / n_pos` (the usual
-      `BCEWithLogitsLoss(pos_weight=...)`), so positives and background
-      contribute comparable gradient mass,
-    * Dice is vectorised over all matched pairs (fp32, no per-pair CPU sync).
+    * Hungarian match by Dice + objectness (unchanged),
+    * sample `num_points` cells per matched pair, half from GT foreground and
+      half uniformly (see `_stratified_point_coords`),
+    * point-sampled sigmoid BCE and Dice, weighted by the `overlap` map so the
+      shared stems keep their extra mass,
+    * focal objectness on the same matched assignment.
 
-    `pos_weight=0` means auto-balance; a positive value overrides it.
+    The objectness focal `alpha` defaults to the realised positive fraction,
+    so it does not suppress the ~30 matched queries of a dense window.
     """
     import torch
     import torch.nn.functional as F
@@ -1097,52 +1156,43 @@ def window_query_loss(
     k = int(gt_masks.shape[1])
     if k > q:
         _warn_more_gt_than_queries(k, q)
-    # fp32 masks: bf16 sums over ~4e5 cells per query are not trustworthy.
+    # fp32 masks/logits: bf16 sums over the matched pairs are not trustworthy.
     logits_f = logits.float()
     prob = torch.sigmoid(logits_f)
-    weight = 1.0 + float(overlap_weight) * overlap.float()
-    mask_w = valid.float() * weight  # (b, h, w)
+    valid_f = valid.float().reshape(b, hh, ww)
+    overlap_f = overlap.float().reshape(b, hh, ww)
+    mask_w = valid_f * (1.0 + float(overlap_weight) * overlap_f)  # (b, h, w)
 
     pairs = hungarian_curve_matching(prob, gt_masks, torch.sigmoid(obj_logits))
     matched = torch.zeros((b, q), dtype=torch.bool, device=logits.device)
     gi = torch.zeros((b, q), dtype=torch.long, device=logits.device)
-    tgt_masks = torch.zeros_like(logits_f)
     qi_list: list[int] = []
     kj_list: list[int] = []
     for qi, kj in pairs:
         matched[0, qi] = True
         gi[0, qi] = kj
-        tgt_masks[0, qi] = gt_masks[0, kj].float()
         qi_list.append(int(qi))
         kj_list.append(int(kj))
     n_pairs = len(qi_list)
 
-    denom = mask_w.sum().clamp_min(1.0)
-    pos = tgt_masks > 0.5
-    pt = torch.where(pos, prob, 1.0 - prob)
-    cell = (1.0 - pt).pow(float(focal_gamma)) * F.binary_cross_entropy_with_logits(
-        logits_f, tgt_masks, reduction="none"
-    )
-    n_pos = pos.sum()
-    if float(pos_weight) > 0.0:
-        pw = float(pos_weight)
-    else:
-        n_neg = pos.numel() - n_pos
-        pw = float((n_neg / n_pos.clamp_min(1).float()).clamp_(1.0, float(pos_weight_cap)))
-    pos_term = (cell * pos).sum() * float(focal_alpha) * pw
-    neg_term = (cell * (~pos)).sum() * (1.0 - float(focal_alpha))
-    focal = (pos_term + neg_term) / denom
-
+    bce_loss = logits_f.new_zeros(())
     dice_loss = logits_f.new_zeros(())
     dice_coef = 0.0
     if n_pairs:
         qi_t = torch.as_tensor(qi_list, dtype=torch.long, device=logits.device)
         kj_t = torch.as_tensor(kj_list, dtype=torch.long, device=logits.device)
-        pm = prob[0].index_select(0, qi_t)  # (P, h, w)
-        gm = gt_masks[0].float().index_select(0, kj_t)
-        w2 = mask_w[0]
-        inter = (pm * gm * w2).sum((-1, -2))
-        den = (pm * w2).sum((-1, -2)) + (gm * w2).sum((-1, -2))
+        pred_pair = logits_f[0].index_select(0, qi_t).unsqueeze(1)  # (P,1,h,w)
+        gt_pair = gt_masks[0].float().index_select(0, kj_t)  # (P,h,w)
+        w_pair = mask_w[0].unsqueeze(0).expand(n_pairs, -1, -1)  # (P,h,w)
+        coords = _stratified_point_coords(gt_pair, int(num_points), float(fg_ratio))
+        pt_logits = _grid_sample_points(pred_pair, coords)
+        pt_labels = _grid_sample_points(gt_pair.unsqueeze(1), coords)
+        pt_w = _grid_sample_points(w_pair.unsqueeze(1), coords)
+        bce = F.binary_cross_entropy_with_logits(pt_logits, pt_labels, reduction="none")
+        bce_loss = ((bce * pt_w).sum(dim=1) / pt_w.sum(dim=1).clamp_min(1e-6)).mean()
+        p = torch.sigmoid(pt_logits)
+        inter = (p * pt_labels * pt_w).sum(dim=1)
+        den = (p * pt_w).sum(dim=1) + (pt_labels * pt_w).sum(dim=1)
         dice = (2.0 * inter + 1.0) / (den + 1.0)
         dice_loss = (1.0 - dice).mean()
         dice_coef = float(dice.mean().detach().item())
@@ -1152,18 +1202,20 @@ def window_query_loss(
         tgt[0, gi[0][matched[0]]] = 1.0
     else:
         tgt = torch.zeros((b, q), dtype=torch.float32, device=obj_logits.device)
-    cls_focal = _focal_bce(obj_logits, tgt)
+    alpha = float(obj_alpha) if obj_alpha is not None else float(min(0.9, max(0.1, k / float(q))))
+    cls_focal = _focal_bce(obj_logits, tgt, alpha=alpha, gamma=float(obj_gamma))
 
-    total = float(w_dice) * dice_loss + float(w_focal) * focal + float(w_cls) * cls_focal
+    total = float(w_dice) * dice_loss + float(w_bce) * bce_loss + float(w_cls) * cls_focal
     parts = {
         "loss": float(total.detach().item()),
         "dice": float(dice_loss.detach().item()),
         "dice_coef": dice_coef,
-        "mask_focal": float(focal.detach().item()),
+        "mask_bce": float(bce_loss.detach().item()),
         "obj_focal": float(cls_focal.detach().item()),
-        "pos_weight": float(pw),
+        "obj_alpha": float(alpha),
         "n_gt": float(k),
         "n_matched": float(n_pairs),
+        "n_points": float(num_points) if n_pairs else 0.0,
     }
     return total, parts
 
