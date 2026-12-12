@@ -719,3 +719,12 @@ Tests: `185 passed, 11 skipped` locally (`423 s`, macOS, no GPU) (`torch` paths 
 - `infer_well` now propagates `curve_objs` (mean query `p_obj` per stitched chain); fusion `query_p_obj` was previously a fake `1 - 0.01*i` ramp.
 - `scripts/run_pc_autopilot.sh`: every hard abort writes `SUMMARY_FOR_AGENT.txt`; long steps (`train`, `fusion`, `parity`, `selftrain`, `submit`) record `STATUS_*` instead of killing the summary; submission is skipped when `sample_submission.csv` is absent.
 - New CPU test: `make_full_well_map_fn` slice/scale/clamp.
+
+## 2026-12-12 — A6000 first gate run: 48/51 passed, 3 torch failures fixed
+
+`tests/test_window_query_segmenter_torch.py` on the RTX A6000 (5/8 passed). All three were harness/module bugs, not model bugs:
+- `_focal_bce` used `torch.sigmoid` with only `torch.nn.functional` imported -> `NameError` inside `window_query_loss`. Added the lazy `import torch`.
+- `test_multiscale_attention_shapes_and_memory_contract` ran `model(x)` under `torch.no_grad()` and then called `.backward()`. Forward is untouched (it does not detach `mem`); the test now builds the graph and wraps only the token-count encoder pass in `no_grad`.
+- `test_padded_window_keeps_model_and_gt_masks_aligned` compared `(1, n_queries, 64, 80)` with `(1, k, 64, 80)`; it now asserts batch `[0]` and spatial `[-2:]` only.
+
+New `tests/test_phase5_lazy_imports.py` walks the AST of every Phase 5 module and fails if a function uses `torch`/`timm`/`cv2`/`pd`/`ortools` without an import in its own or an enclosing scope. This class of bug is invisible on the CPU-only Mac, so it now fails locally. Autopilot step 4 runs it.

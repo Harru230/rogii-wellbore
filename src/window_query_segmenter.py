@@ -1090,6 +1090,7 @@ def window_query_loss(
 
 
 def _focal_bce(logits: Any, target: Any, alpha: float = 0.25, gamma: float = 2.0) -> Any:
+    import torch
     import torch.nn.functional as F
 
     bce = F.binary_cross_entropy_with_logits(logits, target, reduction="none")

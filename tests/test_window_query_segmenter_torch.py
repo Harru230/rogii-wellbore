@@ -58,12 +58,13 @@ def test_multiscale_attention_shapes_and_memory_contract() -> None:
     assert len(model.mem_proj) == 2
     assert model.level_emb.shape == (2, 256)
     x = _tiny_input()
-    with torch.no_grad():
-        out = model(x)
+    # No `no_grad` here: this test also checks that both levels reach the loss.
+    out = model(x)
     assert out["mask_logits"].shape == (1, N_QUERIES, 256 // 4, 320 // 4)
     # The decoder key/value length must be exactly the sum of both levels.
     budget = estimate_attention_tokens(256, 320, MULTISCALE_ATTN_STRIDES)
-    tokens = [f.shape[-2] * f.shape[-1] for f in model.encoder(x)]
+    with torch.no_grad():
+        tokens = [f.shape[-2] * f.shape[-1] for f in model.encoder(x)]
     assert budget["per_stride"][16] == tokens[2]
     assert budget["per_stride"][32] == tokens[3]
     # Level embeddings and per-level projections must receive gradients.
@@ -124,7 +125,10 @@ def test_padded_window_keeps_model_and_gt_masks_aligned() -> None:
     assert x_t.shape[-2:] == (256, 320)
     with torch.no_grad():
         out = model(x_t)
-    assert out["mask_logits"].shape == gt["masks"].shape
+    # The model emits `n_queries` masks while GT has `k` curves; only the batch
+    # and the spatial size (padded to /32) have to agree.
+    assert out["mask_logits"].shape[0] == gt["masks"].shape[0] == 1
+    assert out["mask_logits"].shape[-2:] == gt["masks"].shape[-2:]
     loss, parts = window_query_loss(out, gt["masks"], gt["obj"], gt["overlap"], gt["valid"])
     assert np.isfinite(parts["loss"])
 

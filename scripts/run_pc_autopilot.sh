@@ -173,7 +173,8 @@ if [ "${SKIP_PYTEST:-0}" != "1" ]; then
   say "4/8 pytest (phase5 torch + inference + streams)"
   set +e
   "$PY" -m pytest -q tests/test_window_query_segmenter_torch.py tests/test_phase5_infer.py \
-      tests/test_phase5_streams.py tests/test_phase5_scripts.py tests/test_window_query_segmenter.py \
+      tests/test_phase5_streams.py tests/test_phase5_scripts.py tests/test_phase5_lazy_imports.py \
+      tests/test_window_query_segmenter.py \
       > "$OUT/logs/pytest.log" 2>&1
   RC=$?
   set -e
