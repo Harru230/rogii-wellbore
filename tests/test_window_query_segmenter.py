@@ -417,3 +417,38 @@ def test_snap_parts_to_ridge_keeps_point_below_min_prob() -> None:
     assert np.allclose(snap_parts_to_ridge([line], ridge, tau=4.0)[0], line)
     ridge[:, 35] = 0.6
     assert np.allclose(snap_parts_to_ridge([line], ridge, tau=4.0)[0][:, 0], 35.0, atol=0.51)
+
+
+def test_snap_parts_to_ridge_preserves_y_and_skips_horizontal_jump() -> None:
+    h, w = 80, 300
+    ridge = np.ones((h, w), dtype=np.float32) * 0.9
+    # Horizontal jump from x=40 to x=260 on y=40.5: |dx/dy| >> 6 -> untouched, dy=0 everywhere.
+    jump = np.array([[40.0, 10.5], [40.0, 40.5], [260.0, 40.5], [260.0, 70.5]], dtype=np.float64)
+    snapped = snap_parts_to_ridge([jump], ridge, tau=2.5, min_prob=0.18)[0]
+    assert np.allclose(snapped[:, 1], jump[:, 1]), "y coordinates must never shift (dy=0)"
+    assert snapped[1, 0] == 40.0 and snapped[2, 0] == 260.0, "horizontal jump endpoints must not be snapped"
+
+
+def test_trace_mask_polylines_single_instance_ignores_distant_noise_island() -> None:
+    h, w = 320, 560
+    curve = [np.column_stack([np.full(260, 60.0), np.arange(30, 290, dtype=np.float64)])]
+    mask = rasterize_parts(curve, h, w, stride=4, radius=2.5)
+    # Inject a stray noise island ~400 px (100 stride-4 cells) away on overlapping rows.
+    mask[25:28, 115:118] = True
+    ridge = rasterize_parts(curve, h, w, stride=1, radius=1.5).astype(np.float32)
+    decoded = decode_masks_to_curves([mask], ridge, mask_stride=4, mask_thr=0.5)
+    assert len(decoded) == 1
+    xs = [pt[0] for pt in decoded[0] if pt is not None]
+    assert max(xs) < 100.0, f"noise island pulled curve to x={max(xs)}"
+    pq = score_window_pq([curve], decoded, h, w)
+    assert pq is not None and pq > 0.98, pq
+
+
+def test_instance_targets_drop_short_boundary_stubs_below_min_len() -> None:
+    h, w = 400, 300
+    win = ScoringWindow(index=1, y_score0=64, y_score1=336, y_ctx0=0, y_ctx1=h)
+    valid_curve = [np.column_stack([np.full(250, 80.0), np.arange(80, 330, dtype=np.float64)])]
+    # Spans 85 px in context+band, but only 20 px inside [y_score0=64, y_score1=336] (< MIN_LEN=50).
+    short_stub = [np.column_stack([np.full(85, 200.0), np.arange(0, 85, dtype=np.float64)])]
+    tgt = build_window_instance_targets([valid_curve, short_stub], [[0, 0, w, h]], win, w)
+    assert tgt["n_curves"] == 1

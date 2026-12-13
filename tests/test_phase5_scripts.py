@@ -89,3 +89,43 @@ def test_eval_curve_json_round_trip_is_stable() -> None:
     assert once == twice == [[[1, 3], [4, 4]]]
     arr = np.asarray(twice[0])
     assert arr.shape == (2, 2) and arr[0, 0] == 1
+
+
+def test_selftrain_select_pseudo_windows_handles_none_separated_curves(tmp_path: Path) -> None:
+    from PIL import Image
+    from scripts.phase5_selftrain import select_pseudo_windows
+    from src.phase5_infer import ridge_predictor
+
+    h, w = 400, 200
+    yy, xx = np.mgrid[0:h, 0:w]
+    # Two vertical parts separated by a y-gap (rows 150..240 empty) -> decode emits a None separator.
+    centre = 80.0 + 25.0 * np.sin(yy / 40.0)
+    ridge = np.exp(-((xx - centre) ** 2) / (2.0 * 1.4**2)).astype(np.float32)
+    ridge[150:240, :] = 0.0
+    img = np.full((h, w, 3), 250, dtype=np.uint8)
+    img[:, :, 0] = np.clip(255.0 - 150.0 * ridge, 0, 255).astype(np.uint8)
+    img_p = tmp_path / "gapped.png"
+    Image.fromarray(img).save(img_p)
+    well = {
+        "wid": "gapped",
+        "path": str(img_p),
+        "height": h,
+        "width": w,
+        "zone": json.dumps([[0.0, 0.0, float(w), float(h)]]),
+        "curves": "[]",
+    }
+
+    def map_fn(rgb, rel_u8):
+        out = np.zeros((3, rgb.shape[0], rgb.shape[1]), dtype=np.float32)
+        out[0] = ridge[: rgb.shape[0], : rgb.shape[1]]
+        return out
+
+    rep = select_pseudo_windows(
+        [well],
+        ridge_predictor(stride=4, channel=4, thr=0.45),
+        map_fn,
+        out_dir=tmp_path / "pseudo",
+        min_r2=0.80,
+        max_entropy=0.50,
+    )
+    assert rep["n_kept"] == 1

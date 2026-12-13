@@ -391,7 +391,7 @@ def _query_curves_for_well(
     device: Any,
     *,
     window_h: int = 1600,
-    tta_vflip: bool = True,
+    tta_vflip: bool = False,
 ) -> tuple[list[list[Any]], list[float]]:
     """Run the Phase 5 model on the already-computed v2 maps (no second v2 pass)."""
     from src.phase5_infer import infer_well
@@ -633,7 +633,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--v2-weights", default="")
     ap.add_argument("--tmp-dir", default="/tmp/_phase5_fusion_prob")
     ap.add_argument("--window-h", type=int, default=1600)
-    ap.add_argument("--tta-vflip", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--tta-vflip", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--tile-batch", type=int, default=3)
     ap.add_argument("--min-query-len", type=float, default=60.0)
     ap.add_argument("--tau-edge", type=float, default=0.50)

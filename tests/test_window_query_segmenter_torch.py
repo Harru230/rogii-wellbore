@@ -211,3 +211,77 @@ def test_loss_recovers_sparse_masks_in_a_few_steps() -> None:
     pred = {"mask_logits": logits.detach(), "objectness_logits": obj_logits.detach()}
     masks = select_query_masks(pred, obj_thr=0.5, mask_thr=0.45, min_area=1)
     assert len(masks) >= 2, "objectness must clear the inference threshold after the overfit steps"
+
+
+def test_objectness_targets_follow_non_diagonal_hungarian_matches() -> None:
+    """Regression for P0-1: matched queries 17 & 29 must receive positive obj targets, not 0 & 1."""
+    torch = pytest.importorskip("torch")
+    q, h, w = 36, 32, 32
+    gt = torch.zeros(1, 2, h, w)
+    gt[0, 0, 4:28, 6:8] = 1.0
+    gt[0, 1, 4:28, 22:24] = 1.0
+    mask_logits = torch.full((1, q, h, w), -8.0)
+    mask_logits[0, 17] = torch.where(gt[0, 0] > 0.5, 8.0, -8.0)
+    mask_logits[0, 29] = torch.where(gt[0, 1] > 0.5, 8.0, -8.0)
+    obj_logits = torch.zeros((1, q), requires_grad=True)
+    loss, parts = window_query_loss(
+        {"mask_logits": mask_logits, "objectness_logits": obj_logits},
+        gt,
+        torch.ones(1, 2),
+        torch.zeros(1, h, w),
+        torch.ones(1, h, w),
+    )
+    assert parts["n_matched"] == 2
+    loss.backward()
+    grad = obj_logits.grad[0]
+    # Negative gradient wrt logit pushes logit UP (target = 1.0); positive pushes DOWN (target = 0.0).
+    assert float(grad[17]) < 0.0 and float(grad[29]) < 0.0
+    assert float(grad[0]) > 0.0 and float(grad[1]) > 0.0
+
+
+def test_chimera_union_mask_has_much_higher_dice_and_bce_loss_than_single_curve() -> None:
+    """Regression for P0-2: copying all 4 curves as one chimera must incur far worse Dice and BCE."""
+    torch = pytest.importorskip("torch")
+    torch.manual_seed(7)
+    q, k, h, w = 8, 4, 128, 256
+    gt = torch.zeros(1, k, h, w)
+    for i, x0 in enumerate((30, 90, 150, 210)):
+        gt[0, i, 8:120, x0 : x0 + 1] = 1.0
+    union_gt = gt[0].max(dim=0).values
+    clean_logits = torch.full((1, q, h, w), -10.0)
+    for i in range(k):
+        clean_logits[0, i] = torch.where(gt[0, i] > 0.5, 10.0, -10.0)
+    chimera_logits = clean_logits.clone()
+    chimera_logits[0, 0] = torch.where(union_gt > 0.5, 10.0, -10.0)
+
+    obj_logits = torch.full((1, q), -4.0)
+    obj_logits[0, :k] = 4.0
+    overlap = torch.zeros(1, h, w)
+    valid = torch.ones(1, h, w)
+    gt_obj = torch.ones(1, k)
+
+    _, parts_clean = window_query_loss(
+        {"mask_logits": clean_logits, "objectness_logits": obj_logits}, gt, gt_obj, overlap, valid
+    )
+    _, parts_chimera = window_query_loss(
+        {"mask_logits": chimera_logits, "objectness_logits": obj_logits}, gt, gt_obj, overlap, valid
+    )
+    assert parts_chimera["dice"] > parts_clean["dice"] + 0.12, (parts_clean, parts_chimera)
+    assert parts_chimera["mask_bce"] > parts_clean["mask_bce"] * 3.0, (parts_clean, parts_chimera)
+
+
+def test_compute_frozen_v2_maps_batched_matches_single_tile_batch() -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("timm")
+    from scripts.train_a100_convnext_v2 import build_convnext_v2_unet
+
+    v2 = build_convnext_v2_unet(pretrained=False).eval()
+    for p in v2.parameters():
+        p.requires_grad_(False)
+    rng = np.random.default_rng(42)
+    rgb = rng.integers(0, 255, size=(224, 128, 3), dtype=np.uint8)
+    rx = np.rint(np.linspace(0.0, 255.0, 128)).astype(np.uint8)
+    m_batched = compute_frozen_v2_maps(v2, rgb, rx, "cpu", tile_h=64, context=16, amp_dtype="", tile_batch=8)
+    m_single = compute_frozen_v2_maps(v2, rgb, rx, "cpu", tile_h=64, context=16, amp_dtype="", tile_batch=1)
+    assert m_batched.shape == (3, 224, 128) and m_batched.dtype == np.float16
+    assert np.allclose(m_batched.astype(np.float32), m_single.astype(np.float32), atol=1e-2)

@@ -434,7 +434,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--backup-every", type=int, default=25)
     ap.add_argument("--tmp-dir", default="/tmp/_phase5_sub_prob")
     ap.add_argument("--window-h", type=int, default=1600)
-    ap.add_argument("--tta-vflip", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--tta-vflip", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--tile-batch", type=int, default=3)
     ap.add_argument("--tau-edge", type=float, default=0.50)
     ap.add_argument("--limit", type=int, default=0)

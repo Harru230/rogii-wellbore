@@ -10,7 +10,8 @@
 #   OUT=/path/to/run_dir        (default: $HOME/rogii_autopilot_runs/<timestamp>)
 #   PHASE5_EPOCHS=5             PHASE5_WINDOWS=2400      PHASE5_GRAD_ACCUM=4
 #                               (fixed warm pool: one cold pass + 5 warm epochs ~= 10-13 h on A6000)
-#   PHASE5_V2_CACHE_GB=40       uint8 train-mode v2/rgb LRU cache budget (0 disables)
+#   PHASE5_V2_CACHE_GB=120      uint8 train-mode v2/rgb LRU cache budget (0 disables)
+#   PHASE5_EMA_DECAY=0.995      EMA decay for Run 1 train steps
 #   PHASE5_FULL_TRAIN=1         set 0 for the gates only (smoke + overfit)
 #   PHASE5_FUSION=1             set 0 to skip the four-stream fusion-ranker
 #   PHASE5_PARITY=1             set 0 to skip the 50-well eval==sub audit
@@ -26,7 +27,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
 STAMP="$(date +%Y%m%d_%H%M%S)"
 OUT="${OUT:-$HOME/rogii_autopilot_runs/$STAMP}"
-mkdir -p "$OUT/logs" "$OUT/phase5"
+mkdir -p "$OUT/logs" "$OUT/phase5" "$OUT/tmp_prob"
 SUMMARY="$OUT/SUMMARY_FOR_AGENT.txt"
 LOG="$OUT/autopilot.log"
 exec > >(tee -a "$LOG") 2>&1
@@ -241,8 +242,9 @@ if [ "${PHASE5_FULL_TRAIN:-1}" = "1" ]; then
     --data-root "$DATA" --out-dir "$OUT/phase5/train" --v2-weights "$W2" \
     --mode train --epochs "${PHASE5_EPOCHS:-5}" --windows-per-epoch "${PHASE5_WINDOWS:-2400}" \
     --grad-accum "${PHASE5_GRAD_ACCUM:-4}" \
+    --ema-decay "${PHASE5_EMA_DECAY:-0.995}" \
     --attn-stride 16,32 --grad-checkpointing \
-    --v2-cache-gb "${PHASE5_V2_CACHE_GB:-40}" \
+    --v2-cache-gb "${PHASE5_V2_CACHE_GB:-120}" \
     >> "$OUT/logs/phase5_train.log" 2>&1
   RC=$?
   set -e
@@ -258,6 +260,7 @@ if [ "$STATUS_TRAIN" = "ok" ] && [ "${PHASE5_FUSION:-1}" = "1" ]; then
   "$PY" -u scripts/train_phase5_fusion_ranker.py \
     --data-root "$DATA" --out-dir "$OUT/phase5/fusion" \
     --phase5-weights "$P5_CKPT" --v1-weights "$W1" --v2-weights "$W2" \
+    --tmp-dir "$OUT/tmp_prob" --no-tta-vflip \
     >> "$OUT/logs/phase5_fusion.log" 2>&1
   RC=$?
   set -e
@@ -276,7 +279,7 @@ if [ "$STATUS_TRAIN" = "ok" ] && [ "${PHASE5_PARITY:-1}" = "1" ]; then
   set +e
   "$PY" -u scripts/audit_phase5_eval_sub_parity.py \
     --data-root "$DATA" --out-dir "$OUT/phase5/parity" \
-    --phase5-weights "$P5_CKPT" --v2-weights "$W2" --n-wells 50 \
+    --phase5-weights "$P5_CKPT" --v2-weights "$W2" --n-wells 50 --no-tta-vflip \
     >> "$OUT/logs/phase5_parity.log" 2>&1
   RC=$?
   set -e
@@ -313,6 +316,7 @@ if [ "$STATUS_TRAIN" = "ok" ] && [ "${PHASE5_SUBMIT:-1}" = "1" ]; then
     "$PY" -u scripts/kaggle_sub_phase5.py \
       --data-root "$DATA" --phase5-weights "$P5_CKPT" \
       --v1-weights "$W1" --v2-weights "$W2" "${SUB_PKL[@]}" \
+      --tmp-dir "$OUT/tmp_prob" --no-tta-vflip \
       --out-zip "$OUT/submission.csv.zip" --checkpoint-jsonl "$OUT/partial_submission.jsonl" \
       --backup-dir "$OUT/backups" --backup-every 25 \
       >> "$OUT/logs/phase5_sub.log" 2>&1

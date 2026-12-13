@@ -72,7 +72,8 @@ V2_INPUT_CHANNELS: tuple[int, int, int] = (4, 5, 6)
 # plain uniform sample would be ~99.9 % background; we stratify half the points
 # onto GT foreground cells, which makes a plain mean a class-balanced estimate.
 MASK_LOSS_NUM_POINTS = 12544
-MASK_LOSS_FG_RATIO = 0.5
+MASK_LOSS_FG_RATIO = 0.25
+MASK_LOSS_HN_RATIO = 0.50
 
 
 @dataclass(frozen=True)
@@ -204,7 +205,7 @@ def rasterize_parts(
             continue
         pts = np.empty_like(a)
         pts[:, 0] = a[:, 0] / float(stride)
-        pts[:, 1] = (a[:, 1]) / float(stride)
+        pts[:, 1] = a[:, 1] / float(stride)
         if not np.isfinite(pts).all():
             continue
         if len(pts) == 1:
@@ -221,6 +222,86 @@ def rasterize_parts(
     return acc.astype(bool)
 
 
+def _clip_poly_y_band(parts: Sequence[np.ndarray], y_lo: float, y_hi: float) -> list[np.ndarray]:
+    """Fast linear y-band clip so full-well curves are never scanned outside a window."""
+    if y_hi <= y_lo:
+        return []
+    out: list[np.ndarray] = []
+    for arr in parts:
+        a = np.asarray(arr, dtype=np.float64)
+        if a.ndim != 2 or len(a) < 2:
+            continue
+        if float(a[:, 1].max()) < y_lo or float(a[:, 1].min()) > y_hi:
+            continue
+        cur: list[list[float]] = []
+        for i in range(len(a) - 1):
+            x0, y0 = float(a[i, 0]), float(a[i, 1])
+            x1, y1 = float(a[i + 1, 0]), float(a[i + 1, 1])
+            dy = y1 - y0
+            if abs(dy) <= 1e-9:
+                if y_lo <= y0 <= y_hi:
+                    p0, p1 = [x0, y0], [x1, y1]
+                    if cur and abs(cur[-1][0] - p0[0]) < 1e-6 and abs(cur[-1][1] - p0[1]) < 1e-6:
+                        cur.append(p1)
+                    else:
+                        if len(cur) >= 2:
+                            out.append(np.asarray(cur, dtype=np.float64))
+                        cur = [p0, p1]
+                continue
+            ta, tb = (y_lo - y0) / dy, (y_hi - y0) / dy
+            t0, t1 = max(0.0, min(ta, tb)), min(1.0, max(ta, tb))
+            if t1 <= t0 + 1e-12:
+                continue
+            p0 = [x0 + t0 * (x1 - x0), y0 + t0 * dy]
+            p1 = [x0 + t1 * (x1 - x0), y0 + t1 * dy]
+            if cur and abs(cur[-1][0] - p0[0]) < 1e-6 and abs(cur[-1][1] - p0[1]) < 1e-6:
+                cur.append(p1)
+            else:
+                if len(cur) >= 2:
+                    out.append(np.asarray(cur, dtype=np.float64))
+                cur = [p0, p1]
+        if len(cur) >= 2:
+            out.append(np.asarray(cur, dtype=np.float64))
+    return out
+
+
+def _has_scored_run_in_zone(
+    local_parts: Sequence[np.ndarray],
+    zone_local: np.ndarray,
+    *,
+    min_len: float = MIN_LEN,
+    step: float = STEP,
+) -> bool:
+    """True iff `local_parts` contains >=1 contiguous run of length >= `min_len` inside `zone_local`."""
+    if zone_local.size == 0 or not local_parts:
+        return False
+    y_lo = float(zone_local[:, 1].min()) - 2.0
+    y_hi = float(zone_local[:, 3].max()) + 2.0
+    clipped = _clip_poly_y_band(local_parts, y_lo, y_hi)
+    if not clipped:
+        return False
+    need = float(min_len) / float(step)
+    for a in clipped:
+        seg = np.hypot(*np.diff(a, axis=0).T)
+        s = np.concatenate([[0.0], np.cumsum(seg)])
+        length = float(s[-1])
+        if length < float(min_len) - float(step):
+            continue
+        t = np.append(np.arange(0.0, length, float(step)), length)
+        px = np.interp(t, s, a[:, 0])
+        py = np.interp(t, s, a[:, 1])
+        inside = np.zeros(len(px), dtype=bool)
+        for x0, y0, x1, y1 in zone_local:
+            inside |= (px >= x0) & (px <= x1) & (py >= y0) & (py <= y1)
+        if not inside.any():
+            continue
+        edges = np.flatnonzero(np.diff(np.concatenate([[0], inside.astype(np.int8), [0]])))
+        for st, en in zip(edges[::2], edges[1::2]):
+            if (en - st) >= need:
+                return True
+    return False
+
+
 def build_window_instance_targets(
     parsed_curves: Sequence[Sequence[np.ndarray]],
     zone: Any,
@@ -228,40 +309,40 @@ def build_window_instance_targets(
     width: int,
     stride: int = MASK_STRIDE,
     radius: float = GT_MASK_RADIUS,
+    min_len: float = MIN_LEN,
 ) -> dict[str, Any]:
     """GT instance masks (`K, h/stride, w/stride`) + objectness + overlap + valid.
 
     `parsed_curves` uses the repo convention (`src/train_a100_convnext_v2.split_parts`):
     a list of curves, each curve a list of `(n, 2)` polyline parts.
+    Curves without a contiguous `>= MIN_LEN (50 px)` run inside `[y_score0, y_score1] ∩ zone`
+    are excluded so queries do not waste capacity on unscored boundary stubs.
     """
     valid = zone_mask(zone, win, width, stride=stride)
     band0 = int(max(0, math.floor((win.y_score0 - win.y_ctx0) / stride)))
     band1 = int(max(band0 + 1, math.ceil((win.y_score1 - win.y_ctx0) / stride)))
-    rects = _as_zone_rects(zone)
+    zone_local = local_zone_rects(zone, win, width)
     masks: list[np.ndarray] = []
-    for curve_parts in parsed_curves:
-        local = []
-        for p in curve_parts:
-            a = np.asarray(p, dtype=np.float64)
-            if a.ndim == 2 and a.shape[0] >= 2:
-                local.append(a - np.array([0.0, float(win.y_ctx0)]))
-        if not local:
-            continue
-        mask = rasterize_parts(local, win.height, width, stride=stride, radius=radius)
-        if not mask.any():
-            continue
-        # curve must touch the scored band *and* the plot zone
-        if not mask[band0:min(band1, mask.shape[0])].any():
-            continue
-        ys, xs = np.nonzero(mask)
-        gx = xs.astype(np.float64) * stride
-        gy = ys.astype(np.float64) * stride + win.y_ctx0
-        in_zone = np.zeros(len(gx), dtype=bool)
-        for x0, y0, x1, y1 in rects:
-            in_zone |= (gx >= x0) & (gx <= x1) & (gy >= y0) & (gy <= y1)
-        if not in_zone.any():
-            continue
-        masks.append(mask)
+    if zone_local.size > 0:
+        for curve_parts in parsed_curves:
+            local = []
+            for p in curve_parts:
+                a = np.asarray(p, dtype=np.float64)
+                if a.ndim == 2 and a.shape[0] >= 2:
+                    local.append(a - np.array([0.0, float(win.y_ctx0)]))
+            if not local:
+                continue
+            local_win = _clip_poly_y_band(local, -16.0, float(win.height) + 16.0)
+            if not local_win:
+                continue
+            if not _has_scored_run_in_zone(local_win, zone_local, min_len=min_len):
+                continue
+            mask = rasterize_parts(local_win, win.height, width, stride=stride, radius=radius)
+            if not mask.any():
+                continue
+            if not mask[band0:min(band1, mask.shape[0])].any():
+                continue
+            masks.append(mask)
     if masks:
         stack = np.stack(masks, axis=0).astype(np.float16)
     else:
@@ -433,6 +514,50 @@ def _trace_single_instance(
     return parts
 
 
+def _prune_single_instance_noise(
+    m: np.ndarray,
+    *,
+    min_points: int,
+    max_dx: float,
+) -> np.ndarray:
+    """Drop tiny disconnected noise islands in a single-instance mask without hurting dashed curves."""
+    n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(m.astype(np.uint8), connectivity=8)
+    if n_labels <= 2:
+        return m
+    areas = stats[1:, cv2.CC_STAT_AREA].astype(np.float64)
+    xs0 = stats[1:, cv2.CC_STAT_LEFT].astype(np.float64)
+    ys0 = stats[1:, cv2.CC_STAT_TOP].astype(np.float64)
+    ws = stats[1:, cv2.CC_STAT_WIDTH].astype(np.float64)
+    hs = stats[1:, cv2.CC_STAT_HEIGHT].astype(np.float64)
+    diags = np.hypot(ws, hs)
+    main_idx = int(np.argmax(diags))
+    main_diag = float(diags[main_idx])
+    main_y0, main_y1 = float(ys0[main_idx]), float(ys0[main_idx] + hs[main_idx])
+    main_x0, main_x1 = float(xs0[main_idx]), float(xs0[main_idx] + ws[main_idx])
+
+    mp = max(3, int(min_points))
+    keep_mask = np.zeros(n_labels, dtype=bool)
+    for i in range(len(areas)):
+        lbl = i + 1
+        if i == main_idx:
+            keep_mask[lbl] = True
+            continue
+        # Drop small stray false-positive blobs on rows already covered by a dominant curve
+        # when far away in x (> max_dx), while keeping dotted/dashed pieces along the curve.
+        y_overlap = min(main_y1, float(ys0[i] + hs[i])) > max(main_y0, float(ys0[i]))
+        x_gap = max(0.0, max(float(xs0[i]) - main_x1, main_x0 - float(xs0[i] + ws[i])))
+        if (
+            main_diag >= float(max(24, 6 * mp))
+            and y_overlap
+            and x_gap > float(max_dx)
+            and areas[i] < float(max(36, 6 * mp))
+            and diags[i] < 0.25 * main_diag
+        ):
+            continue
+        keep_mask[lbl] = True
+    return keep_mask[labels]
+
+
 def trace_mask_polylines(
     mask: np.ndarray,
     *,
@@ -456,6 +581,9 @@ def trace_mask_polylines(
         return _trace_multi_track(
             m, max_row_gap=max_row_gap, max_dx=max_dx, wide_run_px=wide_run_px, min_points=min_points
         )
+    m = _prune_single_instance_noise(m, min_points=min_points, max_dx=max_dx)
+    if not m.any():
+        return []
     parts = _trace_single_instance(
         m, max_row_gap=max_row_gap, max_dx=max_dx, wide_run_px=wide_run_px, min_points=min_points
     )
@@ -645,14 +773,17 @@ def _join_adjacent_parts(
 def snap_parts_to_ridge(
     parts: Sequence[np.ndarray],
     ridge: np.ndarray,
-    tau: float = TAU,
-    min_prob: float = 0.20,
+    tau: float = 2.5,
+    min_prob: float = 0.18,
+    max_horiz_slope: float = 6.0,
 ) -> list[np.ndarray]:
-    """Pull every polyline point onto the local subpixel maximum of `ridge`.
+    """Pull polyline points onto the local subpixel x-maximum of `ridge`.
 
     Vectorized per part: one `(n_rows, 2*tau+1)` gather on the ridge, then a
-    parabolic refinement in x and y. `x` stays inside the visible track, so the
-    global back-mapping (`x_global == x_local`) is preserved.
+    parabolic refinement in x only (`dy = 0` preserves row monotonicity and
+    seam endpoints). Vertices adjacent to wide horizontal/near-horizontal jump
+    segments (`|dx/dy| > max_horiz_slope`) are left unsnapped so horizontal
+    wrap-around seams never slide or distort.
     """
     r = np.asarray(ridge, dtype=np.float32)
     if r.ndim != 2:
@@ -666,6 +797,13 @@ def snap_parts_to_ridge(
         if a.ndim != 2 or a.shape[0] == 0:
             continue
         b = a.copy()
+        is_horiz = np.zeros(len(b), dtype=bool)
+        if len(b) >= 2 and float(max_horiz_slope) > 0.0:
+            dx_seg = np.abs(np.diff(b[:, 0]))
+            dy_seg = np.maximum(1e-6, np.abs(np.diff(b[:, 1])))
+            seg_horiz = dx_seg > float(max_horiz_slope) * dy_seg
+            is_horiz[:-1] |= seg_horiz
+            is_horiz[1:] |= seg_horiz
         rows = np.clip(np.rint(b[:, 1]).astype(np.int64), 0, h - 1)
         cols = np.rint(b[:, 0]).astype(np.int64)
         idx = np.clip(cols[:, None] + offs[None, :], 0, w - 1)
@@ -685,22 +823,8 @@ def snap_parts_to_ridge(
             dxv = np.zeros_like(denom)
             dxv[ok] = 0.5 * (lm[ok] - rm[ok]) / denom[ok]
             dx[inner] = np.clip(dxv, -0.5, 0.5)
-        dy = np.zeros(len(best), dtype=np.float64)
-        inner_y = (rows > 0) & (rows < h - 1)
-        if inner_y.any():
-            ry = rows[inner_y]
-            cx = jj[inner_y]
-            um = r[ry - 1, cx].astype(np.float64)
-            cm = r[ry, cx].astype(np.float64)
-            dm = r[ry + 1, cx].astype(np.float64)
-            denom = um - 2.0 * cm + dm
-            ok = denom < -1e-9
-            dyv = np.zeros_like(denom)
-            dyv[ok] = 0.5 * (um[ok] - dm[ok]) / denom[ok]
-            dy[inner_y] = np.clip(dyv, -0.5, 0.5)
-        keep = peak > float(min_prob)
+        keep = (peak > float(min_prob)) & (~is_horiz)
         b[:, 0] = np.where(keep, jj + dx, b[:, 0])
-        b[:, 1] = np.where(keep, rows + dy, b[:, 1])
         out.append(b)
     return out
 
@@ -743,17 +867,19 @@ def decode_masks_to_curves(
     *,
     mask_stride: int = MASK_STRIDE,
     mask_thr: float = 0.45,
-    tau: float = TAU,
+    tau: float = 2.5,
+    min_prob: float = 0.18,
     min_len: float = MIN_LEN,
 ) -> list[list[Any]]:
     """Binary masks at `1/mask_stride` -> full-resolution curves for `score_well`.
 
     The query decoder runs at `stride 4`; tracing happens at that cheap
-    resolution and every point is scaled by `mask_stride` before the subpixel
-    snap onto the full-resolution `v2_c10` ridge, so the back-mapping to
-    window/metric pixels stays exact.
+    resolution and every cell `(c, r)` is back-projected to its exact patch
+    centre `p * s + 0.5 * (s - 1)` (matching `rasterize_parts` and ConvNeXt's
+    `4x4` patchify stem) before the subpixel snap onto the `v2_c10` ridge.
     """
     s = float(max(1, int(mask_stride)))
+    rh, rw = int(np.asarray(ridge).shape[0]), int(np.asarray(ridge).shape[1])
     curves: list[list[Any]] = []
     for m in masks:
         arr = np.asarray(m)
@@ -767,8 +893,14 @@ def decode_masks_to_curves(
             min_points=max(3, int(round(6.0 / s))),
         )
         if s != 1.0:
-            parts = [np.asarray(p, dtype=np.float64) * s for p in parts]
-        parts = snap_parts_to_ridge(parts, ridge, tau=tau)
+            scaled: list[np.ndarray] = []
+            for p in parts:
+                q = np.asarray(p, dtype=np.float64) * s
+                q[:, 0] = np.clip(q[:, 0], 0.0, float(max(0, rw - 1)))
+                q[:, 1] = np.clip(q[:, 1], 0.0, float(max(0, rh - 1)))
+                scaled.append(q)
+            parts = scaled
+        parts = snap_parts_to_ridge(parts, ridge, tau=tau, min_prob=min_prob)
         curve = parts_to_curve(parts, min_len=min_len)
         if curve is not None:
             curves.append(curve)
@@ -899,15 +1031,14 @@ def compute_frozen_v2_maps(
     tile_h: int = 512,
     context: int = 64,
     amp_dtype: str = "bfloat16",
+    tile_batch: int = 8,
 ) -> np.ndarray:
-    """Tiled, no-grad `v2` pass -> `[c10, valley, mult2]` float16 maps in `[0, 1]`.
+    """Batched, no-grad `v2` pass -> `[c10, valley, mult2]` float16 maps in `[0, 1]`.
 
-    Each tile is computed with `context` rows of real context above/below and
-    only its centre is written back, so every output row comes from exactly one
-    forward pass (no blend bookkeeping, no doubled-height crops). Cached maps
-    are only worth it for the smoke/overfit subsets; the full training run
-    recomputes them on the fly (a `1664 x 3500` float16 map triple is ~35 MB,
-    so a full cache would need several TB).
+    Every tile uses an identical real-pixel height `min(h, tile_h + 2*context)`
+    (shifting top/bottom crops inward instead of zero-padding), so all tiles of
+    a 1728-row window execute in a single `batch=4` `bf16` forward pass and
+    only the 3 required channels are transferred back to CPU in fp16.
     """
     import torch
 
@@ -916,27 +1047,42 @@ def compute_frozen_v2_maps(
     gx = np.asarray(rel_x_u8, dtype=np.uint8).reshape(w)
     th = int(max(64, tile_h))
     ctx = int(max(0, min(context, th)))
+    tb = int(max(1, tile_batch))
     dtype = getattr(torch, amp_dtype) if amp_dtype else None
     use_amp = str(device).startswith("cuda") and dtype is not None
-    out = np.zeros((3, h, w), dtype=np.float32)
-    for y0 in range(0, h, th):
-        y1 = min(h, y0 + th)
-        cy0, cy1 = max(0, y0 - ctx), min(h, y1 + ctx)
-        crop = img[cy0:cy1]
-        ch, cw = crop.shape[:2]
-        x4 = np.empty((1, ch, cw, 4), dtype=np.uint8)
-        x4[0, :, :, :3] = crop
-        x4[0, :, :, 3] = gx[:cw][None, :]
-        t = torch.from_numpy(x4).to(device).permute(0, 3, 1, 2).float() * (1.0 / 255.0)
+    target_ch = min(h, th + 2 * ctx)
+    specs: list[tuple[int, int, int, int]] = []
+    if h <= target_ch:
+        specs.append((0, h, 0, h))
+    else:
+        for y0 in range(0, h, th):
+            y1 = min(h, y0 + th)
+            cy0, cy1 = max(0, y0 - ctx), min(h, y1 + ctx)
+            if cy1 - cy0 < target_ch:
+                if cy0 == 0:
+                    cy1 = min(h, target_ch)
+                else:
+                    cy0 = max(0, h - target_ch)
+            specs.append((y0, y1, cy0, cy1))
+
+    ch_idx = list(V2_FROZEN_CHANNELS)
+    out = np.empty((len(ch_idx), h, w), dtype=np.float16)
+    for b0 in range(0, len(specs), tb):
+        chunk = specs[b0 : b0 + tb]
+        x4 = np.empty((len(chunk), target_ch, w, 4), dtype=np.uint8)
+        for bi, (_y0, _y1, cy0, cy1) in enumerate(chunk):
+            x4[bi, :, :, :3] = img[cy0:cy1]
+            x4[bi, :, :, 3] = gx[None, :]
+        t = torch.from_numpy(x4).to(device, non_blocking=True).permute(0, 3, 1, 2).float() * (1.0 / 255.0)
         with torch.inference_mode():
             with (torch.autocast("cuda", dtype=dtype) if use_amp else _nullctx()):
-                logits = v2_model(t)[0]
-        probs = torch.sigmoid(logits.float()).cpu().numpy()
-        lo = y0 - cy0
-        hi = lo + (y1 - y0)
-        for k, chidx in enumerate(V2_FROZEN_CHANNELS):
-            out[k, y0:y1] = probs[chidx, lo:hi]
-    return np.clip(out, 0.0, 1.0).astype(np.float16)
+                logits = v2_model(t)
+            probs = torch.sigmoid(logits[:, ch_idx].float()).clamp(0.0, 1.0).to(torch.float16).cpu().numpy()
+        for bi, (y0, y1, cy0, _cy1) in enumerate(chunk):
+            lo = y0 - cy0
+            hi = lo + (y1 - y0)
+            out[:, y0:y1] = probs[bi, :, lo:hi]
+    return out
 
 
 def _cos_ramp(n: int, top: bool, bot: bool, ramp: int) -> np.ndarray:
@@ -1241,34 +1387,83 @@ def _grid_sample_points(feature: Any, coords: Any) -> Any:
     ).squeeze(1).squeeze(1)
 
 
-def _stratified_point_coords(gt_pairs: Any, num_points: int, fg_ratio: float) -> Any:
-    """Mask2Former point sample, stratified onto GT foreground for thin curves.
+def _stratified_point_coords(
+    gt_pairs: Any,
+    num_points: int,
+    fg_ratio: float = MASK_LOSS_FG_RATIO,
+    *,
+    prob_pairs: Any | None = None,
+    union_gt: Any | None = None,
+    valid_mask: Any | None = None,
+    hard_neg_ratio: float = MASK_LOSS_HN_RATIO,
+) -> Any:
+    """3-stratum point sampler (25% FG / 50% Hard-Neg+Boundary-Halo / 25% Uniform valid).
 
-    A curve band is ~0.1 % of the decoder grid, so Mask2Former's uniform random
-    sample would draw almost no positives and the BCE term would collapse to a
-    background-only fit. Half of the points are therefore drawn from the GT
-    foreground cells (with replacement) and half uniformly from the grid; a
-    plain mean over the two equal strata is class balanced without a
-    `pos_weight` in the hundreds.
+    * Stratum 1 (`fg_ratio`): matched GT foreground inside `valid` (strong recall / cold start).
+    * Stratum 2 (`hard_neg_ratio`): other GT curves (`union_gt & ~gt_pair`, preserving `I4` shared
+      stems), 1-cell `boundary_halo` directly around `gt_pair`, and high-prob false positives
+      (`prob > 0.15 & ~gt_pair`), all inside `valid`.
+    * Stratum 3 (remainder): uniform inside `valid`.
     """
     import torch
+    import torch.nn.functional as F
 
     p, h, w = gt_pairs.shape
+    if valid_mask is not None:
+        valid_bool = (valid_mask > 0.5)
+        if not bool(valid_bool.any()):
+            valid_bool = torch.ones((h, w), dtype=torch.bool, device=gt_pairs.device)
+    else:
+        valid_bool = torch.ones((h, w), dtype=torch.bool, device=gt_pairs.device)
+    valid_u = valid_bool.unsqueeze(0)  # (1, h, w)
+    gt_pos = gt_pairs > 0.5
+    gt_neg = ~gt_pos
+
     n_fg = int(round(float(num_points) * float(fg_ratio)))
-    n_bg = max(0, int(num_points) - n_fg)
-    flat_fg = (gt_pairs > 0.5).reshape(p, -1).to(torch.float32)
-    # `multinomial` needs a positive row sum; rows without GT (should not occur
-    # for a matched pair) fall back to a uniform tiny floor.
-    empty = (flat_fg.sum(dim=1) <= 0).to(torch.float32).unsqueeze(1) * 1e-6
-    sel = torch.multinomial(flat_fg + empty, n_fg, replacement=True) if n_fg > 0 else None
-    if sel is not None:
-        fg_rows = torch.div(sel, w, rounding_mode="floor")
-        fg_cols = sel % w
-    rows = [fg_rows] if sel is not None else []
-    cols = [fg_cols] if sel is not None else []
+    use_hn = prob_pairs is not None or union_gt is not None
+    n_hn = int(round(float(num_points) * float(hard_neg_ratio))) if use_hn else 0
+    n_bg = max(0, int(num_points) - n_fg - n_hn)
+
+    rows: list[Any] = []
+    cols: list[Any] = []
+
+    def _sample_flat(weights_flat: Any, count: int) -> None:
+        if count <= 0:
+            return
+        sel = torch.multinomial(weights_flat, count, replacement=True)
+        rows.append(torch.div(sel, w, rounding_mode="floor"))
+        cols.append(sel % w)
+
+    if n_fg > 0:
+        fg_w = (gt_pos & valid_u).reshape(p, -1).to(torch.float32)
+        no_v_fg = (fg_w.sum(dim=1) <= 0).unsqueeze(1)
+        if bool(no_v_fg.any()):
+            fg_fallback = gt_pos.reshape(p, -1).to(torch.float32)
+            fg_w = torch.where(no_v_fg, fg_fallback, fg_w)
+        empty = (fg_w.sum(dim=1) <= 0).to(torch.float32).unsqueeze(1) * 1e-6
+        _sample_flat(fg_w + empty, n_fg)
+
+    if n_hn > 0:
+        halo = (F.max_pool2d(gt_pairs.unsqueeze(1), kernel_size=3, stride=1, padding=1).squeeze(1) > 0.5) & gt_neg
+        hn = 2.0 * halo.to(torch.float32)
+        if union_gt is not None:
+            other_gt = (union_gt > 0.5).unsqueeze(0) & gt_neg
+            hn = hn + 3.0 * other_gt.to(torch.float32)
+        if prob_pairs is not None:
+            high_neg = (prob_pairs.detach() > 0.15) & gt_neg
+            hn = hn + 2.0 * high_neg.to(torch.float32)
+        hn_flat = (hn * valid_u.to(torch.float32)).reshape(p, -1)
+        no_hn = (hn_flat.sum(dim=1) <= 0).unsqueeze(1)
+        if bool(no_hn.any()):
+            bg_fallback = (valid_u & gt_neg).reshape(p, -1).to(torch.float32) + 1e-6
+            hn_flat = torch.where(no_hn, bg_fallback, hn_flat)
+        _sample_flat(hn_flat, n_hn)
+
     if n_bg > 0:
-        rows.append(torch.randint(0, h, (p, n_bg), device=gt_pairs.device))
-        cols.append(torch.randint(0, w, (p, n_bg), device=gt_pairs.device))
+        bg_flat = valid_bool.reshape(1, -1).expand(p, -1).to(torch.float32)
+        empty_bg = (bg_flat.sum(dim=1) <= 0).to(torch.float32).unsqueeze(1) * 1e-6
+        _sample_flat(bg_flat + empty_bg, n_bg)
+
     return _normalize_point_coords(torch.cat(rows, dim=1), torch.cat(cols, dim=1), h, w)
 
 
@@ -1281,33 +1476,15 @@ def window_query_loss(
     *,
     w_dice: float = 5.0,
     w_bce: float = 2.0,
-    w_cls: float = 1.0,
+    w_cls: float = 2.0,
     overlap_weight: float = 3.0,
     num_points: int = MASK_LOSS_NUM_POINTS,
     fg_ratio: float = MASK_LOSS_FG_RATIO,
+    hard_neg_ratio: float = MASK_LOSS_HN_RATIO,
     obj_alpha: float | None = None,
     obj_gamma: float = 2.0,
 ) -> tuple[Any, dict[str, float]]:
-    """Mask2Former-style point-sampled BCE + Dice on matched queries.
-
-    Replaces the previous whole-grid focal term with a dynamic `pos_weight` in
-    the hundreds. On a real window a curve band is ~0.1 % of the grid, so
-    `n_neg / n_pos` reached 454-1000 and the positive term dominated; the logits
-    over-saturated and `mean_pq` stayed at 0.0.
-
-    This follows the Mask2Former recipe for a single class with independent
-    sigmoid queries (never a softmax across queries):
-
-    * Hungarian match by Dice + objectness (unchanged),
-    * sample `num_points` cells per matched pair, half from GT foreground and
-      half uniformly (see `_stratified_point_coords`),
-    * point-sampled sigmoid BCE and Dice, weighted by the `overlap` map so the
-      shared stems keep their extra mass,
-    * focal objectness on the same matched assignment.
-
-    The objectness focal `alpha` defaults to the realised positive fraction,
-    so it does not suppress the ~30 matched queries of a dense window.
-    """
+    """Full-grid fp32 Dice + 3-stratum point-sampled BCE + calibrated objectness focal loss."""
     import torch
     import torch.nn.functional as F
 
@@ -1344,28 +1521,37 @@ def window_query_loss(
     if n_pairs:
         qi_t = torch.as_tensor(qi_list, dtype=torch.long, device=logits.device)
         kj_t = torch.as_tensor(kj_list, dtype=torch.long, device=logits.device)
-        pred_pair = logits_f[0].index_select(0, qi_t).unsqueeze(1)  # (P,1,h,w)
-        gt_pair = gt_masks[0].float().index_select(0, kj_t)  # (P,h,w)
-        w_pair = mask_w[0].unsqueeze(0).expand(n_pairs, -1, -1)  # (P,h,w)
-        coords = _stratified_point_coords(gt_pair, int(num_points), float(fg_ratio))
-        pt_logits = _grid_sample_points(pred_pair, coords)
-        pt_labels = _grid_sample_points(gt_pair.unsqueeze(1), coords)
-        pt_w = _grid_sample_points(w_pair.unsqueeze(1), coords)
-        bce = F.binary_cross_entropy_with_logits(pt_logits, pt_labels, reduction="none")
-        bce_loss = ((bce * pt_w).sum(dim=1) / pt_w.sum(dim=1).clamp_min(1e-6)).mean()
-        p = torch.sigmoid(pt_logits)
-        inter = (p * pt_labels * pt_w).sum(dim=1)
-        den = (p * pt_w).sum(dim=1) + (pt_labels * pt_w).sum(dim=1)
+        pred_grid = logits_f[0].index_select(0, qi_t)  # (P, h, w)
+        gt_pair = gt_masks[0].float().index_select(0, kj_t)  # (P, h, w)
+        w_grid = mask_w[0].unsqueeze(0)  # (1, h, w)
+        p_grid = torch.sigmoid(pred_grid)
+        inter = (p_grid * gt_pair * w_grid).sum(dim=(1, 2))
+        den = (p_grid * w_grid).sum(dim=(1, 2)) + (gt_pair * w_grid).sum(dim=(1, 2))
         dice = (2.0 * inter + 1.0) / (den + 1.0)
         dice_loss = (1.0 - dice).mean()
         dice_coef = float(dice.mean().detach().item())
 
-    if k:
-        tgt = torch.zeros((b, q), dtype=torch.float32, device=obj_logits.device)
-        tgt[0, gi[0][matched[0]]] = 1.0
-    else:
-        tgt = torch.zeros((b, q), dtype=torch.float32, device=obj_logits.device)
-    alpha = float(obj_alpha) if obj_alpha is not None else float(min(0.9, max(0.1, k / float(q))))
+        union_all_gt = gt_masks[0].float().max(dim=0).values if k > 0 else gt_pair.new_zeros((hh, ww))
+        coords = _stratified_point_coords(
+            gt_pair,
+            int(num_points),
+            float(fg_ratio),
+            prob_pairs=p_grid,
+            union_gt=union_all_gt,
+            valid_mask=valid_f[0],
+            hard_neg_ratio=float(hard_neg_ratio),
+        )
+        w_pair = mask_w[0].unsqueeze(0).expand(n_pairs, -1, -1)
+        pt_logits = _grid_sample_points(pred_grid.unsqueeze(1), coords)
+        pt_labels = _grid_sample_points(gt_pair.unsqueeze(1), coords)
+        pt_w = _grid_sample_points(w_pair.unsqueeze(1), coords)
+        bce = F.binary_cross_entropy_with_logits(pt_logits, pt_labels, reduction="none")
+        bce_loss = ((bce * pt_w).sum(dim=1) / pt_w.sum(dim=1).clamp_min(1e-6)).mean()
+
+    tgt = torch.zeros((b, q), dtype=torch.float32, device=obj_logits.device)
+    if n_pairs:
+        tgt[0, matched[0]] = 1.0
+    alpha = float(obj_alpha) if obj_alpha is not None else 1.0
     cls_focal = _focal_bce(obj_logits, tgt, alpha=alpha, gamma=float(obj_gamma))
 
     total = float(w_dice) * dice_loss + float(w_bce) * bce_loss + float(w_cls) * cls_focal
@@ -1398,7 +1584,7 @@ def _warn_more_gt_than_queries(k: int, q: int) -> None:
     )
 
 
-def _focal_bce(logits: Any, target: Any, alpha: float = 0.25, gamma: float = 2.0) -> Any:
+def _focal_bce(logits: Any, target: Any, alpha: float = 1.0, gamma: float = 2.0) -> Any:
     import torch
     import torch.nn.functional as F
 

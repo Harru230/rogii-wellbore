@@ -233,7 +233,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--out-jsonl", required=True)
     ap.add_argument("--window-h", type=int, default=WINDOW_H)
     ap.add_argument("--context", type=int, default=CONTEXT_PX)
-    ap.add_argument("--tta-vflip", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--tta-vflip", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--obj-thr", type=float, default=0.5)
     ap.add_argument("--mask-thr", type=float, default=0.45)
     ap.add_argument("--limit", type=int, default=0)

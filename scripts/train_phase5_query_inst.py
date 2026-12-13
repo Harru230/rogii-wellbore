@@ -121,6 +121,7 @@ from src.window_query_segmenter import (
 EXPECTED_V2_SHA_PREFIX = "c4987bd4"
 FINAL_EMA_NAME = "phase5_query_inst_ema.pt"
 GX_LUT_SCALE = 255.0
+DEFAULT_EMA_DECAY = 0.995
 
 
 # --- Data & window index ----------------------------------------------------
@@ -437,6 +438,46 @@ def _warm_window(
     _rgb_and_maps(well, win, v2_model=v2_model, device=device, train_cache=train_cache)
 
 
+def augment_rgb_channels(
+    x7: np.ndarray,
+    rng: np.random.Generator,
+    *,
+    p: float = 0.5,
+) -> np.ndarray:
+    """Train-only random RGB channel permutation (leaves `rel_x` and `v2` channels untouched)."""
+    x = np.asarray(x7)
+    if float(p) > 0.0 and rng.random() < float(p):
+        perm = rng.permutation(3)
+        x[:3] = x[:3][perm].copy()
+    return x
+
+
+def _flip_curves_and_zone_h(
+    parsed_curves: list[list[np.ndarray]],
+    zone: np.ndarray,
+    width: int,
+) -> tuple[list[list[np.ndarray]], np.ndarray]:
+    """Exact horizontal mirror `x -> (width - 1) - x` of parsed curves and zone rects."""
+    w_max = float(max(0, int(width) - 1))
+    flipped_curves: list[list[np.ndarray]] = []
+    for curve in parsed_curves:
+        fparts: list[np.ndarray] = []
+        for part in curve:
+            a = np.asarray(part, dtype=np.float64)
+            if a.ndim == 2 and a.shape[0] >= 2:
+                b = a.copy()
+                b[:, 0] = w_max - b[:, 0]
+                fparts.append(b)
+        flipped_curves.append(fparts)
+    z = np.asarray(zone, dtype=np.float64).reshape(-1, 4).copy()
+    if z.size:
+        x0 = z[:, 0].copy()
+        x1 = z[:, 2].copy()
+        z[:, 0] = np.clip(w_max - x1, 0.0, w_max)
+        z[:, 2] = np.clip(w_max - x0, 0.0, w_max)
+    return flipped_curves, z
+
+
 def _window_arrays(
     well: dict[str, Any],
     ya: int,
@@ -446,6 +487,7 @@ def _window_arrays(
     device: Any,
     v2_cache_dir: Path | None = None,
     train_cache: V2DiskCache | None = None,
+    hflip: bool = False,
 ) -> tuple[np.ndarray, dict[str, Any], Any, np.ndarray]:
     """Load one window: `7ch` input, GT instance targets, window object, `v2_c10` ridge."""
     zone, win = _plan_window(well, ya)
@@ -453,8 +495,15 @@ def _window_arrays(
     rgb, maps, rel_u8 = _rgb_and_maps(
         well, win, v2_model=v2_model, device=device, v2_cache_dir=v2_cache_dir, train_cache=train_cache
     )
-    x7 = build_phase5_input(rgb, rel_u8, maps)
     parsed = [split_parts(c) for c in json.loads(well["curves"])]
+    if hflip:
+        # Mirror RGB, frozen v2 maps, curves and zone horizontally while keeping
+        # `rel_x` monotonically 0->1 left-to-right (equivalent to flipping rel_x
+        # with the image and then recomputing `1.0 - rel_x`). Never mutates cache.
+        rgb = np.ascontiguousarray(rgb[:, ::-1, :])
+        maps = np.ascontiguousarray(maps[:, :, ::-1])
+        parsed, zone = _flip_curves_and_zone_h(parsed, zone, w)
+    x7 = build_phase5_input(rgb, rel_u8, maps)
     tgt = build_window_instance_targets(parsed, zone, win, w)
     return x7, tgt, win, maps[0]
 
@@ -810,7 +859,7 @@ def run_phase5(
     backbone_lr_mult: float = 0.15,
     warmup_steps: int = 100,
     num_points: int = 12544,
-    ema_decay: float = EMA_DECAY,
+    ema_decay: float = DEFAULT_EMA_DECAY,
     backbone: str = "convnext_base.fb_in1k",
     n_queries: int = N_QUERIES,
     attn_strides: tuple[int, ...] = DEFAULT_ATTN_STRIDES,
@@ -1352,6 +1401,7 @@ def run_phase5(
         for ci in chunks_to_run(len(chunks), start_chunk if ep == start_ep else 0):
             i = chunks[ci]
             well = wells[idx["well_ids"][i]]
+            do_hflip = bool(augment and rng.random() < 0.5)
             x7, tgt, win, ridge = _window_arrays(
                 well,
                 int(idx["ya"][i]),
@@ -1360,8 +1410,10 @@ def run_phase5(
                 device=device,
                 v2_cache_dir=cache_p,
                 train_cache=train_cache,
+                hflip=do_hflip,
             )
             if augment:
+                augment_rgb_channels(x7, rng, p=0.5)
                 augment_v2_channels(x7, rng)
             x_t, gt = _to_torch([x7], [tgt], device, bucket_hw=_bucket_hw(win.height, int(well["width"])))
             with torch.autocast("cuda", dtype=torch.bfloat16) if use_cuda else _nullctx():
@@ -1451,7 +1503,7 @@ def main() -> None:
     )
     ap.add_argument("--warmup-steps", type=int, default=100, help="linear LR warmup before constant/cosine schedule")
     ap.add_argument("--num-points", type=int, default=12544, help="Mask2Former point samples per matched mask")
-    ap.add_argument("--ema-decay", type=float, default=EMA_DECAY)
+    ap.add_argument("--ema-decay", type=float, default=DEFAULT_EMA_DECAY)
     ap.add_argument("--backbone", default="convnext_base.fb_in1k")
     ap.add_argument("--n-queries", type=int, default=N_QUERIES)
     ap.add_argument(

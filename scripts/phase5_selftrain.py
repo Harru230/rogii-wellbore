@@ -37,6 +37,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from src.phase5_infer import (  # noqa: E402
     build_phase5_input,
+    curve_parts,
     decode_masks_to_curves,
     numpy_select_masks,
     predict_window,
@@ -130,6 +131,7 @@ def select_pseudo_windows(
     max_entropy: float = 0.35,
     max_windows: int = 0,
     log_every: int = 20,
+    tta_vflip: bool = False,
 ) -> dict[str, Any]:
     """Predict every window and cache `x7` + pseudo instance targets for clean ones."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -146,17 +148,20 @@ def select_pseudo_windows(
             rgb = np.ascontiguousarray(image[win.y_ctx0 : win.y_ctx1, :, :3])
             maps = np.asarray(map_fn(rgb, rel_u8), dtype=np.float32)
             x7 = build_phase5_input(rgb, rel_u8, maps)
-            pred = predict_window(predictor, x7, tta_vflip=True)
+            pred = predict_window(predictor, x7, tta_vflip=bool(tta_vflip))
             masks = numpy_select_masks(
                 pred, obj_thr=0.5, mask_thr=0.45, min_area=12, crop_hw=(win.height, w)
             )
-            parts = decode_masks_to_curves(
+            curves = decode_masks_to_curves(
                 masks, maps[0], mask_stride=MASK_STRIDE, mask_thr=0.45, min_len=50.0
             )
-            # decode returns window-local parts; targets expect global y.
-            glob = [globalize_parts([p], win.y_ctx0)[0] for p in parts if len(p) >= 2]
+            # decode returns [[x, y], ..., None, ...] curves in window-local coords;
+            # split on None before quality checks and globalizing so multi-part
+            # curves never fail float conversion and stay grouped per instance.
+            local_curves = [ps for ps in (curve_parts(c) for c in curves) if ps]
+            flat_local = [p for ps in local_curves for p in ps if len(p) >= 2]
             ok, stats = window_is_clean(
-                [p - np.array([0.0, float(win.y_ctx0)]) for p in glob],
+                flat_local,
                 maps[0],
                 mask_prob=np.asarray(pred["mask_prob"], dtype=np.float32),
                 min_r2=min_r2,
@@ -164,7 +169,9 @@ def select_pseudo_windows(
             )
             if not ok:
                 continue
-            tgt = build_window_instance_targets([np.asarray([p]) for p in glob], zone, win, w)
+            glob_curves = [globalize_parts(ps, win.y_ctx0) for ps in local_curves]
+            glob_curves = [ps for ps in glob_curves if ps]
+            tgt = build_window_instance_targets(glob_curves, zone, win, w)
             if int(tgt["n_curves"]) == 0:
                 continue
             name = f"{well['wid']}_{win.y_score0:06d}.npz"
@@ -385,7 +392,7 @@ def analog_eval(
     v2_weights: str,
     limit: int = 0,
     window_h: int = 1600,
-    tta_vflip: bool = True,
+    tta_vflip: bool = False,
 ) -> dict[str, Any]:
     """Score one Phase 5 checkpoint on `fresh200` (GT read-only, never trained on)."""
     import pandas as pd

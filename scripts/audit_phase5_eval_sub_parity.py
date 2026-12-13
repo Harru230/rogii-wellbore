@@ -80,7 +80,7 @@ def audit_well(
     map_fn: Any,
     metric_mod: Any,
     window_h: int = 1600,
-    tta_vflip: bool = True,
+    tta_vflip: bool = False,
 ) -> dict[str, Any]:
     z = np.asarray(json.loads(zone), dtype=np.float64).reshape(-1, 4)
     curves, chains = infer_well(
@@ -244,7 +244,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--v2-weights", default="")
     ap.add_argument("--n-wells", type=int, default=50)
     ap.add_argument("--window-h", type=int, default=1600)
-    ap.add_argument("--tta-vflip", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--tta-vflip", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--mock", action="store_true")
     return ap.parse_args(argv)
 

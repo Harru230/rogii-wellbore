@@ -283,3 +283,34 @@ def test_evaluate_windows_with_cached_input_never_decodes_tiff(monkeypatch) -> N
 
     out = T.evaluate_windows(Net(), "cpu", [(well, 0, 400, x7)], v2_model=None, v2_cache_dir=None)
     assert len(out) == 1 and out[0]["n_selected_masks"] == 0 and out[0]["n_gt_curves"] == 2
+
+
+def test_train_augment_hflip_and_rgb_perm_preserve_rel_x_and_v2_channels() -> None:
+    import scripts.train_phase5_query_inst as T
+    from src.window_query_segmenter import ScoringWindow, build_window_instance_targets
+
+    assert T.DEFAULT_EMA_DECAY == pytest.approx(0.995)
+    rng = np.random.default_rng(123)
+    x7 = np.zeros((7, 16, 32), dtype=np.float32)
+    x7[0] = 0.1
+    x7[1] = 0.5
+    x7[2] = 0.9
+    x7[3] = np.linspace(0.0, 1.0, 32, dtype=np.float32)[None, :]
+    x7[4:] = 0.3
+    before_rest = x7[3:].copy()
+    T.augment_rgb_channels(x7, rng, p=1.0)
+    assert np.array_equal(x7[3:], before_rest)
+    assert sorted(float(x7[c, 0, 0]) for c in range(3)) == pytest.approx([0.1, 0.5, 0.9])
+
+    # Horizontal mirror maps curve x=40 in width=200 to x=159 and flips target mask cleanly.
+    w, h = 200, 240
+    curve = [[np.column_stack([np.full(180, 40.0), np.arange(20, 200, dtype=np.float64)])]]
+    zone = np.array([[0.0, 0.0, float(w - 1), float(h - 1)]], dtype=np.float64)
+    win = ScoringWindow(index=0, y_score0=0, y_score1=h, y_ctx0=0, y_ctx1=h)
+    orig_tgt = build_window_instance_targets(curve, zone, win, w)
+    f_curves, f_zone = T._flip_curves_and_zone_h(curve, zone, w)
+    flip_tgt = build_window_instance_targets(f_curves, f_zone, win, w)
+    assert orig_tgt["n_curves"] == 1 and flip_tgt["n_curves"] == 1
+    orig_x = float(np.nonzero(orig_tgt["masks"][0])[1].mean()) * 4.0
+    flip_x = float(np.nonzero(flip_tgt["masks"][0])[1].mean()) * 4.0
+    assert abs(orig_x - 40.0) <= 4.0 and abs(flip_x - 159.0) <= 4.0
