@@ -413,7 +413,20 @@ def _rgb_and_maps(
         if cp is not None and cp.is_file():
             maps = np.load(cp)["maps"]
         if maps is None:
-            maps = compute_frozen_v2_maps(v2_model, rgb, rel_u8, device)
+            v2_offloaded = False
+            if str(device).startswith("cuda") and v2_model is not None and hasattr(v2_model, "parameters"):
+                try:
+                    p0 = next(v2_model.parameters())
+                    if p0.device.type != "cuda":
+                        v2_model.to(device)
+                        v2_offloaded = True
+                except StopIteration:
+                    pass
+            try:
+                maps = compute_frozen_v2_maps(v2_model, rgb, rel_u8, device)
+            finally:
+                if v2_offloaded:
+                    v2_model.to("cpu")
             if cp is not None:
                 v2_cache_dir.mkdir(parents=True, exist_ok=True)
                 np.savez(cp, maps=maps)
@@ -923,9 +936,10 @@ def run_phase5(
         # window on the A6000 was taken with this on.
         torch.backends.cudnn.benchmark = True
         try:
-            # Leave VRAM headroom so a Windows display/WDDM host does not stall.
-            # Peak is 10.8 GB of 46 GB, so 90% never binds.
-            torch.cuda.set_per_process_memory_fraction(0.90)
+            # Leave VRAM headroom on native Linux; under WSL2/WDDM NVML reports
+            # UINT64_MAX for per-process memory and WDDM commit governs limits.
+            if not is_wsl() and os.environ.get("PHASE5_NO_MEM_FRAC") != "1":
+                torch.cuda.set_per_process_memory_fraction(0.90)
         except (AttributeError, RuntimeError, ValueError):
             pass
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -1051,6 +1065,13 @@ def run_phase5(
             )
         if not pool_indices:
             raise RuntimeError("train pool is empty (no windows selected)")
+        if use_cuda and v2_model is not None and hasattr(v2_model, "to"):
+            # All pool windows are cached on disk now; free v2 weights and
+            # warm-pass allocator fragments before training starts.
+            v2_model.to("cpu")
+            gc.collect()
+            torch.cuda.empty_cache()
+            print("[phase5] offloaded frozen v2_model to CPU after warm cache", flush=True)
         total_opt_steps = max(1, int(epochs) * int(math.ceil(len(pool_indices) / float(accum))))
         print(
             f"[phase5] train pool={len(pool_indices)} epochs={epochs} grad_accum={accum} "
@@ -1389,6 +1410,7 @@ def run_phase5(
         "warmup_steps": int(warmup_steps),
     }
     last_step, last_s = global_step, time.time()
+    oom_skips_total = 0
     for ep in range(start_ep, int(epochs)):
         # Same fixed pool every epoch, reshuffled: epochs 2..E are warm cache
         # passes (~0.8 s/window) instead of a fresh cold draw (~11 s/window).
@@ -1397,6 +1419,8 @@ def run_phase5(
         chunks = [int(pool_indices[int(j)]) for j in order]
         ep_t0 = time.time()
         ep_losses: list[float] = []
+        ep_oom_skips = 0
+        accum_valid = 0
         opt.zero_grad(set_to_none=True)
         for ci in chunks_to_run(len(chunks), start_chunk if ep == start_ep else 0):
             i = chunks[ci]
@@ -1415,27 +1439,55 @@ def run_phase5(
             if augment:
                 augment_rgb_channels(x7, rng, p=0.5)
                 augment_v2_channels(x7, rng)
-            x_t, gt = _to_torch([x7], [tgt], device, bucket_hw=_bucket_hw(win.height, int(well["width"])))
-            with torch.autocast("cuda", dtype=torch.bfloat16) if use_cuda else _nullctx():
-                pred = model(x_t)
-                loss, parts = window_query_loss(
-                    pred, gt["masks"], gt["obj"], gt["overlap"], gt["valid"], num_points=int(num_points)
+            x_t = gt = pred = loss = None
+            try:
+                x_t, gt = _to_torch([x7], [tgt], device, bucket_hw=_bucket_hw(win.height, int(well["width"])))
+                with torch.autocast("cuda", dtype=torch.bfloat16) if use_cuda else _nullctx():
+                    pred = model(x_t)
+                    loss, parts = window_query_loss(
+                        pred, gt["masks"], gt["obj"], gt["overlap"], gt["valid"], num_points=int(num_points)
+                    )
+                (loss / float(accum)).backward()
+            except RuntimeError as exc:
+                if "out of memory" not in str(exc).lower():
+                    raise
+                x_t = gt = pred = loss = None
+                opt.zero_grad(set_to_none=True)
+                accum_valid = 0
+                gc.collect()
+                if use_cuda:
+                    torch.cuda.empty_cache()
+                oom_skips_total += 1
+                ep_oom_skips += 1
+                first_line = str(exc).splitlines()[0] if str(exc) else repr(exc)
+                print(
+                    f"[phase5 OOM skip #{oom_skips_total}] ep={ep} chunk={ci + 1}/{len(chunks)} "
+                    f"wid={well['wid']} W={well['width']} H={win.height}: {first_line}",
+                    flush=True,
                 )
-            (loss / float(accum)).backward()
+                continue
+            finally:
+                x_t = gt = pred = loss = None
+            accum_valid += 1
             ep_losses.append(parts["loss"])
-            if (ci + 1) % accum == 0 or ci + 1 == len(chunks):
+            if use_cuda and int(well["width"]) > 3072:
+                # Release oversized allocator blocks after rare W>3072 outliers
+                # so they do not pin 20-30 GB of WDDM commit across normal windows.
+                torch.cuda.empty_cache()
+            if ((ci + 1) % accum == 0 or ci + 1 == len(chunks)) and accum_valid > 0:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step()
                 opt.zero_grad(set_to_none=True)
                 sched.step()
                 global_step += 1
+                accum_valid = 0
                 _ema_update(ema, model, float(ema_decay))
                 last_step, last_s = _maybe_save(ep, ci + 1, len(chunks), last_step, last_s)
             if (ci + 1) % max(1, int(log_every)) == 0 or ci + 1 == len(chunks):
                 mean_recent = float(np.mean(ep_losses[-max(1, log_every):])) if ep_losses else 0.0
                 print(
                     f"[phase5 ep={ep} {ci + 1}/{len(chunks)}] step={global_step} loss={mean_recent:.4f} "
-                    f"dice_coef={parts['dice_coef']:.3f} gt={int(parts['n_gt'])} "
+                    f"dice_coef={parts['dice_coef']:.3f} gt={int(parts['n_gt'])} oom={ep_oom_skips} "
                     f"cache={(train_cache.bytes / 1e9) if train_cache is not None else 0.0:.1f}GB rss={_rss_gb():.2f}GB "
                     f"elapsed={(time.time() - ep_t0) / 60.0:.1f}min",
                     flush=True,
@@ -1448,6 +1500,7 @@ def run_phase5(
                             "chunk_pos": ci + 1,
                             "total_chunks": len(chunks),
                             "global_step": global_step,
+                            "oom_skips": oom_skips_total,
                             "in_epoch": True,
                             "updated_unix": time.time(),
                             "elapsed_min": round((time.time() - t_start) / 60.0, 2),
@@ -1461,10 +1514,12 @@ def run_phase5(
             "epoch": ep + 1,
             "global_step": global_step,
             "mean_loss": float(np.mean(ep_losses)) if ep_losses else 0.0,
+            "oom_skips": ep_oom_skips,
             "elapsed_min": round((time.time() - ep_t0) / 60.0, 2),
             "chunks": len(chunks),
         }
         report["epochs"].append(ep_stat)
+        report["oom_skips_total"] = oom_skips_total
         print(f"[phase5 epoch {ep + 1}/{epochs}] {json.dumps(ep_stat)}", flush=True)
         _save(ep, len(chunks), len(chunks), False)
         atomic_torch_save(_payload(ep, len(chunks), len(chunks), False), out_p / f"epoch_{ep + 1}.pt")

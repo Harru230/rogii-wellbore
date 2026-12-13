@@ -1033,13 +1033,7 @@ def compute_frozen_v2_maps(
     amp_dtype: str = "bfloat16",
     tile_batch: int = 8,
 ) -> np.ndarray:
-    """Batched, no-grad `v2` pass -> `[c10, valley, mult2]` float16 maps in `[0, 1]`.
-
-    Every tile uses an identical real-pixel height `min(h, tile_h + 2*context)`
-    (shifting top/bottom crops inward instead of zero-padding), so all tiles of
-    a 1728-row window execute in a single `batch=4` `bf16` forward pass and
-    only the 3 required channels are transferred back to CPU in fp16.
-    """
+    """Batched, no-grad `v2` pass -> `[c10, valley, mult2]` float16 maps in `[0, 1]`."""
     import torch
 
     img = np.asarray(rgb_u8, dtype=np.uint8)
@@ -1047,41 +1041,83 @@ def compute_frozen_v2_maps(
     gx = np.asarray(rel_x_u8, dtype=np.uint8).reshape(w)
     th = int(max(64, tile_h))
     ctx = int(max(0, min(context, th)))
-    tb = int(max(1, tile_batch))
     dtype = getattr(torch, amp_dtype) if amp_dtype else None
-    use_amp = str(device).startswith("cuda") and dtype is not None
-    target_ch = min(h, th + 2 * ctx)
-    specs: list[tuple[int, int, int, int]] = []
-    if h <= target_ch:
-        specs.append((0, h, 0, h))
-    else:
-        for y0 in range(0, h, th):
-            y1 = min(h, y0 + th)
-            cy0, cy1 = max(0, y0 - ctx), min(h, y1 + ctx)
-            if cy1 - cy0 < target_ch:
-                if cy0 == 0:
-                    cy1 = min(h, target_ch)
-                else:
-                    cy0 = max(0, h - target_ch)
-            specs.append((y0, y1, cy0, cy1))
+    is_cuda = str(device).startswith("cuda")
+    use_amp = is_cuda and dtype is not None
 
+    def _axis_specs(n: int, step: int, pad: int) -> tuple[int, list[tuple[int, int, int, int]]]:
+        tlen = min(n, step + 2 * pad)
+        if n <= tlen:
+            return tlen, [(0, n, 0, n)]
+        out_s: list[tuple[int, int, int, int]] = []
+        for a0 in range(0, n, step):
+            a1 = min(n, a0 + step)
+            ca0, ca1 = max(0, a0 - pad), min(n, a1 + pad)
+            if ca1 - ca0 < tlen:
+                if ca0 == 0:
+                    ca1 = min(n, tlen)
+                else:
+                    ca0 = max(0, n - tlen)
+            out_s.append((a0, a1, ca0, ca1))
+        return tlen, out_s
+
+    target_ch, y_specs = _axis_specs(h, th, ctx)
+    w_step = 2048 if w > 2560 else w
+    w_pad = min(ctx, 64) if w > 2560 else 0
+    target_cw, x_specs = _axis_specs(w, w_step, w_pad)
+
+    max_px = 2 * 640 * 2048
+    tb = max(1, min(int(max(1, tile_batch)), max(1, max_px // max(1, target_ch * target_cw))))
     ch_idx = list(V2_FROZEN_CHANNELS)
     out = np.empty((len(ch_idx), h, w), dtype=np.float16)
-    for b0 in range(0, len(specs), tb):
-        chunk = specs[b0 : b0 + tb]
-        x4 = np.empty((len(chunk), target_ch, w, 4), dtype=np.uint8)
-        for bi, (_y0, _y1, cy0, cy1) in enumerate(chunk):
-            x4[bi, :, :, :3] = img[cy0:cy1]
-            x4[bi, :, :, 3] = gx[None, :]
-        t = torch.from_numpy(x4).to(device, non_blocking=True).permute(0, 3, 1, 2).float() * (1.0 / 255.0)
-        with torch.inference_mode():
-            with (torch.autocast("cuda", dtype=dtype) if use_amp else _nullctx()):
-                logits = v2_model(t)
-            probs = torch.sigmoid(logits[:, ch_idx].float()).clamp(0.0, 1.0).to(torch.float16).cpu().numpy()
-        for bi, (y0, y1, cy0, _cy1) in enumerate(chunk):
-            lo = y0 - cy0
-            hi = lo + (y1 - y0)
-            out[:, y0:y1] = probs[bi, :, lo:hi]
+
+    prev_bench = bool(torch.backends.cudnn.benchmark) if is_cuda else False
+    if is_cuda:
+        torch.backends.cudnn.benchmark = False
+    try:
+        for x0, x1, cx0, cx1 in x_specs:
+            xlo = x0 - cx0
+            xhi = xlo + (x1 - x0)
+            i = 0
+            cur_tb = tb
+            while i < len(y_specs):
+                chunk = y_specs[i : i + cur_tb]
+                x4 = np.empty((len(chunk), target_ch, target_cw, 4), dtype=np.uint8)
+                for bi, (_y0, _y1, cy0, cy1) in enumerate(chunk):
+                    x4[bi, :, :, :3] = img[cy0:cy1, cx0:cx1]
+                    x4[bi, :, :, 3] = gx[None, cx0:cx1]
+                t = None
+                logits = None
+                try:
+                    t = torch.from_numpy(x4).to(device, non_blocking=True).permute(0, 3, 1, 2).float() * (1.0 / 255.0)
+                    with torch.inference_mode():
+                        with (torch.autocast("cuda", dtype=dtype) if use_amp else _nullctx()):
+                            logits = v2_model(t)
+                        probs = torch.sigmoid(logits[:, ch_idx].float()).clamp(0.0, 1.0).to(torch.float16).cpu().numpy()
+                except RuntimeError as exc:
+                    t = None
+                    logits = None
+                    if "out of memory" in str(exc).lower() and cur_tb > 1 and is_cuda:
+                        torch.cuda.empty_cache()
+                        cur_tb = 1
+                        continue
+                    raise
+                finally:
+                    t = None
+                    logits = None
+                for bi, (y0, y1, cy0, _cy1) in enumerate(chunk):
+                    ylo = y0 - cy0
+                    yhi = ylo + (y1 - y0)
+                    out[:, y0:y1, x0:x1] = probs[bi, :, ylo:yhi, xlo:xhi]
+                i += len(chunk)
+        if is_cuda:
+            cnt = getattr(compute_frozen_v2_maps, "_cuda_calls", 0) + 1
+            setattr(compute_frozen_v2_maps, "_cuda_calls", cnt)
+            if cnt % 25 == 0:
+                torch.cuda.empty_cache()
+    finally:
+        if is_cuda:
+            torch.backends.cudnn.benchmark = prev_bench
     return out
 
 

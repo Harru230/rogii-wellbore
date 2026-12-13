@@ -190,40 +190,48 @@ else
 fi
 
 # ---------------------------------------------------------------- 5. smoke
-say "5/8 Phase 5 smoke (5 windows incl. tallest well)"
-set +e
-"$PY" -u scripts/train_phase5_query_inst.py \
-  --data-root "$DATA" --out-dir "$OUT/phase5/smoke" --v2-weights "$W2" \
-  --mode smoke --smoke-windows 5 --attn-stride 16,32 --grad-checkpointing \
-  > "$OUT/logs/phase5_smoke.log" 2>&1
-RC=$?
-set -e
-tail -40 "$OUT/logs/phase5_smoke.log"
-if [ $RC -ne 0 ]; then
-  fatal 21 "smoke failed (rc=$RC), see $OUT/logs/phase5_smoke.log"
+if [ "${SKIP_SMOKE:-0}" != "1" ]; then
+  say "5/8 Phase 5 smoke (5 windows incl. tallest well)"
+  set +e
+  "$PY" -u scripts/train_phase5_query_inst.py \
+    --data-root "$DATA" --out-dir "$OUT/phase5/smoke" --v2-weights "$W2" \
+    --mode smoke --smoke-windows 5 --attn-stride 16,32 --grad-checkpointing \
+    > "$OUT/logs/phase5_smoke.log" 2>&1
+  RC=$?
+  set -e
+  tail -40 "$OUT/logs/phase5_smoke.log"
+  if [ $RC -ne 0 ]; then
+    fatal 21 "smoke failed (rc=$RC), see $OUT/logs/phase5_smoke.log"
+  fi
+  cp -f "$OUT/phase5/smoke/phase5_smoke_report.json" "$OUT/" 2>/dev/null || true
+else
+  say "5/8 smoke skipped (SKIP_SMOKE=1)"
 fi
-cp -f "$OUT/phase5/smoke/phase5_smoke_report.json" "$OUT/" 2>/dev/null || true
 
 # ---------------------------------------------------------------- 6. overfit gate
-say "6/8 Phase 5 overfit gate (8 mixed windows, oracle decode + raw model, target mean_pq > 0.90)"
-set +e
-"$PY" -u scripts/train_phase5_query_inst.py \
-  --data-root "$DATA" --out-dir "$OUT/phase5/overfit" --v2-weights "$W2" \
-  --mode overfit --overfit-windows 8 --overfit-steps 1200 --overfit-eval-every 200 \
-  --overfit-threshold 0.90 --oracle-threshold 0.95 \
-  --backbone-lr-mult 0.15 --warmup-steps 100 \
-  --attn-stride 16,32 --grad-checkpointing \
-  > "$OUT/logs/phase5_overfit.log" 2>&1
-RC=$?
-set -e
-tail -40 "$OUT/logs/phase5_overfit.log"
-cp -f "$OUT/phase5/overfit/phase5_overfit_report.json" "$OUT/" 2>/dev/null || true
-if [ $RC -eq 3 ]; then
-  fatal 22 "overfit gate failed (mean_pq <= 0.90). Do NOT start a long train."
-elif [ $RC -ne 0 ]; then
-  fatal 23 "overfit run failed (rc=$RC), see $OUT/logs/phase5_overfit.log"
+if [ "${SKIP_OVERFIT:-0}" != "1" ]; then
+  say "6/8 Phase 5 overfit gate (8 mixed windows, oracle decode + raw model, target mean_pq > 0.90)"
+  set +e
+  "$PY" -u scripts/train_phase5_query_inst.py \
+    --data-root "$DATA" --out-dir "$OUT/phase5/overfit" --v2-weights "$W2" \
+    --mode overfit --overfit-windows 8 --overfit-steps 1200 --overfit-eval-every 200 \
+    --overfit-threshold 0.90 --oracle-threshold 0.95 \
+    --backbone-lr-mult 0.15 --warmup-steps 100 \
+    --attn-stride 16,32 --grad-checkpointing \
+    > "$OUT/logs/phase5_overfit.log" 2>&1
+  RC=$?
+  set -e
+  tail -40 "$OUT/logs/phase5_overfit.log"
+  cp -f "$OUT/phase5/overfit/phase5_overfit_report.json" "$OUT/" 2>/dev/null || true
+  if [ $RC -eq 3 ]; then
+    fatal 22 "overfit gate failed (mean_pq <= 0.90). Do NOT start a long train."
+  elif [ $RC -ne 0 ]; then
+    fatal 23 "overfit run failed (rc=$RC), see $OUT/logs/phase5_overfit.log"
+  fi
+  echo "overfit gate: PASSED"
+else
+  say "6/8 overfit gate skipped (SKIP_OVERFIT=1; already passed on same code)"
 fi
-echo "overfit gate: PASSED"
 
 # ---------------------------------------------------------------- 7. optional long runs
 # Every step below records its own status. A failure here never hides the
@@ -237,17 +245,42 @@ P5_CKPT="$OUT/phase5/train/phase5_query_inst_ema.pt"
 
 if [ "${PHASE5_FULL_TRAIN:-1}" = "1" ]; then
   say "7/8 Phase 5 full train (b01..b10, ${PHASE5_EPOCHS:-5} epochs x ${PHASE5_WINDOWS:-2400} pool)"
-  set +e
-  "$PY" -u scripts/train_phase5_query_inst.py \
-    --data-root "$DATA" --out-dir "$OUT/phase5/train" --v2-weights "$W2" \
-    --mode train --epochs "${PHASE5_EPOCHS:-5}" --windows-per-epoch "${PHASE5_WINDOWS:-2400}" \
-    --grad-accum "${PHASE5_GRAD_ACCUM:-4}" \
-    --ema-decay "${PHASE5_EMA_DECAY:-0.995}" \
-    --attn-stride 16,32 --grad-checkpointing \
-    --v2-cache-gb "${PHASE5_V2_CACHE_GB:-120}" \
-    >> "$OUT/logs/phase5_train.log" 2>&1
-  RC=$?
-  set -e
+  MAX_RETRIES="${PHASE5_MAX_RETRIES:-3}"
+  ATTEMPT=0
+  PREV_FAIL_STEP="__none__"
+  RC=1
+  while [ "$ATTEMPT" -le "$MAX_RETRIES" ]; do
+    ATTEMPT=$((ATTEMPT + 1))
+    [ "$ATTEMPT" -gt 1 ] && echo "[autopilot] resuming train attempt $ATTEMPT/$((MAX_RETRIES + 1)) from checkpoint"
+    set +e
+    "$PY" -u scripts/train_phase5_query_inst.py \
+      --data-root "$DATA" --out-dir "$OUT/phase5/train" --v2-weights "$W2" \
+      --mode train --epochs "${PHASE5_EPOCHS:-5}" --windows-per-epoch "${PHASE5_WINDOWS:-2400}" \
+      --grad-accum "${PHASE5_GRAD_ACCUM:-4}" \
+      --ema-decay "${PHASE5_EMA_DECAY:-0.995}" \
+      --save-every-steps "${PHASE5_SAVE_EVERY_STEPS:-200}" \
+      --save-every-min "${PHASE5_SAVE_EVERY_MIN:-15}" \
+      --attn-stride 16,32 --grad-checkpointing \
+      --v2-cache-gb "${PHASE5_V2_CACHE_GB:-120}" \
+      >> "$OUT/logs/phase5_train.log" 2>&1
+    RC=$?
+    set -e
+    if [ $RC -eq 0 ] && [ -f "$P5_CKPT" ]; then
+      break
+    fi
+    CUR_STEP="$("$PY" -c 'import json, sys; p=sys.argv[1]
+try:
+    print(json.load(open(p)).get("global_step", -1))
+except Exception:
+    print(-1)' "$OUT/phase5/train/phase5_heartbeat.json" 2>/dev/null || echo -1)"
+    echo "[autopilot] train attempt $ATTEMPT failed rc=$RC at global_step=$CUR_STEP"
+    if [ "$CUR_STEP" = "$PREV_FAIL_STEP" ]; then
+      echo "[autopilot] aborting retries: failed twice at identical global_step=$CUR_STEP"
+      break
+    fi
+    PREV_FAIL_STEP="$CUR_STEP"
+    sleep 5
+  done
   tail -20 "$OUT/logs/phase5_train.log" 2>/dev/null || true
   if [ $RC -eq 0 ] && [ -f "$P5_CKPT" ]; then STATUS_TRAIN="ok"; else STATUS_TRAIN="failed rc=$RC"; fi
   echo "train status: $STATUS_TRAIN ($P5_CKPT)"
@@ -364,12 +397,18 @@ say "8/8 summary"
   echo "[submit]";  tail -10 "$OUT/logs/phase5_sub.log" 2>/dev/null || true
 } > "$SUMMARY"
 
-# Commit only tracked source changes; run artifacts stay outside the repo by default.
-git add -u >/dev/null 2>&1 || true
-if ! git diff --cached --quiet 2>/dev/null; then
-  git commit -m "chore: pc autopilot $STAMP" >/dev/null 2>&1 || true
-fi
+ANY_FAIL=0
+for st in "$STATUS_TRAIN" "$STATUS_FUSION" "$STATUS_PARITY" "$STATUS_SELFTRAIN" "$STATUS_SUBMIT"; do
+  case "$st" in
+    failed*) ANY_FAIL=1 ;;
+  esac
+done
 
 echo
+if [ "$ANY_FAIL" -ne 0 ]; then
+  echo "FAILED (train=$STATUS_TRAIN fusion=$STATUS_FUSION parity=$STATUS_PARITY selftrain=$STATUS_SELFTRAIN submit=$STATUS_SUBMIT). Summary:"
+  echo "  $SUMMARY"
+  exit 1
+fi
 echo "DONE. Send this file back:"
 echo "  $SUMMARY"
