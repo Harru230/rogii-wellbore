@@ -365,3 +365,12 @@ Overfit gate na `a9530d2` vrátil `mean_pq = 0.0000` ve všech evaluacích (`dic
 5. **Rozpočet:** `_select_train_pool` vybere jeden weighted pool, uloží ho do `phase5_train_pool.json`, jednou zahřeje cache a každé kolo reshuffluje tentýž pool. Odhad je `pool*cold + epochs*pool*warm` (`estimate_basis: pool_once_then_warm_cache`, `est_full_run_hours_cold` = pesimistické `pool*epochs*cold`, `train_plan.optimizer_steps`). Autopilot: `5 epoch x 2400 pool`, `grad_accum 4` -> při `11.45 s` cold / `0.831 s` warm **10.4 h** a `3000` optimizer kroků.
 
 **Diagnostika:** každý eval loguje `pred/win`, `gt/win`, `sel/win`, `p_obj min/mean/max`, `mask_prob_max`, LR a per-window řádky jsou v reportu.
+
+### 8.10 Single-instance dekodér + rychlejší okna (`2026-12-13`)
+
+Navazuje na `d07d260`; nemění loss ani gate, jen dekódování a datovou cestu.
+
+- **Dekodér:** `trace_mask_polylines(single_instance=True)` je nový default pro `decode_masks_to_curves`. Maska query = jedna instance, takže se trasuje jako jedna row-ordered polyline (`_trace_single_instance`): úzký běh po **středu** (šikmý pruh), lokální x-extrém na **vnějším konci** (spika si drží apex), široký běh (skok/wrap) jako `(entry,y) -> (far,y)` bez `None`. Řádky téhož tlustého švu se slévají a **centrují** (`mid_y`); bez toho 3px horizontála seděla na y=316 místo 320 (přesně `TAU=4`) a end-to-end inferfixture spadl na PQ `0.6777`. Se středěním je zpět `1.0`. `single_instance=False` drží legacy multi-track (crossing test).
+- **Data:** `_read_rgb_crop` čte jen řádky `[y0,y1)` přes `tifffile`+`zarr` (BSD-3/MIT) s Pillow fallbackem; `_warm_window` plní jen uint8 cache (žádný 7ch vstup ani targety); train nikdy nezapisuje neomezenou float16 `.npz` cache; `V2DiskCache` při hitu obnoví mtime (LRU) a při přepisu odečte starou velikost; `build_window_index` invaliduje podle batch listu + digestu well IDs.
+- **GPU:** `cudnn.benchmark=True` zůstává (měřených `0.831 s/warm`), `set_per_process_memory_fraction(0.90)` jen jako WSL headroom (peak 10.8/46 GB).
+- **Testy:** CPU `214 passed, 13 skipped` (dva timing testy blikají při paralelní zátěži, samostatně projdou), torch `9 passed`, `infer_well` fixture `pq > 0.95`.

@@ -7,3 +7,5 @@ ortools
 opencv-python-headless
 Pillow
 pytest
+tifffile
+zarr

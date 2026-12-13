@@ -802,3 +802,33 @@ At the measured `11.45 s` cold / `0.831 s` warm on the A6000, autopilot defaults
 ### Diagnostics in every eval
 
 Each overfit eval now logs `mean_pq`, `passed`, `pred/win`, `gt/win`, `sel/win`, `p_obj min/mean/max`, `mask_prob_max` and the LR, and the per-window rows (PQ, `n_pred_curves`, `n_gt_curves`, selected masks, `p_obj`, `mask_prob_max`) are stored in the report. A `0.0` is no longer uninformative: zero masks selected, zero decoded curves and wrong geometry look different.
+
+## 2026-12-13 — Single-instance decoder + faster window/cache path
+
+Follow-up on top of `d07d260`, driven by the per-window decode/listen path rather than the loss:
+
+### Decoder: one query = one instance
+
+`trace_mask_polylines(..., single_instance=True)` is now the default used by `decode_masks_to_curves`. A query mask is one instance, so it is traced as a single row-ordered path (`_trace_single_instance`) instead of the legacy multi-track tracker that was built for masks painting several crossing curves. Inside the path:
+
+- a narrow run is followed on its **centre** (`0.5*(s+e)`), not clamped to the previous x, so a slanted band keeps its centreline;
+- a run that is a local x-extremum (previous and next row on the same side) is emitted at its **outer end**, so a spike keeps its apex;
+- a wide run (near-horizontal jump/wrap seam) is emitted as `(entry,y) -> (far,y)` so the transition stays inside one part (no `None`), and consecutive rows of the same thick seam are merged into one segment **centred on the merged rows** (`mid_y`). Without the centring a 3-px horizontal line covered mask rows 79/80/81 and the whole jump sat at full-res y=316 instead of y=320, exactly on the `TAU=4` boundary: the end-to-end infer fixture dropped to PQ `0.6777`. With centring it is back to `1.0`.
+
+`single_instance=False` keeps the legacy multi-track tracer (the crossing test uses it explicitly). New CPU oracle regressions score GT-ish masks through the exact decode: short spikes 20-40 px, long spikes 60-200 px, slanted/steep curves and a wrap jump all hit `pq > 0.96` with one curve and no `None` gap.
+
+### Cold/warm data path
+
+- `_read_rgb_crop` reads only rows `[y0, y1)` with `tifffile` + `zarr`; any layout it cannot prove plain (missing libs, gray/palette/CMYK, width mismatch) falls back to Pillow. Old `Image.crop` decoded the whole tall TIFF per window. `tifffile` [BSD-3] and `zarr` [MIT] are optional deps; the fallback keeps results identical.
+- `_warm_window` fills the uint8 train cache only (no 7ch float input, no GT targets), so the one-time pool warm pass is cheaper and warm epochs do not build what they immediately rebuild.
+- Train mode never writes the unbudgeted float16 per-window `.npz` cache; only the budgeted `V2DiskCache` (uint8) touches disk.
+- `V2DiskCache`: a hit refreshes the file mtime (real LRU), and overwriting a key subtracts the old size instead of double-counting bytes.
+- `build_window_index` cache now records the sorted batch list and a digest of the well IDs, so an index built for `b01` is not reused for a same-sized `b02`/`max_wells` subset.
+
+### GPU knobs
+
+`cudnn.benchmark` stays `True` (the measured `0.831 s/warm` was taken with it and `_bucket_hw` limits autotuning to a few shapes); `set_per_process_memory_fraction(0.90)` leaves WSL/WDDM headroom (peak was 10.8 GB of 46 GB, so it never binds).
+
+### Verification
+
+CPU `214 passed, 13 skipped` (`test_claude_diagnostics` and `reeb_v9_fast` timing assertions flake under parallel load and pass alone); torch `9 passed`. End-to-end `infer_well` fixture back to `pq > 0.95` with TTA and seam clipping.

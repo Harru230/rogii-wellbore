@@ -168,21 +168,33 @@ def _curve_y_counts(parsed_curves: list[list[np.ndarray]], ya: int, yb: int) -> 
     return n
 
 
+def _ids_digest(ids: list[str]) -> str:
+    import hashlib
+
+    return hashlib.sha1("\n".join(ids).encode("utf-8")).hexdigest()
+
+
 def build_window_index(
     wells: list[dict[str, Any]],
     out_dir: Path,
     *,
     refresh: bool = False,
     max_wells: int = 0,
+    batches: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """Flat `(well, window)` index with a hardness weight, cached on disk."""
     cache = out_dir / "phase5_window_index.json"
+    batch_key = sorted(str(b) for b in batches) if batches is not None else None
+    # Same count of wells from a different batch list must not reuse the index.
+    well_key = [str(w["wid"]) for w in wells]
     if cache.is_file() and not refresh:
         try:
             idx = json.loads(cache.read_text(encoding="utf-8"))
             if (
                 idx.get("n_wells") == len(wells)
                 and idx.get("max_wells", 0) == int(max_wells)
+                and idx.get("batches") == batch_key
+                and idx.get("well_ids_sha") == _ids_digest(well_key)
                 and idx.get("n_windows") == len(idx.get("weights", []))
             ):
                 return idx
@@ -205,6 +217,8 @@ def build_window_index(
     idx = {
         "n_wells": len(wells),
         "max_wells": int(max_wells),
+        "batches": batch_key,
+        "well_ids_sha": _ids_digest(well_key),
         "n_windows": len(weights),
         "well_ids": well_ids,
         "ya": ya_l,
@@ -263,7 +277,12 @@ class V2DiskCache:
             return None
         try:
             with np.load(p) as z:
-                return z["maps_u8"], z["rgb_u8"]
+                out = z["maps_u8"], z["rgb_u8"]
+            try:
+                os.utime(p, None)  # LRU: a hit makes the file the newest
+            except OSError:
+                pass
+            return out
         except (OSError, ValueError, KeyError):
             p.unlink(missing_ok=True)
             return None
@@ -277,8 +296,12 @@ class V2DiskCache:
         # so zlib shrinks a 1728x3500 window from ~36 MB to a few MB: the same
         # budget caches several times more windows.
         np.savez_compressed(tmp, maps_u8=maps_u8, rgb_u8=rgb_u8)
+        try:
+            old_size = p.stat().st_size if p.is_file() else 0
+        except OSError:
+            old_size = 0
         os.replace(tmp, p)
-        self.bytes += p.stat().st_size
+        self.bytes += p.stat().st_size - old_size
         self._evict(keep=p)
 
     def _evict(self, keep: Path | None = None) -> None:
@@ -309,20 +332,64 @@ class V2DiskCache:
         self.bytes = 0
 
 
-def _window_arrays(
+def _read_rgb_crop(path: str, y0: int, y1: int, width: int) -> np.ndarray:
+    """Decode only rows `[y0, y1)` of a TIFF as `uint8 (rows, width, 3)`.
+
+    Pillow's `crop` decodes the whole image first (>1 GB for a tall well, per
+    window). `tifffile` + `zarr` reads just the needed strips/tiles. Any problem
+    (library missing, palette/gray/CMYK layout, odd shape) falls back to Pillow.
+    """
+    try:
+        import tifffile
+        import zarr
+
+        with tifffile.TiffFile(path) as tf:
+            if len(tf.series) < 1:
+                raise ValueError("no series")
+            ser = tf.series[0]
+            shape = tuple(ser.shape)
+            if (
+                len(shape) != 3
+                or shape[2] not in (3, 4)
+                or shape[1] != int(width)
+                or str(ser.dtype) != "uint8"
+                or int(y1) > shape[0]
+            ):
+                raise ValueError(f"layout {shape} {ser.dtype} not plain (H, W, 3)")
+            store = ser.aszarr()
+            try:
+                arr = zarr.open(store, mode="r")
+                if hasattr(arr, "shape") and len(arr.shape) != 3:  # zarr group (pyramid)
+                    arr = arr["0"]
+                crop = np.ascontiguousarray(arr[int(y0) : int(y1), :, :3])
+            finally:
+                close = getattr(store, "close", None)
+                if close is not None:
+                    close()
+        if crop.dtype == np.uint8 and crop.shape == (int(y1) - int(y0), int(width), 3):
+            return crop
+    except Exception:
+        pass
+    with Image.open(path) as im:
+        return np.asarray(im.crop((0, int(y0), int(width), int(y1))).convert("RGB"), dtype=np.uint8)
+
+
+def _plan_window(well: dict[str, Any], ya: int) -> tuple[np.ndarray, Any]:
+    zone = np.asarray(json.loads(well["zone"]), dtype=np.float64).reshape(-1, 4)
+    wins = plan_scoring_windows(well["height"], zone)
+    return zone, next(w for w in wins if w.y_score0 == int(ya))
+
+
+def _rgb_and_maps(
     well: dict[str, Any],
-    ya: int,
-    yb: int,
+    win: Any,
     *,
     v2_model: Any,
     device: Any,
     v2_cache_dir: Path | None = None,
     train_cache: V2DiskCache | None = None,
-) -> tuple[np.ndarray, dict[str, Any], Any]:
-    """Load one window: `7ch` input, GT instance targets, window object, `v2_c10` ridge."""
-    zone = np.asarray(json.loads(well["zone"]), dtype=np.float64).reshape(-1, 4)
-    wins = plan_scoring_windows(well["height"], zone)
-    win = next(w for w in wins if w.y_score0 == int(ya))
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """`(rgb uint8, maps float, rel_u8)` of one window, through the caches."""
     h = win.height
     w = int(well["width"])
     key = f"{well['wid']}_{win.y_ctx0}_{win.y_ctx1}_{w}"
@@ -335,13 +402,7 @@ def _window_arrays(
             maps_u8, rgb = hit
             maps = maps_u8.astype(np.float32) * (1.0 / 255.0)
     if rgb is None:
-        # Pillow's `crop` still loads the whole TIFF, but cropping before
-        # `convert` avoids a second full-image RGB copy. The uint8 cache above
-        # is what actually removes the decode from warm steps.
-        with Image.open(well["path"]) as im:
-            rgb = np.asarray(
-                im.crop((0, win.y_ctx0, w, win.y_ctx1)).convert("RGB"), dtype=np.uint8
-            )
+        rgb = _read_rgb_crop(well["path"], win.y_ctx0, win.y_ctx1, w)
         if rgb.shape[0] != h:
             raise RuntimeError(f"{well['wid']}: decoded rows {rgb.shape[0]} != window height {h}")
     rel_u8 = np.rint(rel_x_values(w) * GX_LUT_SCALE).astype(np.uint8)
@@ -360,8 +421,39 @@ def _window_arrays(
                 np.uint8
             )
             train_cache.put(key, maps_u8, rgb)
-    x7 = build_phase5_input(rgb, rel_u8, maps)
+    return rgb, maps, rel_u8
 
+
+def _warm_window(
+    well: dict[str, Any],
+    ya: int,
+    *,
+    v2_model: Any,
+    device: Any,
+    train_cache: V2DiskCache | None,
+) -> None:
+    """Fill the uint8 train cache only: no 7ch float input, no GT targets."""
+    _, win = _plan_window(well, ya)
+    _rgb_and_maps(well, win, v2_model=v2_model, device=device, train_cache=train_cache)
+
+
+def _window_arrays(
+    well: dict[str, Any],
+    ya: int,
+    yb: int,
+    *,
+    v2_model: Any,
+    device: Any,
+    v2_cache_dir: Path | None = None,
+    train_cache: V2DiskCache | None = None,
+) -> tuple[np.ndarray, dict[str, Any], Any, np.ndarray]:
+    """Load one window: `7ch` input, GT instance targets, window object, `v2_c10` ridge."""
+    zone, win = _plan_window(well, ya)
+    w = int(well["width"])
+    rgb, maps, rel_u8 = _rgb_and_maps(
+        well, win, v2_model=v2_model, device=device, v2_cache_dir=v2_cache_dir, train_cache=train_cache
+    )
+    x7 = build_phase5_input(rgb, rel_u8, maps)
     parsed = [split_parts(c) for c in json.loads(well["curves"])]
     tgt = build_window_instance_targets(parsed, zone, win, w)
     return x7, tgt, win, maps[0]
@@ -460,9 +552,19 @@ def evaluate_windows(
     out: list[dict[str, Any]] = []
     with torch.inference_mode():
         for well, ya, yb, cached_x7 in samples:
-            x7, tgt, win, ridge = _window_arrays(well, ya, yb, v2_model=v2_model, device=device, v2_cache_dir=v2_cache_dir)
             if cached_x7 is not None:
+                # No TIFF decode / v2 pass: window, targets and ridge come from the
+                # cached 7ch input (channel 4 is `v2_c10`).
+                zone_w, win = _plan_window(well, ya)
                 x7 = cached_x7
+                tgt = build_window_instance_targets(
+                    [split_parts(c) for c in json.loads(well["curves"])], zone_w, win, int(well["width"])
+                )
+                ridge = np.asarray(cached_x7[4], dtype=np.float32)
+            else:
+                x7, tgt, win, ridge = _window_arrays(
+                    well, ya, yb, v2_model=v2_model, device=device, v2_cache_dir=v2_cache_dir
+                )
             x_t, _ = _to_torch([x7], [tgt], device, bucket_hw=_bucket_hw(win.height, int(well["width"])))
             with torch.autocast("cuda", dtype=torch.bfloat16) if str(device).startswith("cuda") else _nullctx():
                 pred = model(x_t)
@@ -750,6 +852,10 @@ def run_phase5(
         if mode == "train"
         else None
     )
+    if mode == "train":
+        # The float16 per-window `.npz` cache has no byte budget (~36 MB/window);
+        # in `train` only the budgeted uint8 `V2DiskCache` may write to disk.
+        cache_p = None
 
     v2_path = Path(v2_weights) if v2_weights else Path(find("convnext_tiny_v2_b01_b10_ema.pt", str(data_root)))
     v2_sha = sha256_file(v2_path)
@@ -757,13 +863,22 @@ def run_phase5(
         assert v2_sha.startswith(EXPECTED_V2_SHA_PREFIX), f"v2 SHA mismatch: {v2_sha}"
 
     wells = collect_wells(data_root, batches)
-    idx = build_window_index(wells, out_p, refresh=refresh_index, max_wells=max_wells)
+    idx = build_window_index(wells, out_p, refresh=refresh_index, max_wells=max_wells, batches=batches)
     print(f"[phase5] wells={len(wells)} windows={idx['n_windows']} mode={mode}", flush=True)
 
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
     use_cuda = str(device).startswith("cuda")
     if use_cuda:
+        # `_bucket_hw` already collapses the window shapes to a few buckets, so
+        # benchmark autotunes a handful of kernels once; the measured 0.831 s/warm
+        # window on the A6000 was taken with this on.
         torch.backends.cudnn.benchmark = True
+        try:
+            # Leave VRAM headroom so a Windows display/WDDM host does not stall.
+            # Peak is 10.8 GB of 46 GB, so 90% never binds.
+            torch.cuda.set_per_process_memory_fraction(0.90)
+        except (AttributeError, RuntimeError, ValueError):
+            pass
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
         try:
@@ -844,13 +959,11 @@ def run_phase5(
             for j, i in enumerate(requested):
                 b0 = train_cache.bytes if train_cache is not None else 0
                 well = wells[idx["well_ids"][i]]
-                _window_arrays(
+                _warm_window(
                     well,
                     int(idx["ya"][i]),
-                    int(idx["yb"][i]),
                     v2_model=v2_model,
                     device=device,
-                    v2_cache_dir=cache_p,
                     train_cache=train_cache,
                 )
                 kept.append(int(i))

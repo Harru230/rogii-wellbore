@@ -207,3 +207,79 @@ def test_bucket_hw_collapses_window_shapes() -> None:
         bh, bw = _bucket_hw(h, w)
         assert bh >= h and bw >= w
         assert bh % 32 == 0 and bw % 32 == 0
+
+
+def test_build_window_index_invalidated_by_batches_or_well_ids(tmp_path: Path) -> None:
+    wells = [_well("w1", 200, 1000, 2), _well("w2", 200, 1000, 2)]
+    a = build_window_index(wells, tmp_path, batches=("b01",))
+    assert a["batches"] == ["b01"]
+    other = [_well("x1", 200, 1000, 2), _well("x2", 200, 1000, 2)]
+    b = build_window_index(other, tmp_path, batches=("b01",))
+    assert b["well_ids"] == a["well_ids"] and b["well_ids_sha"] != a["well_ids_sha"]
+    c = build_window_index(other, tmp_path, batches=("b02",))
+    assert c["batches"] == ["b02"]
+
+
+def test_v2_disk_cache_overwrite_does_not_double_count_and_hit_refreshes_mtime(tmp_path: Path) -> None:
+    from scripts.train_phase5_query_inst import V2DiskCache
+
+    cache = V2DiskCache(tmp_path / "c", budget_gb=1.0)
+    maps = np.zeros((3, 16, 16), dtype=np.uint8)
+    rgb = np.zeros((16, 16, 3), dtype=np.uint8)
+    cache.put("a", maps, rgb)
+    first = cache.bytes
+    cache.put("a", maps, rgb)
+    assert cache.bytes == first == cache._path("a").stat().st_size
+    os.utime(cache._path("a"), (1, 1))
+    assert cache.get("a") is not None
+    assert cache._path("a").stat().st_mtime > 1_000_000
+
+
+def test_read_rgb_crop_matches_pillow_and_falls_back(tmp_path: Path, monkeypatch) -> None:
+    from PIL import Image
+
+    import scripts.train_phase5_query_inst as T
+
+    rng = np.random.default_rng(0)
+    arr = rng.integers(0, 255, size=(300, 64, 3), dtype=np.uint8)
+    p = tmp_path / "t.tif"
+    Image.fromarray(arr).save(p)
+    want = arr[40:140]
+    assert np.array_equal(T._read_rgb_crop(str(p), 40, 140, 64), want)
+
+    # missing tifffile/zarr must silently use the Pillow path
+    monkeypatch.setitem(sys.modules, "tifffile", None)
+    assert np.array_equal(T._read_rgb_crop(str(p), 40, 140, 64), want)
+
+    # non-RGB layout (gray) also falls back and is converted to RGB
+    monkeypatch.undo()
+    g = tmp_path / "g.tif"
+    Image.fromarray(arr[:, :, 0]).save(g)
+    got = T._read_rgb_crop(str(g), 10, 20, 64)
+    assert got.shape == (10, 64, 3) and np.array_equal(got[:, :, 0], arr[10:20, :, 0])
+
+
+def test_evaluate_windows_with_cached_input_never_decodes_tiff(monkeypatch) -> None:
+    torch = pytest.importorskip("torch")
+    import scripts.train_phase5_query_inst as T
+
+    def boom(*a, **k):  # pragma: no cover - must not be reached
+        raise AssertionError("TIFF/v2 path used for a cached window")
+
+    monkeypatch.setattr(T, "_window_arrays", boom)
+    monkeypatch.setattr(T, "_read_rgb_crop", boom)
+    # Width 200 keeps both synthetic curves inside the well's zone (x=30, 70);
+    # at width 64 the second one is clipped and only one GT curve survives.
+    well = _well("w1", 200, 400, 2)
+    x7 = np.zeros((7, 400, 200), dtype=np.float16)
+
+    class Net(torch.nn.Module):
+        def forward(self, x):
+            b, _, h, w = x.shape
+            return {
+                "mask_logits": torch.full((b, 2, h // 4, w // 4), -9.0),
+                "objectness_logits": torch.full((b, 2), -9.0),
+            }
+
+    out = T.evaluate_windows(Net(), "cpu", [(well, 0, 400, x7)], v2_model=None, v2_cache_dir=None)
+    assert len(out) == 1 and out[0]["n_selected_masks"] == 0 and out[0]["n_gt_curves"] == 2

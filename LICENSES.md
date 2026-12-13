@@ -20,3 +20,4 @@ Verify exact checkpoint ID before training:
 - `OR-Tools` (`ortools.graph.python.min_cost_flow`): **Apache-2.0**
 - `scikit-learn` (`HistGradientBoosting` / metrics): **BSD-3-Clause**
 - `segmentation_models_pytorch` (if used): **MIT**
+- `tifffile`: **BSD-3-Clause**, `zarr`: **MIT** (optional windowed TIFF reads in `_read_rgb_crop`; Pillow fallback keeps the run correct if they are absent)

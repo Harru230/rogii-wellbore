@@ -170,7 +170,7 @@ def test_trace_mask_polylines_crossing_keeps_two_tracks() -> None:
     for k in range(20, 180):
         mask[k, k] = True
         mask[k, 199 - k] = True
-    parts = trace_mask_polylines(mask, min_points=20)
+    parts = trace_mask_polylines(mask, min_points=20, single_instance=False)
     assert len(parts) == 2
 
 
@@ -333,3 +333,87 @@ def test_augment_v2_channels_dropout_can_zero_a_channel() -> None:
     augment_v2_channels(x7, np.random.default_rng(0), noise_std=0.0, channel_drop_p=1.0)
     assert np.array_equal(x7[4:], np.zeros((3, 8, 8), dtype=np.float32))
     assert np.array_equal(x7[:4], np.ones((4, 8, 8), dtype=np.float32))
+
+
+# --- Oracle decode regression: GT band -> decode -> Curve-PQ ----------------
+
+def _oracle_pq(curve_parts, h: int, w: int) -> tuple[float, int]:
+    """Rasterise one GT curve at stride 4, decode it and score it at full resolution."""
+    import cv2
+
+    acc = np.zeros((h, w), dtype=np.uint8)
+    for part in curve_parts:
+        acc = cv2.polylines(acc, [np.round(part).astype(np.int32)], False, 255, 3)
+    ridge = np.clip(cv2.GaussianBlur(acc.astype(np.float32) / 255.0, (0, 0), 1.4), 0.0, 1.0)
+    mask = rasterize_parts(curve_parts, h, w)
+    pred = decode_masks_to_curves([mask], ridge, mask_stride=4, mask_thr=0.5)
+    pq = score_window_pq([curve_parts], pred, h, w)
+    assert pq is not None
+    return float(pq), len(pred)
+
+
+def _spiky_sawtooth(amp_fn, y_spikes, *, x0: float = 300.0, y_end: float = 620.0, rise: int = 6):
+    pts = [(x0, 20.0)]
+    for i, y in enumerate(y_spikes):
+        a = amp_fn(i)
+        pts += [(x0, float(y)), (x0 + a, float(y + rise // 2)), (x0, float(y + rise))]
+    pts.append((x0 + 30.0, y_end))
+    return [np.asarray(pts, dtype=np.float64)]
+
+
+def test_oracle_sawtooth_short_spikes_20_40px() -> None:
+    parts = _spiky_sawtooth(lambda i: (20.0, 40.0, 30.0, -25.0, -40.0)[i % 5], range(80, 600, 60))
+    pq, n = _oracle_pq(parts, 640, 800)
+    assert n == 1 and pq > 0.96, pq
+
+
+def test_oracle_sawtooth_long_spikes_60_200px() -> None:
+    parts = _spiky_sawtooth(lambda i: (60.0, 200.0, 120.0, -90.0, -200.0)[i % 5], range(80, 600, 80))
+    pq, n = _oracle_pq(parts, 640, 800)
+    assert n == 1 and pq > 0.96, pq
+
+
+def test_oracle_slanted_curve() -> None:
+    parts = [np.asarray([(100.0, 20.0), (500.0, 620.0)], dtype=np.float64)]
+    pq, n = _oracle_pq(parts, 640, 800)
+    assert n == 1 and pq > 0.96, pq
+    steep = [np.asarray([(100.0, 20.0), (140.0, 300.0), (60.0, 620.0)], dtype=np.float64)]
+    pq, n = _oracle_pq(steep, 640, 800)
+    assert n == 1 and pq > 0.96, pq
+
+
+def test_oracle_wrap_around_jump_stays_one_part() -> None:
+    parts = [
+        np.asarray(
+            [(700.0, 20.0), (700.0, 300.0), (60.0, 310.0), (60.0, 620.0)],
+            dtype=np.float64,
+        )
+    ]
+    pq, n = _oracle_pq(parts, 640, 800)
+    assert n == 1 and pq > 0.96, pq
+    import cv2
+
+    mask = rasterize_parts(parts, 640, 800)
+    assert not any(x is None for x in decode_masks_to_curves([mask], np.zeros((640, 800), np.float32), mask_stride=4, mask_thr=0.5)[0])
+
+
+def test_trace_single_instance_centres_slanted_run_and_keeps_spike_apex() -> None:
+    m = np.zeros((40, 100), dtype=bool)
+    for y in range(40):
+        m[y, 20 + y : 24 + y] = True  # 4-px wide slanted band, centre = 21.5 + y
+    p = trace_mask_polylines(m, min_points=3)[0]
+    assert np.allclose(p[:, 0], 21.5 + p[:, 1], atol=0.51)
+    s = np.zeros((20, 100), dtype=bool)
+    s[:, 30] = True
+    s[10, 30:41] = True  # one-row spike to x=40
+    q = trace_mask_polylines(s, min_points=3)[0]
+    assert q[:, 0].max() == 40.0
+
+
+def test_snap_parts_to_ridge_keeps_point_below_min_prob() -> None:
+    ridge = np.zeros((20, 60), dtype=np.float32)
+    ridge[:, 35] = 0.05
+    line = np.column_stack([np.full(20, 32.0), np.arange(20, dtype=float)])
+    assert np.allclose(snap_parts_to_ridge([line], ridge, tau=4.0)[0], line)
+    ridge[:, 35] = 0.6
+    assert np.allclose(snap_parts_to_ridge([line], ridge, tau=4.0)[0][:, 0], 35.0, atol=0.51)

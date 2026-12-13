@@ -299,6 +299,140 @@ def _row_runs(row: np.ndarray) -> list[tuple[int, int]]:
     return [(int(s), int(e)) for s, e in zip(starts, ends)]
 
 
+def _clamp_to_run(x: float, s: int, e: int) -> float:
+    return float(min(max(x, s), e))
+
+
+def _trace_single_instance(
+    m: np.ndarray,
+    *,
+    max_row_gap: int,
+    max_dx: float,
+    wide_run_px: int,
+    min_points: int,
+) -> list[np.ndarray]:
+    """Trace ONE curve instance: each connected path is a single row-ordered polyline.
+
+    * narrow run -> its centre `0.5 * (s + e)` (never clamped to the previous x,
+      so a slanted band is followed on its centreline);
+    * narrow run that is a local x-extremum (previous and next row both lie on
+      the same side) -> the outer end of the run, so a sharp spike keeps its apex;
+    * wide run (`>= wide_run_px`, a near-horizontal jump, spike or wrap seam) ->
+      the two points `(entry, y) -> (far_end, y)` so the straight transition stays
+      inside one part (`I1`, no `None`); consecutive rows of the same thick seam
+      are merged into one segment.
+
+    Runs are matched greedily (nearest first) to the live paths; a run farther
+    than `max_dx` from every live path opens a new path, so an instance with
+    several disjoint pieces still yields one part per piece.
+    """
+    rows = [int(y) for y in np.flatnonzero(m.any(axis=1))]
+    runs_by_row = {y: _row_runs(m[y]) for y in rows}
+    wide = int(wide_run_px)
+    parts: list[np.ndarray] = []
+    live: list[dict[str, Any]] = []
+
+    def dist_to(x: float, run: tuple[int, int]) -> float:
+        return 0.0 if run[0] <= x <= run[1] else min(abs(x - run[0]), abs(x - run[1]))
+
+    def close(t: dict[str, Any]) -> None:
+        # A part holding a seam is always kept: it carries the I1 transition.
+        if len(t["pts"]) >= int(min_points) or (t["seam_seen"] and len(t["pts"]) >= 2):
+            parts.append(np.asarray(t["pts"], dtype=np.float64))
+
+    def emit(t: dict[str, Any], run: tuple[int, int], y: int, nxt_ref: float | None) -> None:
+        s, e = run
+        width = e - s + 1
+        centre = 0.5 * (s + e)
+        cur_x = t["x"]
+        if width >= wide:
+            seam = t["seam"]
+            if (
+                seam is not None
+                and y - int(seam["y"]) <= 1
+                and min(e, seam["e"]) - max(s, seam["s"]) + 1 >= 0.8 * min(width, seam["e"] - seam["s"] + 1)
+            ):
+                # Next row of the same thick seam: stretch the far end and centre
+                # the two seam points on the merged rows. A 3-px horizontal line
+                # covers mask rows 79/80/81; keeping the first row would place the
+                # whole jump at full-res y=316 instead of its centre y=320, i.e.
+                # exactly on the TAU=4 boundary of the metric.
+                if seam["far_is_e"] and e > seam["e"]:
+                    t["pts"][-1] = (float(e), t["pts"][-1][1])
+                    t["x"] = float(e)
+                    seam["e"] = e
+                elif not seam["far_is_e"] and s < seam["s"]:
+                    t["pts"][-1] = (float(s), t["pts"][-1][1])
+                    t["x"] = float(s)
+                    seam["s"] = s
+                mid_y = 0.5 * (float(seam["y0"]) + float(y))
+                t["pts"][-2] = (t["pts"][-2][0], mid_y)
+                t["pts"][-1] = (t["pts"][-1][0], mid_y)
+                seam["y"] = y
+                t["y"] = y
+                return
+            if cur_x is None:
+                far_is_e = nxt_ref is None or abs(nxt_ref - e) <= abs(nxt_ref - s)
+                entry = float(s if far_is_e else e)
+            elif s <= cur_x <= e:
+                far_is_e = nxt_ref is None or abs(nxt_ref - e) <= abs(nxt_ref - s)
+                entry = float(cur_x)
+            else:
+                far_is_e = abs(cur_x - s) <= abs(cur_x - e)
+                entry = float(s if far_is_e else e)
+            far = float(e if far_is_e else s)
+            t["pts"].append((entry, float(y)))
+            t["pts"].append((far, float(y)))
+            t["x"] = far
+            t["seam"] = {"y": y, "y0": y, "s": s, "e": e, "far_is_e": far_is_e}
+            t["seam_seen"] = True
+        else:
+            x = centre
+            if width >= 2 and cur_x is not None and nxt_ref is not None:
+                if cur_x < centre - 0.75 and nxt_ref < centre - 0.75:
+                    x = float(e)
+                elif cur_x > centre + 0.75 and nxt_ref > centre + 0.75:
+                    x = float(s)
+            t["pts"].append((float(x), float(y)))
+            t["x"] = float(x)
+            t["seam"] = None
+        t["y"] = y
+
+    for k, y in enumerate(rows):
+        still: list[dict[str, Any]] = []
+        for t in live:
+            if y - int(t["y"]) > int(max_row_gap):
+                close(t)
+            else:
+                still.append(t)
+        live = still
+        nxt_runs = runs_by_row[rows[k + 1]] if k + 1 < len(rows) and rows[k + 1] - y <= int(max_row_gap) else []
+        remaining = list(runs_by_row[y])
+        while remaining:
+            best: tuple[float, int, int] | None = None
+            for ri, run in enumerate(remaining):
+                for ti, t in enumerate(live):
+                    d = 0.0 if t["x"] is None else dist_to(float(t["x"]), run)
+                    if d <= float(max_dx) and (best is None or d < best[0]):
+                        best = (d, ri, ti)
+            if best is None:
+                run = remaining.pop(0)
+                t = {"pts": [], "x": None, "y": y, "seam": None, "seam_seen": False}
+                live.append(t)
+            else:
+                run = remaining.pop(best[1])
+                t = live[best[2]]
+            nxt_ref: float | None = None
+            if nxt_runs:
+                centre = 0.5 * (run[0] + run[1])
+                nr = min(nxt_runs, key=lambda r: dist_to(centre, r))
+                nxt_ref = _clamp_to_run(centre, nr[0], nr[1])
+            emit(t, run, y, nxt_ref)
+    for t in live:
+        close(t)
+    return parts
+
+
 def trace_mask_polylines(
     mask: np.ndarray,
     *,
@@ -306,8 +440,37 @@ def trace_mask_polylines(
     max_dx: float = 220.0,
     wide_run_px: int = 48,
     min_points: int = 6,
+    single_instance: bool = True,
 ) -> list[np.ndarray]:
-    """Connected row-run tracing of a binary mask into polyline parts.
+    """Binary mask -> polyline parts.
+
+    `single_instance=True` (decoder default): the mask is ONE query instance, so
+    it is traced as a single row-ordered path (`_trace_single_instance`).
+    `single_instance=False` keeps the legacy multi-track tracker for a mask that
+    paints several crossing curves at once.
+    """
+    m = np.asarray(mask).astype(bool)
+    if m.ndim != 2 or not m.any():
+        return []
+    if not single_instance:
+        return _trace_multi_track(
+            m, max_row_gap=max_row_gap, max_dx=max_dx, wide_run_px=wide_run_px, min_points=min_points
+        )
+    parts = _trace_single_instance(
+        m, max_row_gap=max_row_gap, max_dx=max_dx, wide_run_px=wide_run_px, min_points=min_points
+    )
+    return _join_adjacent_parts(parts, max_dy=4.0, max_dx=24.0)
+
+
+def _trace_multi_track(
+    mask: np.ndarray,
+    *,
+    max_row_gap: int = 4,
+    max_dx: float = 220.0,
+    wide_run_px: int = 48,
+    min_points: int = 6,
+) -> list[np.ndarray]:
+    """Legacy multi-track row-run tracing for masks that hold several curves.
 
     Handles crossings: a wide merged run may be claimed by several tracks at
     once (their x is clamped into the run), so identity survives a junction.
@@ -483,7 +646,7 @@ def snap_parts_to_ridge(
     parts: Sequence[np.ndarray],
     ridge: np.ndarray,
     tau: float = TAU,
-    min_prob: float = 1e-6,
+    min_prob: float = 0.20,
 ) -> list[np.ndarray]:
     """Pull every polyline point onto the local subpixel maximum of `ridge`.
 
