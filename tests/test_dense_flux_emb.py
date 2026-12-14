@@ -27,6 +27,9 @@ def test_build_targets_flux_points_toward_centerline():
     assert tg["pair_dist"][0, 1] < 8.0  # 12px = 6 cells at stride=2
     assert tg["hard_neg_ink"][60, 90] == 1  # x=180 -> s2=90
 
+    # On centerline (x=40), DeepFlux must be supervised as (0, 0) so centerline mass stays pinned!
+    assert tg["flux_mask"][60, 40] == 1
+    assert abs(float(tg["flux_gt"][0, 60, 40])) < 1e-5 and abs(float(tg["flux_gt"][1, 60, 40])) < 1e-5
     # At s2 x=38 (left of curve 1 at x=40), DeepFlux fx must point RIGHT (+1.0)!
     assert tg["flux_mask"][60, 38] == 1
     assert float(tg["flux_gt"][0, 60, 38]) > 0.95

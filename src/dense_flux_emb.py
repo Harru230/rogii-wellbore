@@ -152,6 +152,9 @@ def build_dense_flux_emb_targets(
         lut_y[1:] = cy_src.astype(np.float32)
         lut_x[1:] = cx_src.astype(np.float32)
 
+        # Supervise (0, 0) on the centerline so predicted flux keeps centerline mass pinned,
+        # and unit inward vector for flank pixels (0.5 <= dc <= 4.5).
+        flux_mask[(dc < 0.5) & z_bool] = 1
         fm = (dc >= 0.5) & (dc <= 4.5) & z_bool
         if fm.any():
             fy_idx, fx_idx = np.nonzero(fm)
@@ -327,7 +330,7 @@ def build_dense_flux_emb_net(
 
             fg_logit = self.fg_head(p2)
             flux_raw = self.flux_head(p2)
-            flux_xy = F.normalize(flux_raw.float(), dim=1, eps=1e-6)
+            flux_xy = torch.tanh(flux_raw.float())
             emb_16 = F.normalize(self.emb_head(p2).float(), dim=1, eps=1e-6)
             mult2_logit = self.mult2_head(p2)
             return {
@@ -387,11 +390,14 @@ def dense_flux_emb_loss(
     fg_dice = 1.0 - (2.0 * (fg_prob * fg_gt).sum() + 1.0) / (fg_prob.square().sum() + fg_gt.square().sum() + 1.0)
     loss_fg = fg_bce_in + 0.25 * fg_bce_out + fg_dice
 
-    # 2. DeepFlux vector loss (2x weighted near crossings/parallel bands)
+    # 2. DeepFlux vector loss (2x weighted near crossings/parallel bands; cosine only off-centerline)
     fm_w = fm * (1.0 + ov)
     fm_sum = fm_w.sum().clamp_min(1.0)
     l1_flux = (F.smooth_l1_loss(flux_pred, flux_gt, reduction="none").sum(dim=0) * fm_w).sum() / fm_sum
-    cos_flux = ((1.0 - (flux_pred * flux_gt).sum(dim=0)) * fm_w).sum() / fm_sum
+    off_w = fm_w * (flux_gt.square().sum(dim=0) > 0.25).float()
+    off_sum = off_w.sum().clamp_min(1.0)
+    flux_pred_unit = F.normalize(flux_pred, dim=0, eps=1e-6)
+    cos_flux = ((1.0 - (flux_pred_unit * flux_gt).sum(dim=0)) * off_w).sum() / off_sum
     loss_flux = l1_flux + 0.5 * cos_flux
 
     # 3. Neighbor-Weighted 16-D Discriminative Pull/Push + Local Crossing Push (on unit S^15)
