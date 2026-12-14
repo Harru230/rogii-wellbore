@@ -871,7 +871,9 @@ def cmd_train(args):
     torch.manual_seed(args.seed)
     if args.device.startswith("cuda"):
         torch.cuda.manual_seed_all(args.seed)
-        torch.backends.cudnn.benchmark = True
+        # Keep cudnn.benchmark=False on variable-width well windows; otherwise cuDNN
+        # re-autotunes on every new well width (~10s/win stall & 38GB VRAM bloat).
+        torch.backends.cudnn.benchmark = False
     rng = np.random.default_rng(args.seed)
 
     total_opt_steps = max(1, (len(pool) * args.epochs) // max(1, args.grad_accum))
