@@ -400,3 +400,52 @@ Při startu Run 1 na RTX A6000 (`48 GB VRAM`) pod WSL2/WDDM padaly kroky na zdá
   1. Nejprve standalone eval (`scripts/eval_phase5_standalone.py`) na pevné sadě **80 `b11` oken** (`configs/b11_standalone_eval_windows.json`, 20 vyčleněných vrtů mimo ranker) pro `epoch_1.pt` a `phase5_query_inst_ema.pt`.
   2. Cache (`b11_cache`, `v2_train_cache`, `dev280_cache`, `tmp_prob`) přesunuty na `E:` (`/mnt/e/rogii_cache/p5_run1`) mimo `C:`. Fúze (`7b/8`) má atomický resume (`.tmp` + `os.replace`), ukládá `git_commit` + SHA-256 vah do každého `.pkl` a podporuje kontrolu determinismu (`--verify-determinism-n 3`).
   3. Autopilot nikdy nepíše `DONE`, pokud libovolný krok skončil chybou; bezpečné vypnutí PC zajišťuje `scripts/wait_and_shutdown.sh` (`while pgrep ...; do sleep 60; done; shutdown`).
+
+### 8.12 Standalone `b11` diagnostika, `Test 0` (1-bit/palette propad) a Bake-Off plán (`2026-12-14`)
+
+#### A. Standalone `b11` eval (`80` pevných oken, `configs/b11_standalone_eval_windows.json`, report `~/rogii_runs/p5_run1/phase5/standalone_b11_eval.json`)
+- **Progrese epoch (`obj=0.50, mask=0.45`):**
+  - `epoch_1 (ema, 2k)`: `mean_pq = 0.4742`, `spur/w = 1.188`, `pq0 = 18/80`
+  - `epoch_2 (ema, 4k)`: `mean_pq = 0.5392`, `spur/w = 1.512`, `pq0 = 15/80`
+  - `epoch_3 (ema, 6k)`: `mean_pq = 0.5971`, `spur/w = 1.375`, `pq0 = 12/80`
+  - `epoch_4 (ema, 8k)` / `phase5_query_inst_ema.pt`: **`mean_pq = 0.6171`**, `med = 0.6667`, `spur/w = 1.275`, `miss/w = 1.312`, `pq0 = 10/80` → verdikt `DECISION_RULES.md`: **`CONSIDER_STOP`** (`< 0.65`).
+  - `epoch_4 (raw model, 8k)`: **`mean_pq = 0.6302`** (`+0.0131` nad EMA, `pq0 = 9/80`).
+- **Rozpad finální EMA podle hustoty oken:** `gt 1–2 (n=48) = 0.5789`, `gt 3–5 (n=13) = 0.7663`, `gt >=6 (n=19) = 0.6124` (`spur/w = 2.79`, `miss/w = 3.53`).
+- **Kalibrace `obj_thr` (focal `gamma=2` stlačil `p_obj_max` na `0.86`):** `obj=0.50 -> 0.6170`, `obj=0.45 -> 0.6366`, **`obj=0.35, mask=0.55 -> 0.6640`** (`spur/w = 1.812`).
+- **Forenzní příčiny selhání Run 1 (z `10/80` nulových oken; `oracle_decode_pq = 0.967–1.000` na 9/10):**
+  1. **Query collapse:** 2 nemaskované vrstvy + statické `nn.Embedding(36)` → stále tytéž `q10, q15, q29, q33, q34` na každém okně.
+  2. **Chybějící `in_zone_prob` na vstupu:** na `eb1f7b73` `sel=3..4`, ale do `zone` spadla jen `1` křivka (`PQ=0.0`).
+  3. **Focal `gamma=2` kalibrace `p_obj`** + jen `4.1 %` dat (`8k` ze `194k` oken, `3.4 h`).
+
+#### B. `Test 0` — Změřený propad na 1-bit (`mode='1'`) a palette (`mode='P'`) TIFFech (`b12-dev280`, `72` vrtů / `144` oken)
+- **Doménový posun `train/b12` vs `test`:** `b01 = 12.8 %`, `b11 = 10.8 %`, `b12-dev280 = 12.9 %` (`18`× `'1'`, `18`× `'P'`, `222`× `'RGB'`, `22`× `'RGBA'`), zatímco **`test_images` má `37.6 %` non-RGB (`1-bit`/`palette`) — `3×` více!**
+- **Přesná tabulka `Test 0` (`N = 36` oken na každý mód, `93.5 s` na A6000; `c4b` v testu neměl správný klíč řetězce, takže sledujeme `v2` a `Phase 5`):**
+
+| TIFF Mode | `v2_mean` | `v2 rec@0.45` | `v2 rec@0.60` | `P5@0.50` | `P5@0.35` |
+|---|---:|---:|---:|---:|---:|
+| `RGBA` | `0.8746` | `98.85 %` | `97.88 %` | `0.7523` | `0.7922` |
+| `RGB` | `0.8373` | `96.75 %` | `93.87 %` | `0.6650` | `0.7370` |
+| **`P` (palette)** | **`0.7616`** | **`88.73 %`** | **`85.71 %`** | **`0.5339`** | **`0.5303`** (`-0.207` vs RGB!) |
+| **`1` (1-bit)** | **`0.7042`** | **`90.52 %`** | **`86.13 %`** | `0.6553` | **`0.6139`** (`-0.123` vs RGB!) |
+
+- **Závěr `Test 0`:** Samotný zamražený **`v2`** padá na `mode='P'` a `mode='1'` o **`-8 %` až `-13 %`** v recallu/pravděpodobnosti a downstream `Phase 5` o **`-0.12` až `-0.21` PQ** (přičemž na čistém `RGB/RGBA` už i nedotrénovaný Run 1@0.35 dává `0.737 / 0.792`!).
+
+#### C. 3 kritické pasti ošetřené PŘED 1h bake-offem + licenční pravidlo
+1. **Past 1 (1-bit/palette shortcut na `v2`):** Nikdy nekombinovat syntetickou 1-bit/palette augmentaci RGB s čistým cached `v2_c10` bez degradace! **Řešení:**
+   - **(a) Krok 0 (1–2 h na A6000):** dotrénovat samotný `v2` (`convnext_tiny_v2`) na `b01..b10` se **40 % 1-bit + palette-quantization + grayscale augmentací** a **oversamplingem reálných `mode='1'/'P'` vrtů** → okamžitě zlepší VŠECHNY downstream modely (`P4B_5`, `ARM_2`, `#1`, `#2`, `#3`) i `37.6 %` testu!
+   - **(b) V tréninku `#1`/`#2`/`#3`:** `25–30 %` `v2`-channel dropout + šum při syntetické 1-bit/palette augmentaci (model se nesmí slepě spoléhat na `v2`).
+2. **Past 2 (Horizontální wrap-around skoky):** `Vertical BiGRU` nese identitu svisle přes `1600 px` v `O(H)`, ale nevidí skoky `dx` až `3 200 px`. **Řešení:** přidat **Axial BiGRU** (Vertical BiGRU + lehký Horizontal BiGRU / 1 vrstvu row-wise cross-attention na `stride=16/32`, `< 2 ms`).
+3. **Past 3 (Sdílené kmeny v `#2` vs `#1`):** `16-D` pixelový embedding (`#2`) drží jen 1 vektor/pixel (bez Twin Classifieru neumí `44 %` `shared_stem_stolen`); naproti tomu `#1` (**Prompted „Click-to-Trace“**) přirozeně duplikuje `k=2..5+` sdílené kmeny → `#1` a `#2` jsou ideální komplementární pár pro bake-off i ensemble.
+4. **Licenční pojistka (`Rule B.5.a / C.6.b/c`):** Z veřejných repozitářů (`Aeterna`, `Aayush`, `Gloria`, `LineFormer`, `pyLogDigitizer`) přebírat **výhradně principy a vlastní čistou implementaci**, nikdy nekopírovat cizí kód bez ověřené `MIT / Apache-2.0 / BSD-3-Clause` licence.
+
+#### D. Připravený plán 1h Bake-Offu + 3-GPU paralelizace (před pátečním freezem `18. 12. 20:00 CET`)
+- **Potvrzená slepá ulička (vyřazeno):** globální MCF / signed multicut / GNN / pointer linking nad existujícími fragmenty (`Aeterna docs/dead-ends.md`).
+- **A6000 (`48 GB`, hlavní trať):**
+  - **Krok 0 (~1–2 h):** 1-bit/palette fine-tune `v2` (`convnext_tiny_v2`) + okamžité přeměření `Test 0` na `mode='1'/'P'/'RGB'`.
+  - **1h Bake-Off na stejných 80 `b11` oknech (+ `mode='1'/'P'` `dev280`):**
+    1. **`#1` Prompted „Click-to-Trace“** (`convnext_base.fb_in1k` [MIT] + Axial BiGRU FPN + `in_zone_prob` + 1-bit/palette aug + `v2` dropout).
+    2. **`#2` Dense Embedding + DeepFlux** (`convnext_base.fb_in1k` [MIT] + Axial BiGRU + `16-D` Neighbor-Weighted Push/Pull + DeepFlux centerline offset + `in_zone` + `ABSORB=0` bridge-aware dekodér).
+    3. **`#3` (volitelně)** Two-Stage Content-Seeded 6-Layer Masked-Attention upgrade `Phase 5` pro přeplněná okna (`Crowding Router`).
+  - Vítěz bake-offu (příp. ensemble `#1 + #2` do `WindowRanker2Round`) dostane plný trénink na A6000.
+- **Kaggle `2×T4` (`30 h` volné, vlastní RAM/CPU):** paralelně bezpečná kotva **`Phase 4b+` (`ARM_2`) + Coincident Twin Classifier + Expected-PQ selection**, a v závěru 50 % `1000`-well test inference.
+- **RTX A4000 (`16 GB`, TCC/WDDM):** lehká pomocná `b11` evaluace / cache / shard test inference (hlídat 32 GB fyzickou RAM v PC).
