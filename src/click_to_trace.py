@@ -428,6 +428,7 @@ def build_click_to_trace_net(
 
             self.dec_p8_proj = nn.Conv2d(128, 64, 1, bias=False)
             self.dec_up8 = ResGNBlock(96 + 64 + 1, 64)  # + gauss8
+            self.prompt_prop8 = AxialBiGRU2D(64, v_h_v=False)  # Fine stride=8 V+H separation of close parallel bundles!
 
             self.dec_p4_proj = nn.Conv2d(128, 64, 1, bias=False)
             self.dec_up4 = ResGNBlock(64 + 64 + 4 + 2, 48)  # + v2_s4(4) + gauss4 + sim4
@@ -554,10 +555,11 @@ def build_click_to_trace_net(
             f16 = f16 * (1.0 + gamma.unsqueeze(-1).unsqueeze(-1)) + beta.unsqueeze(-1).unsqueeze(-1)
             f16 = self.prompt_prop16(f16)
 
-            # Stride-8 & Stride-4 refinement
+            # Stride-8 fine Axial BiGRU refinement & Stride-4 crisp mask refinement
             f8 = self.dec_up8(
                 torch.cat([F.interpolate(f16, size=(hh8, ww8), mode="bilinear", align_corners=False), p8_dec.expand(P, -1, -1, -1), g8], dim=1)
             )
+            f8 = self.prompt_prop8(f8)
             f4 = self.dec_up4(
                 torch.cat(
                     [
@@ -704,13 +706,18 @@ def click_to_trace_loss(
 
     loss_valid = F.binary_cross_entropy_with_logits(valid_logits, gt_v)
 
-    # Auxiliary dense foreground head (all GT curves union inside valid_zone)
+    # Auxiliary dense foreground head (all GT curves union inside valid_zone; 0 outside zone!)
     fg_prob = torch.sigmoid(fgl)
     fg_bce_map = F.binary_cross_entropy_with_logits(fgl, gt_u, reduction="none") * (1.0 + 4.0 * gt_u) * vz
     fg_bce = fg_bce_map.sum() / vz.sum().clamp_min(1.0)
+    out_vz = 1.0 - vz
+    fg_bce_out = (
+        (F.binary_cross_entropy_with_logits(fgl, torch.zeros_like(gt_u), reduction="none") * out_vz).sum()
+        / out_vz.sum().clamp_min(1.0)
+    ) if out_vz.sum() > 0 else zero
     fg_inter = (fg_prob * gt_u * vz).sum()
     fg_dice = 1.0 - (2.0 * fg_inter + 1.0) / (((fg_prob.square() + gt_u.square()) * vz).sum() + 1.0)
-    loss_fg = fg_bce + fg_dice
+    loss_fg = fg_bce + 0.5 * fg_bce_out + fg_dice
 
     total = (
         float(w_dice) * loss_dice
@@ -745,7 +752,7 @@ def infer_window_click_to_trace(
     valid_thr: float = 0.50,
     mask_thr: float = 0.45,
     dedup_iou: float = 0.85,
-    max_clicks: int = 40,
+    max_clicks: int = 64,
     max_curves: int = 32,
     min_mask_cells: int = 8,
     use_bf16: bool = True,
@@ -770,7 +777,8 @@ def infer_window_click_to_trace(
         fg_p4 = torch.sigmoid(enc["fg_logit"][0, 0].float()).cpu().numpy()[:h4, :w4]
         v2_s4 = enc["v2_s4"][0].float().cpu().numpy()[:, :h4, :w4]  # c10, valley, mult2, in_zone
 
-        ridge4 = np.maximum(v2_s4[0], fg_p4)
+        # Seed from learned annotated-curve ridge `fg_p4` strictly inside `v2_in_zone`
+        ridge4 = fg_p4 if float((fg_p4[b0:b1] * (v2_s4[3, b0:b1] >= 0.25)).max()) >= float(seed_thr) else np.maximum(fg_p4, 0.7 * v2_s4[0])
         in_z4 = v2_s4[3] >= 0.25
         mult2_4 = v2_s4[2]
 
@@ -780,7 +788,7 @@ def infer_window_click_to_trace(
 
         covered = np.zeros((h4, w4), dtype=bool)
         tried = np.zeros((h4, w4), dtype=bool)
-        dil_k = np.ones((5, 5), dtype=np.uint8)
+        dil_k = np.ones((3, 3), dtype=np.uint8)
 
         accepted_masks: list[np.ndarray] = []
         accepted_scores: list[float] = []
@@ -822,16 +830,19 @@ def infer_window_click_to_trace(
             if int(bin_m[b0:b1].sum()) < int(min_mask_cells):
                 continue
 
-            # Deduplicate against already-accepted curves inside scored band
+            # Deduplicate against already-accepted curves inside scored band (IoU OR sub-fragment containment)
             band_cur = bin_m[b0:b1]
+            area_cur = int(band_cur.sum())
             is_dup = False
             for prev_m in accepted_masks:
                 band_prev = prev_m[b0:b1]
                 inter = int((band_cur & band_prev).sum())
                 if inter == 0:
                     continue
-                union = int((band_cur | band_prev).sum())
-                if union > 0 and (inter / union) >= float(dedup_iou):
+                area_prev = int(band_prev.sum())
+                union = area_cur + area_prev - inter
+                min_a = max(1, min(area_cur, area_prev))
+                if (union > 0 and (inter / union) >= float(dedup_iou)) or ((inter / min_a) >= 0.85):
                     is_dup = True
                     break
 

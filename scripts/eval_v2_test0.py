@@ -50,8 +50,9 @@ from scripts.train_a100_convnext_v2 import (
     split_parts,
 )
 from scripts.train_phase5_query_inst import _read_rgb_crop
-from src.curve_pq import WINDOW_HEIGHT, score_well
+from src.curve_pq import score_well
 from src.v2_extra_infer import fuse_v2_dual_tangents_vtta
+from src.window_query_segmenter import WINDOW_H as WINDOW_HEIGHT, _normalize_metric_curves
 
 
 def select_dev280_stratified_windows(
@@ -361,7 +362,7 @@ def evaluate_checkpoint(
             p_u8 = np.clip(np.rint(c10 * 255.0), 0.0, 255.0).astype(np.uint8)
             scored = extract_scored_curves_reeb(p_u8, rgb, pixel_thresh=0.55, lo_thresh=0.35)
             pred_c = format_curves_at_conf(scored, 0.68)
-            det = score_well(gt_local, pred_c, z_local, details=True)
+            det = score_well(_normalize_metric_curves(gt_local), _normalize_metric_curves(pred_c), np.asarray(z_local, dtype=np.float64), details=True)
             if det is not None:
                 st["reeb_pqs"].append(float(det[0]))
 
