@@ -503,7 +503,7 @@ def decode_flux_emb_window(
     cos_split_thr: float = 0.55,
     emb_link_thr: float = 0.42,
     wrap_emb_thr: float = 0.55,
-    max_gap_px: float = 400.0,
+    max_gap_px: float = 1200.0,
     min_len: float = MIN_LEN,
 ) -> list[list[Any]]:
     """Decode `stride=2` `(fg_prob, flux_xy, emb_16)` into full-resolution curves (`ABSORB=0`)."""
@@ -648,12 +648,14 @@ def decode_flux_emb_window(
 
             # Case A: Normal vertical / crossing / dashed bridge
             if dx_raw <= 80.0 / stride + 0.55 * dy_pos + 16.0:
-                if emb_sim < float(emb_link_thr):
+                req_sim = float(emb_link_thr) if dy_pos <= 200.0 else max(float(emb_link_thr), 0.62)
+                if emb_sim < req_sim:
                     continue
                 dy_ext = min(dy_pos, 10.0)
                 pred_x = ci["x1"] + ci["vx_bot"] * dy_ext
                 dx_pred = min(dx_raw, abs(cj["x0"] - pred_x))
-                C[i, j] = 3.0 * (1.0 - emb_sim) + 0.015 * dx_pred + 0.004 * dy_pos
+                dy_pen = 0.004 * min(dy_pos, 200.0) + 0.001 * max(0.0, dy_pos - 200.0)
+                C[i, j] = 3.0 * (1.0 - emb_sim) + 0.012 * min(dx_pred, 80.0) + dy_pen
             # Case B: Horizontal wrap-around jump across track width
             elif dy_pos <= 32.0 / stride and dx_raw >= 120.0 / stride:
                 if emb_sim < float(wrap_emb_thr):
