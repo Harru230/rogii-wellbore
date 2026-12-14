@@ -8,8 +8,11 @@ from scripts.run_bakeoff import (
     apply_flip_aug_c2t,
     apply_flip_aug_denseflux,
     apply_v2_trap1_dropout,
+    check_disk_guard,
     load_b11_eval_windows,
+    parse_stop_hhmm_deadline,
 )
+import pytest
 from src.dense_flux_emb import build_dense_flux_emb_targets
 from src.window_query_segmenter import ScoringWindow
 
@@ -79,3 +82,14 @@ def test_load_b11_eval_windows_parses_80_windows():
     wins = load_b11_eval_windows("/home/adamp/rogii_data", DEFAULT_B11_WINDOWS_JSON)
     assert len(wins) == 80
     assert all(w["win"].height > 0 and w["w"] > 0 for w in wins)
+
+
+def test_disk_guard_and_stop_hhmm(tmp_path):
+    res = check_disk_guard(min_free_gb=0.01, paths=(str(tmp_path),))
+    assert str(tmp_path) in res and res[str(tmp_path)] > 0.01
+    with pytest.raises(RuntimeError):
+        check_disk_guard(min_free_gb=1e9, paths=(str(tmp_path),))
+    assert parse_stop_hhmm_deadline("") == float("inf")
+    import time
+    dl = parse_stop_hhmm_deadline("05:25")
+    assert dl > time.time() + 60.0

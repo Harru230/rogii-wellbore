@@ -20,11 +20,14 @@ Modes:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import copy
+from datetime import datetime, timedelta
 import gc
 import json
 import math
 import os
+import shutil
 
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 from pathlib import Path
@@ -84,6 +87,33 @@ from src.window_query_segmenter import (
 )
 
 DEFAULT_B11_WINDOWS_JSON = str(REPO_ROOT / "configs" / "b11_standalone_eval_windows.json")
+
+
+def check_disk_guard(min_free_gb: float = 15.0, paths: tuple[str, ...] = ("/mnt/e", "/mnt/c")) -> dict[str, float]:
+    """Ensure every mounted drive stays strictly above `min_free_gb` free space."""
+    free_map: dict[str, float] = {}
+    for p in paths:
+        if os.path.exists(p):
+            gb = shutil.disk_usage(p).free / (1024.0 ** 3)
+            free_map[p] = round(gb, 2)
+            if gb < float(min_free_gb):
+                raise RuntimeError(
+                    f"Disk guard triggered on {p}: {gb:.2f} GB free < {min_free_gb:.1f} GB minimum!"
+                )
+    return free_map
+
+
+def parse_stop_hhmm_deadline(hhmm: str) -> float:
+    """Return unix timestamp for next occurrence of local `HH:MM` (within 24h), or `inf` if empty."""
+    s = str(hhmm or "").strip()
+    if not s:
+        return float("inf")
+    hh, mm = [int(x) for x in s.split(":", 1)]
+    now = datetime.now()
+    tgt = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    if tgt <= now + timedelta(minutes=2):
+        tgt = tgt + timedelta(days=1)
+    return float(tgt.timestamp())
 
 
 def _parse_zone(zone_str: Any, w: int, h: int) -> np.ndarray:
@@ -404,6 +434,9 @@ def cmd_build_cache(args):
     """Precompute shared Step-0 upgraded `v2` 4-map caches on `E:` for `b11_eval80` & `train_pool`."""
     import torch
 
+    free_info = check_disk_guard(args.min_free_gb)
+    print(f"Disk guard OK: {free_info} (min={args.min_free_gb:.1f} GB)", flush=True)
+
     cache_root = Path(args.cache_dir)
     cache_root.mkdir(parents=True, exist_ok=True)
     v2_model = _load_v2_model(args.v2_weights, args.device)
@@ -419,16 +452,38 @@ def cmd_build_cache(args):
         if (i + 1) % 20 == 0 or (i + 1) == len(b11_wins):
             print(f"  [cache b11_eval80] {i+1}/{len(b11_wins)} ({time.time()-t0:.1f}s)", flush=True)
 
-    # 2. Stratified train_pool cache (saved manifest JSON so #1 and #2 use IDENTICAL pool!)
+    # 2. Stratified train_pool cache (supports expanding existing manifest up to --pool-size)
     pool_json = cache_root / "train_pool_manifest.json"
     if pool_json.is_file() and not args.rebuild_pool:
-        pool = json.loads(pool_json.read_text(encoding="utf-8"))["windows"]
-        print(f"Loaded existing train pool manifest ({len(pool)} windows) -> {pool_json}", flush=True)
+        existing = json.loads(pool_json.read_text(encoding="utf-8"))
+        pool = list(existing["windows"])
+        if len(pool) < args.pool_size:
+            full_pool = build_stratified_train_pool(
+                args.data_root, args.mode_manifest, pool_size=args.pool_size, non_rgb_frac=0.35, seed=args.seed
+            )
+            seen_keys = {(p["wid"], int(p["y_score0"])) for p in pool}
+            for p in full_pool:
+                k = (p["wid"], int(p["y_score0"]))
+                if k not in seen_keys:
+                    seen_keys.add(k)
+                    pool.append(p)
+                if len(pool) >= args.pool_size:
+                    break
+            mc: dict[str, int] = {}
+            for p in pool:
+                mc[p["mode"]] = mc.get(p["mode"], 0) + 1
+            pool_json.write_text(
+                json.dumps({"v2_weights": args.v2_weights, "v2_sha256": v2_sha, "mode_counts": mc, "windows": pool}, indent=2),
+                encoding="utf-8",
+            )
+            print(f"Expanded train pool manifest -> {len(pool)} windows (modes={mc})", flush=True)
+        else:
+            print(f"Loaded existing train pool manifest ({len(pool)} windows) -> {pool_json}", flush=True)
     else:
         pool = build_stratified_train_pool(
             args.data_root, args.mode_manifest, pool_size=args.pool_size, non_rgb_frac=0.35, seed=args.seed
         )
-        mc: dict[str, int] = {}
+        mc = {}
         for p in pool:
             mc[p["mode"]] = mc.get(p["mode"], 0) + 1
         pool_json.write_text(
@@ -439,20 +494,25 @@ def cmd_build_cache(args):
 
     tr_dir = cache_root / "train_pool"
     t1 = time.time()
+    n_new = 0
     for i, p in enumerate(pool):
         win = ScoringWindow(i, p["y_score0"], p["y_score1"], p["y_ctx0"], p["y_ctx1"])
         if (tr_dir / _cache_key(p["wid"], win.y_score0)).is_file():
             continue
+        if n_new % 100 == 0:
+            check_disk_guard(args.min_free_gb)
         rgb = _read_rgb_crop(p["path"], win.y_ctx0, win.y_ctx1, p["w"])
         _ = _load_or_compute_v2_4maps(tr_dir, p["wid"], win, rgb, p["w"], v2_model, args.device)
-        if (i + 1) % 100 == 0 or (i + 1) == len(pool):
+        n_new += 1
+        if n_new % 100 == 0 or (i + 1) == len(pool):
             el = time.time() - t1
-            eta = (el / max(1, i + 1)) * (len(pool) - (i + 1)) / 60.0
-            print(f"  [cache train_pool] {i+1}/{len(pool)} ({el/60:.1f}m elapsed, eta={eta:.1f}m)", flush=True)
+            rem = sum(1 for q in pool[i + 1:] if not (tr_dir / _cache_key(q["wid"], q["y_score0"])).is_file())
+            eta = (el / max(1, n_new)) * rem / 60.0
+            print(f"  [cache train_pool] {i+1}/{len(pool)} (new={n_new}, {el/60:.1f}m elapsed, eta={eta:.1f}m)", flush=True)
 
     del v2_model
     torch.cuda.empty_cache()
-    print(f"=== BAKE-OFF CACHE READY at {cache_root} (v2 sha256={v2_sha[:12]}) ===", flush=True)
+    print(f"=== BAKE-OFF CACHE READY at {cache_root} (v2 sha256={v2_sha[:12]}, free={check_disk_guard(args.min_free_gb)}) ===", flush=True)
 
 
 def cmd_oracle(args):
@@ -816,14 +876,25 @@ def cmd_train(args):
 
     total_opt_steps = max(1, (len(pool) * args.epochs) // max(1, args.grad_accum))
     net, opt, sched = _build_model_and_opt(args, total_steps=total_opt_steps)
+    if args.init_weights and Path(args.init_weights).is_file():
+        ck_i = torch.load(args.init_weights, map_location="cpu", weights_only=False)
+        sd_i = ck_i.get("raw_model", ck_i.get("model", ck_i))
+        net.load_state_dict(sd_i, strict=True)
+        print(f"Warm-started {args.arch} from {args.init_weights}", flush=True)
+        del ck_i, sd_i
     ema_net = copy.deepcopy(net).eval()
     for pe in ema_net.parameters():
         pe.requires_grad_(False)
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    check_disk_guard(args.min_free_gb)
     t_start = time.time()
-    deadline = t_start + float(args.max_minutes) * 60.0 if args.max_minutes > 0 else float("inf")
+    d_min = t_start + float(args.max_minutes) * 60.0 if args.max_minutes > 0 else float("inf")
+    d_wall = parse_stop_hhmm_deadline(args.stop_at_hhmm)
+    deadline = min(d_min, d_wall)
+    if math.isfinite(deadline):
+        print(f"Training deadline locked at {datetime.fromtimestamp(deadline).strftime('%Y-%m-%d %H:%M:%S')} ({(deadline-t_start)/60.0:.1f}m)", flush=True)
 
     global_step = 0
     win_seen = 0
@@ -841,6 +912,7 @@ def cmd_train(args):
             be.copy_(b)
 
     def _save_ckpts(tag: str = "last"):
+        check_disk_guard(args.min_free_gb)
         atomic_torch_save(
             {
                 "arch": args.arch,
@@ -854,77 +926,130 @@ def cmd_train(args):
             out_dir / f"{args.arch}_{tag}.pt",
         )
 
+    def _load_item(idx: int):
+        p = pool[idx]
+        win = ScoringWindow(idx, p["y_score0"], p["y_score1"], p["y_ctx0"], p["y_ctx1"])
+        rgb = _read_rgb_crop(p["path"], win.y_ctx0, win.y_ctx1, p["w"])
+        v2_4 = _load_or_compute_v2_4maps(tr_cache_dir, p["wid"], win, rgb, p["w"], None, args.device)
+        x8 = build_8ch_window_input(rgb, v2_4)
+        return p, win, rgb, x8
+
+    prefetch = ThreadPoolExecutor(max_workers=2)
     stop_time = False
-    for ep in range(args.epochs):
-        if stop_time:
-            break
-        order = rng.permutation(len(pool))
-        ep_losses = []
-        for pos, idx in enumerate(order.tolist()):
-            if time.time() >= deadline:
-                print(f"Reached --max-minutes={args.max_minutes:.1f} cleanly at ep={ep+1} pos={pos} step={global_step}", flush=True)
-                stop_time = True
+    try:
+        for ep in range(args.epochs):
+            if stop_time:
                 break
-            p = pool[idx]
-            win = ScoringWindow(idx, p["y_score0"], p["y_score1"], p["y_ctx0"], p["y_ctx1"])
-            rgb = _read_rgb_crop(p["path"], win.y_ctx0, win.y_ctx1, p["w"])
-            v2_4 = _load_or_compute_v2_4maps(tr_cache_dir, p["wid"], win, rgb, p["w"], None, args.device)
-            x8 = build_8ch_window_input(rgb, v2_4)
-            parsed_c, z_arr = well_meta[p["wid"]]
+            order = rng.permutation(len(pool)).tolist()
+            ep_losses = []
+            fut_q = [prefetch.submit(_load_item, idx) for idx in order[:2]]
+            next_sub = 2
+            for pos in range(len(order)):
+                if time.time() >= deadline:
+                    print(f"Reached training deadline cleanly at ep={ep+1} pos={pos} step={global_step}", flush=True)
+                    stop_time = True
+                    break
+                p, win, rgb, x8 = fut_q.pop(0).result()
+                if next_sub < len(order):
+                    fut_q.append(prefetch.submit(_load_item, order[next_sub]))
+                    next_sub += 1
+                parsed_c, z_arr = well_meta[p["wid"]]
 
-            net.train()
-            try:
-                loss, met = _train_step_one_window(
-                    args, net, x8, parsed_c, z_arr, win, p["w"], rgb, p["mode"], rng, augment=True
-                )
-                if not torch.isfinite(loss):
-                    opt.zero_grad(set_to_none=True)
-                    accum = 0
-                    continue
-                (loss / float(args.grad_accum)).backward()
-            except RuntimeError as exc:
-                if "out of memory" in str(exc).lower():
-                    oom_skips += 1
-                    opt.zero_grad(set_to_none=True)
-                    accum = 0
+                net.train()
+                try:
+                    loss, met = _train_step_one_window(
+                        args, net, x8, parsed_c, z_arr, win, p["w"], rgb, p["mode"], rng, augment=True
+                    )
+                    if not torch.isfinite(loss):
+                        opt.zero_grad(set_to_none=True)
+                        accum = 0
+                        continue
+                    (loss / float(args.grad_accum)).backward()
+                except RuntimeError as exc:
+                    if "out of memory" in str(exc).lower():
+                        oom_skips += 1
+                        opt.zero_grad(set_to_none=True)
+                        accum = 0
+                        torch.cuda.empty_cache()
+                        continue
+                    raise
+
+                if p["w"] > 3072:
                     torch.cuda.empty_cache()
-                    continue
-                raise
 
-            if p["w"] > 3072:
-                torch.cuda.empty_cache()
+                ep_losses.append(met["loss"])
+                win_seen += 1
+                accum += 1
+                if accum >= args.grad_accum:
+                    torch.nn.utils.clip_grad_norm_(net.parameters(), 2.0)
+                    opt.step()
+                    opt.zero_grad(set_to_none=True)
+                    _update_ema()
+                    sched.step()
+                    global_step += 1
+                    accum = 0
 
-            ep_losses.append(met["loss"])
-            win_seen += 1
-            accum += 1
-            if accum >= args.grad_accum:
-                torch.nn.utils.clip_grad_norm_(net.parameters(), 2.0)
-                opt.step()
-                opt.zero_grad(set_to_none=True)
-                _update_ema()
-                sched.step()
-                global_step += 1
-                accum = 0
+                if win_seen % 40 == 0:
+                    vram = torch.cuda.max_memory_allocated(args.device) / (1024.0 ** 3) if args.device.startswith("cuda") else 0.0
+                    el_m = (time.time() - t_start) / 60.0
+                    s_per_w = (time.time() - t_start) / max(1, win_seen)
+                    print(
+                        f"  [{args.arch} ep={ep+1} w={win_seen} step={global_step}] "
+                        f"loss={np.mean(ep_losses[-40:]):.4f} last={met} s/win={s_per_w:.2f} "
+                        f"vram={vram:.2f}GB oom={oom_skips} el={el_m:.1f}m",
+                        flush=True,
+                    )
 
-            if win_seen % 40 == 0:
-                vram = torch.cuda.max_memory_allocated(args.device) / (1024.0 ** 3) if args.device.startswith("cuda") else 0.0
-                el_m = (time.time() - t_start) / 60.0
-                s_per_w = (time.time() - t_start) / max(1, win_seen)
-                print(
-                    f"  [{args.arch} ep={ep+1} w={win_seen} step={global_step}] "
-                    f"loss={np.mean(ep_losses[-40:]):.4f} last={met} s/win={s_per_w:.2f} "
-                    f"vram={vram:.2f}GB oom={oom_skips} el={el_m:.1f}m",
-                    flush=True,
-                )
+                if time.time() - last_save_t >= 840.0:  # <= 14 min atomic checkpoint
+                    _save_ckpts("last")
+                    last_save_t = time.time()
 
-            if time.time() - last_save_t >= 900.0:
-                _save_ckpts("last")
-                last_save_t = time.time()
-
-        _save_ckpts(f"ep{ep+1}")
+            _save_ckpts(f"ep{ep+1}")
+    finally:
+        prefetch.shutdown(wait=False)
 
     _save_ckpts("final")
     print(f"=== TRAIN DONE ({args.arch}): win_seen={win_seen} steps={global_step} elapsed={(time.time()-t_start)/60:.1f}m ===", flush=True)
+
+
+def cmd_eval_test0(args):
+    """Evaluate a `#1` or `#2` checkpoint across `b12-dev280` 4 TIFF modes (`RGBA/RGB/P/1`, holdout135 untouched)."""
+    import torch
+    from scripts.eval_v2_test0 import select_dev280_stratified_windows
+
+    raw_wins = select_dev280_stratified_windows(args.data_root, wells_per_mode=18, windows_per_well=2, seed=args.seed)
+    items = []
+    for rw in raw_wins:
+        h, w = int(rw["h"]), int(rw["w"])
+        y_s0, y_s1 = int(rw["y0"]), int(rw["y1"])
+        y_c0, y_c1 = max(0, y_s0 - CONTEXT_PX), min(h, y_s1 + CONTEXT_PX)
+        items.append(
+            {
+                "wid": rw["wid"],
+                "mode": rw["mode"],
+                "path": rw["path"],
+                "w": w,
+                "h": h,
+                "win": ScoringWindow(len(items), y_s0, y_s1, y_c0, y_c1),
+                "parsed_curves": [split_parts(c) for c in rw["curves"]],
+                "z_arr": rw["z_arr"],
+            }
+        )
+
+    v2_model = _load_v2_model(args.v2_weights, args.device)
+    ck = torch.load(args.weights, map_location="cpu", weights_only=False)
+    if args.arch == "click2trace":
+        net = build_click_to_trace_net(backbone=args.backbone, pretrained=False, grad_checkpointing=False).to(args.device)
+    else:
+        net = build_dense_flux_emb_net(backbone=args.backbone, pretrained=False, emb_dim=16, grad_checkpointing=False).to(args.device)
+
+    key = "model" if ("model" in ck and not args.eval_raw_only) else "raw_model"
+    net.load_state_dict(ck[key], strict=True)
+    rep = _eval_model_on_windows(args, net, items, None, v2_model, f"{args.arch}_test0_{key}")
+    out_p = Path(args.out_json) if args.out_json else (Path(args.weights).with_suffix(".test0_eval.json"))
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+    print(f"Saved Test 0 eval report -> {out_p}", flush=True)
 
 
 def cmd_eval(args):
@@ -956,7 +1081,7 @@ def cmd_eval(args):
 
 def main():
     ap = argparse.ArgumentParser(description="1-Hour Bake-Off: Click-to-Trace (#1) vs DenseFlux+16D Emb (#2)")
-    ap.add_argument("--mode", choices=["build-cache", "oracle", "overfit", "train", "eval"], required=True)
+    ap.add_argument("--mode", choices=["build-cache", "oracle", "overfit", "train", "eval", "eval-test0"], required=True)
     ap.add_argument("--arch", choices=["click2trace", "denseflux"], default="click2trace")
     ap.add_argument("--backbone", default="convnext_base.fb_in1k")
     ap.add_argument("--data-root", default="/home/adamp/rogii_data")
@@ -964,13 +1089,17 @@ def main():
     ap.add_argument("--mode-manifest", default="/home/adamp/rogii_runs/b01_b10_tiff_modes.json")
     ap.add_argument("--b11-windows-json", default=DEFAULT_B11_WINDOWS_JSON)
     ap.add_argument("--cache-dir", default="/mnt/e/rogii_cache/bakeoff_v2_ft")
-    ap.add_argument("--out-dir", default="/home/adamp/rogii_runs/bakeoff")
+    ap.add_argument("--out-dir", default="/mnt/e/rogii_cache/bakeoff_runs")
+    ap.add_argument("--init-weights", default="")
     ap.add_argument("--weights", default="")
     ap.add_argument("--out-json", default="")
+    ap.add_argument("--eval-raw-only", action="store_true")
     ap.add_argument("--pool-size", type=int, default=2400)
     ap.add_argument("--rebuild-pool", action="store_true")
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--max-minutes", type=float, default=50.0)
+    ap.add_argument("--stop-at-hhmm", default="")
+    ap.add_argument("--min-free-gb", type=float, default=15.0)
     ap.add_argument("--overfit-steps", type=int, default=280)
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--lr-enc", type=float, default=5.0e-5)
@@ -995,6 +1124,8 @@ def main():
         cmd_train(args)
     elif args.mode == "eval":
         cmd_eval(args)
+    elif args.mode == "eval-test0":
+        cmd_eval_test0(args)
 
 
 if __name__ == "__main__":
