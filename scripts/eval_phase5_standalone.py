@@ -284,8 +284,9 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
                     cp.unlink(missing_ok=True)
         if rgb is None:
             rgb = _read_rgb_crop(img_p, win.y_ctx0, win.y_ctx1, width)
+        rel_u8 = np.rint(rel_x_values(width) * 255.0).astype(np.uint8)
         if maps is None:
-            maps = compute_frozen_v2_maps(v2_model, rgb, device=device)
+            maps = compute_frozen_v2_maps(v2_model, rgb, rel_u8, device)
             if cache_dir is not None:
                 cp = cache_dir / f"{key}.npz"
                 tmp = cp.with_suffix(".tmp.npz")
@@ -308,6 +309,7 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
                 "height": int(win.height),
                 "width": width,
                 "rgb": rgb,
+                "rel_u8": rel_u8,
                 "maps": maps,
                 "gt_local": gt_local,
                 "zone_local": zone_local,
@@ -323,31 +325,34 @@ def run_eval(args: argparse.Namespace) -> dict[str, Any]:
         torch.cuda.empty_cache()
     gc.collect()
 
+    from scripts.train_phase5_query_inst import _bucket_hw
+
     ckpt_paths = list(args.checkpoints)
     results: list[dict[str, Any]] = []
     for ckpt_p in ckpt_paths:
         model, meta = load_checkpoint_model(ckpt_p, device=device, weights_key=args.weights_key)
         rows: list[dict[str, Any]] = []
         p_obj_vals: list[float] = []
-        with torch.no_grad():
+        with torch.inference_mode():
             for item in prepared:
-                x_np = build_phase5_input(item["rgb"], item["maps"], rel_x_values(item["width"]))
-                x_t = torch.from_numpy(x_np).unsqueeze(0).to(device=device, dtype=torch.float32)
+                x_np = build_phase5_input(item["rgb"], item["rel_u8"], item["maps"])
+                bh, bw = _bucket_hw(item["height"], item["width"])
+                x_pad = np.zeros((1, x_np.shape[0], bh, bw), dtype=np.float32)
+                x_pad[0, :, : item["height"], : item["width"]] = x_np
+                x_t = torch.from_numpy(x_pad).to(device=device, dtype=torch.float32)
                 if use_bf16:
-                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    with torch.autocast("cuda", dtype=torch.bfloat16):
                         out = model(x_t)
                 else:
                     out = model(x_t)
-                obj_logits = out["obj_logits"][0].float().cpu().numpy()
-                mask_logits = out["mask_logits"][0].float().cpu().numpy()
-                obj_probs = 1.0 / (1.0 + np.exp(-np.clip(obj_logits, -30.0, 30.0)))
+                obj_probs = torch.sigmoid(out["objectness_logits"])[0].float().cpu().numpy()
                 p_obj_vals.extend(obj_probs.tolist())
 
-                sel_masks, _sel_scores = select_query_masks(
-                    mask_logits,
-                    obj_logits,
+                sel_masks = select_query_masks(
+                    out,
                     obj_thr=float(args.obj_thr),
-                    out_hw=(item["height"], item["width"]),
+                    mask_thr=float(args.mask_thr),
+                    crop_hw=(item["height"], item["width"]),
                 )
                 pred_curves = decode_masks_to_curves(
                     sel_masks,
