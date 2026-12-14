@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
 import json
 import os
 import pickle
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -418,6 +420,167 @@ def _torch_predictor(model: Any, device: Any):
     return make_torch_predictor(model, device)
 
 
+def _sha256_file(path: str | Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _git_commit_short() -> str:
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _atomic_pickle_dump(path: Path, obj: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    try:
+        with open(tmp, "wb") as f:
+            pickle.dump(obj, f, protocol=pickle.HIGHEST_PROTOCOL)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+_REQUIRED_B11_CACHE_KEYS = frozenset(
+    {"wid", "img_w", "curves", "zone", "q_tracks", "graph", "cand_edges", "c10_tracks", "ens_tracks"}
+)
+
+
+def _build_cache_meta(args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "schema_version": 2,
+        "git_commit": _git_commit_short(),
+        "phase5_weights_sha256": _sha256_file(args.phase5_weights),
+        "v1_weights_sha256": _sha256_file(args.v1_weights),
+        "v2_weights_sha256": _sha256_file(args.v2_weights),
+        "window_h": int(args.window_h),
+        "tta_vflip": bool(args.tta_vflip),
+        "min_query_len": float(args.min_query_len),
+    }
+
+
+def _meta_compatible(cached_meta: dict[str, Any], expected_meta: dict[str, Any]) -> tuple[bool, str]:
+    for key in (
+        "phase5_weights_sha256",
+        "v1_weights_sha256",
+        "v2_weights_sha256",
+        "window_h",
+        "tta_vflip",
+        "min_query_len",
+    ):
+        if cached_meta.get(key) != expected_meta.get(key):
+            return False, f"{key}: cached={cached_meta.get(key)!r} != expected={expected_meta.get(key)!r}"
+    return True, "ok"
+
+
+def _load_valid_b11_cache(
+    path: Path,
+    wid: str,
+    expected_meta: dict[str, Any],
+    *,
+    allow_legacy: bool = True,
+) -> tuple[dict[str, Any] | None, str]:
+    if not path.is_file():
+        return None, "missing"
+    try:
+        with open(path, "rb") as f:
+            obj = pickle.load(f)
+    except Exception as exc:
+        return None, f"corrupt:{exc!r}"
+    if not isinstance(obj, dict):
+        return None, f"invalid_type:{type(obj).__name__}"
+    if not _REQUIRED_B11_CACHE_KEYS.issubset(obj.keys()):
+        return None, f"missing_keys:{sorted(_REQUIRED_B11_CACHE_KEYS - set(obj.keys()))}"
+    if str(obj.get("wid")) != str(wid):
+        return None, f"wid_mismatch:{obj.get('wid')}!={wid}"
+    meta = obj.get("meta")
+    if meta is None:
+        if not allow_legacy:
+            return None, "legacy_disallowed"
+        return obj, "legacy_ok"
+    if not isinstance(meta, dict):
+        return None, "invalid_meta"
+    ok, reason = _meta_compatible(meta, expected_meta)
+    if not ok:
+        return None, f"meta_mismatch:{reason}"
+    return obj, "ok"
+
+
+def _compare_well_determinism(cached: dict[str, Any], fresh: dict[str, Any], *, atol: float = 1e-4) -> dict[str, Any]:
+    """Compare cached b11 payload against a fresh `_build_well` result."""
+    diffs: list[str] = []
+    if int(cached["img_w"]) != int(fresh["img_w"]):
+        diffs.append(f"img_w {cached['img_w']} != {fresh['img_w']}")
+    for k in ("q_tracks", "cand_edges", "c10_tracks", "ens_tracks"):
+        if len(cached[k]) != len(fresh[k]):
+            diffs.append(f"len({k}) {len(cached[k])} != {len(fresh[k])}")
+    max_q_obj_diff = 0.0
+    if len(cached["q_tracks"]) == len(fresh["q_tracks"]):
+        for i, (tc, tf) in enumerate(zip(cached["q_tracks"], fresh["q_tracks"])):
+            oc = float(tc.get("query_p_obj", 0.0)) if isinstance(tc, dict) else 0.0
+            of = float(tf.get("query_p_obj", 0.0)) if isinstance(tf, dict) else 0.0
+            max_q_obj_diff = max(max_q_obj_diff, abs(oc - of))
+            if abs(oc - of) > atol:
+                diffs.append(f"q_tracks[{i}].query_p_obj {oc} != {of}")
+                break
+    if "X_edge" in cached and "X_edge" in fresh:
+        xc = np.asarray(cached["X_edge"], dtype=np.float32)
+        xf = np.asarray(fresh["X_edge"], dtype=np.float32)
+        if xc.shape != xf.shape:
+            diffs.append(f"X_edge.shape {xc.shape} != {xf.shape}")
+        elif xc.size and not np.allclose(xc, xf, atol=atol, rtol=1e-4, equal_nan=True):
+            diffs.append(f"X_edge max_abs_diff={float(np.nanmax(np.abs(xc - xf))):.6g}")
+    return {
+        "wid": str(cached["wid"]),
+        "ok": len(diffs) == 0,
+        "max_q_obj_diff": max_q_obj_diff,
+        "diffs": diffs,
+    }
+
+
+def _load_excluded_b11_wells(path_str: str) -> set[str]:
+    if not path_str:
+        return set()
+    p = Path(path_str)
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if isinstance(data, dict) and "held_out_b11_wells" in data:
+        return {str(w) for w in data["held_out_b11_wells"]}
+    if isinstance(data, list):
+        return {str(w) for w in data}
+    raise ValueError(f"Unsupported exclude-b11-wells JSON format in {p}")
+
+
 def run_real(args: argparse.Namespace) -> dict[str, Any]:
     import torch
 
@@ -457,11 +620,21 @@ def run_real(args: argparse.Namespace) -> dict[str, Any]:
     b12_img = p4b.find("train_images_b12", data_root)
     df11 = pd.read_csv(b11_csv, dtype={"id": str})
     df12 = pd.read_csv(b12_csv, dtype={"id": str})
+    excluded_b11 = _load_excluded_b11_wells(str(args.exclude_b11_wells_json))
+    if excluded_b11:
+        before_n = len(df11)
+        df11 = df11[~df11["id"].isin(excluded_b11)].reset_index(drop=True)
+        print(
+            f"  [b11 split] excluded {before_n - len(df11)} held-out standalone eval wells "
+            f"-> {len(df11)} ranker training wells",
+            flush=True,
+        )
     if int(args.b11_limit) > 0:
         df11 = df11.head(int(args.b11_limit)).reset_index(drop=True)
     _, fresh200, dev280, _holdout135 = split_b12_cohorts(df12, seed=SEED)
     if int(args.b12_limit) > 0:
         dev280 = dev280.head(int(args.b12_limit)).reset_index(drop=True)
+    cache_meta = _build_cache_meta(args)
 
     def _build_well(wid: str, img_dir: str) -> dict[str, Any]:
         from PIL import Image
@@ -494,17 +667,112 @@ def run_real(args: argparse.Namespace) -> dict[str, Any]:
             "q_tracks": q_tracks,
         }
 
-    # 1) b11 edge linker OOF. One well at a time, compact disk cache: images +
-    #    5 maps for 160 wells would need ~80 GB RAM if kept in memory.
+    # 1) b11 edge linker OOF. One well at a time, atomic resumable disk cache:
+    #    images + 5 maps for 160 wells would need ~80 GB RAM if kept in memory.
     edge_X, edge_y, edge_g = [], [], []
-    cache_dir = out_p / "b11_cache"
+    cache_dir = Path(args.b11_cache_dir) if args.b11_cache_dir else (out_p / "b11_cache")
     cache_dir.mkdir(parents=True, exist_ok=True)
+
+    # Optional determinism spot-check on N already-cached wells before resuming.
+    det_n = int(args.verify_determinism_n)
+    if det_n > 0:
+        cached_candidates = []
+        for r in df11.itertuples(index=False):
+            wid = str(r.id)
+            p = cache_dir / f"{wid}.pkl"
+            if p.is_file():
+                cached_candidates.append((p.stat().st_size, wid, r))
+        cached_candidates.sort(key=lambda t: t[0])
+        det_rows = []
+        for _sz, wid, r in cached_candidates[:det_n]:
+            cached_obj, status = _load_valid_b11_cache(
+                cache_dir / f"{wid}.pkl", wid, cache_meta, allow_legacy=bool(args.allow_legacy_cache)
+            )
+            if cached_obj is None:
+                raise RuntimeError(f"Determinism check: cached {wid}.pkl invalid ({status})")
+            rec = _build_well(wid, b11_img)
+            fresh_payload = {
+                "wid": wid,
+                "img_w": int(rec["image"].shape[1]),
+                "q_tracks": rec["q_tracks"],
+                "cand_edges": rec["ext"]["cand_edges"],
+                "c10_tracks": rec["ext"]["c10_tracks"],
+                "ens_tracks": rec["ext"]["ens_tracks"],
+                "X_edge": rec["ext"]["X_edge"],
+            }
+            cmp_res = _compare_well_determinism(cached_obj, fresh_payload)
+            det_rows.append(cmp_res)
+            print(f"  [determinism check] {wid}: ok={cmp_res['ok']} max_q_obj_diff={cmp_res['max_q_obj_diff']:.6g} diffs={cmp_res['diffs']}", flush=True)
+            del rec, fresh_payload, cached_obj
+            gc.collect()
+            if not cmp_res["ok"]:
+                raise RuntimeError(f"Determinism check FAILED for {wid}: {cmp_res['diffs']}")
+        if bool(args.verify_determinism_only):
+            rep = {"mode": "verify_determinism", "checked": det_rows, "all_ok": all(r["ok"] for r in det_rows)}
+            _atomic_write_text(out_p / "phase5_determinism_report.json", json.dumps(rep, indent=2) + "\n")
+            return rep
+
+    n_reused = 0
+    n_backfilled = 0
+    n_computed = 0
     for r in df11.itertuples(index=False):
         wid = str(r.id)
+        pkl_path = cache_dir / f"{wid}.pkl"
+        cached, status = _load_valid_b11_cache(
+            pkl_path, wid, cache_meta, allow_legacy=bool(args.allow_legacy_cache)
+        )
+        if cached is not None and "X_edge" in cached:
+            x_edge = np.asarray(cached["X_edge"], dtype=np.float32)
+            y_edge = (
+                np.asarray(cached["y_edge"], dtype=np.float32)
+                if "y_edge" in cached
+                else np.asarray(label_candidate_edges_gt(cached["graph"], cached["cand_edges"], r.curves), dtype=np.float32)
+            )
+            edge_X.append(x_edge)
+            edge_y.append(y_edge)
+            edge_g.append(np.full(len(y_edge), wid, dtype=object))
+            n_reused += 1
+            print(f"  [b11 resume:{status}] {wid} query_tracks={len(cached['q_tracks'])}", flush=True)
+            del cached
+            continue
+
+        if cached is not None and "X_edge" not in cached:
+            # Legacy overnight cache entry: keep exact saved q_tracks/graph/cand_edges/c10/ens
+            # and backfill only X_edge (v1+v2 maps + enumerate_candidate_edges) without re-running Phase 5.
+            from PIL import Image
+
+            img_p = os.path.join(b11_img, f"{wid}.tif")
+            with Image.open(img_p) as im:
+                image = np.asarray(im.convert("RGB"), dtype=np.uint8)
+            maps = _load_and_unlink_5maps(
+                p4b.predict_well_5maps(img_p, net1, net2, device, int(args.tile_batch), args.tmp_dir)
+            )
+            cand_edges_check, x_edge = p4b.enumerate_candidate_edges(
+                cached["graph"], image=image, prob_u8=maps["ens_mix"], valley_u8=maps["valley_u8"]
+            )
+            if len(cand_edges_check) != len(cached["cand_edges"]):
+                raise RuntimeError(
+                    f"Legacy cache backfill mismatch for {wid}: len(cand_edges) "
+                    f"{len(cand_edges_check)} != {len(cached['cand_edges'])}"
+                )
+            y_edge = np.asarray(label_candidate_edges_gt(cached["graph"], cached["cand_edges"], r.curves), dtype=np.float32)
+            cached["X_edge"] = x_edge
+            cached["y_edge"] = y_edge
+            cached["meta"] = dict(cache_meta)
+            _atomic_pickle_dump(pkl_path, cached)
+            edge_X.append(x_edge)
+            edge_y.append(y_edge)
+            edge_g.append(np.full(len(y_edge), wid, dtype=object))
+            n_backfilled += 1
+            print(f"  [b11 backfill_x_edge] {wid} query_tracks={len(cached['q_tracks'])}", flush=True)
+            del image, maps, cand_edges_check, cached
+            gc.collect()
+            continue
+
         rec = _build_well(wid, b11_img)
-        y_edge = label_candidate_edges_gt(rec["ext"]["graph"], rec["ext"]["cand_edges"], r.curves)
+        y_edge = np.asarray(label_candidate_edges_gt(rec["ext"]["graph"], rec["ext"]["cand_edges"], r.curves), dtype=np.float32)
         edge_X.append(rec["ext"]["X_edge"])
-        edge_y.append(np.asarray(y_edge, dtype=np.float32))
+        edge_y.append(y_edge)
         edge_g.append(np.full(len(y_edge), wid, dtype=object))
         payload = {
             "wid": wid,
@@ -514,14 +782,18 @@ def run_real(args: argparse.Namespace) -> dict[str, Any]:
             "q_tracks": rec["q_tracks"],
             "graph": rec["ext"]["graph"],
             "cand_edges": rec["ext"]["cand_edges"],
+            "X_edge": rec["ext"]["X_edge"],
+            "y_edge": y_edge,
             "c10_tracks": rec["ext"]["c10_tracks"],
             "ens_tracks": rec["ext"]["ens_tracks"],
+            "meta": dict(cache_meta),
         }
-        with open(cache_dir / f"{wid}.pkl", "wb") as f:
-            pickle.dump(payload, f)
+        _atomic_pickle_dump(pkl_path, payload)
+        n_computed += 1
         print(f"  [b11 extract] {wid} query_tracks={len(rec['q_tracks'])}", flush=True)
         del rec, payload
         gc.collect()
+    print(f"  [b11 cache summary] reused={n_reused} backfilled_x_edge={n_backfilled} computed={n_computed}", flush=True)
 
     linker = p4b.EdgeLinkerGBDT(seed=SEED)
     oof_ep = linker.fit_oof(
@@ -563,11 +835,31 @@ def run_real(args: argparse.Namespace) -> dict[str, Any]:
     cfg = tuple(nested["cfg"])
     print(f"  [fusion] nested cfg={cfg} proxy={nested['proxy']:.4f}", flush=True)
 
-    # 3) dev280 evaluation: predict per well and free the records immediately.
+    # 3) dev280 evaluation: predict per well with atomic per-well cache/resume.
     fus_pred: dict[str, str] = {}
     bas_pred: dict[str, str] = {}
+    dev_cache_dir = Path(args.dev280_cache_dir) if args.dev280_cache_dir else (out_p / "dev280_cache")
+    dev_cache_dir.mkdir(parents=True, exist_ok=True)
+    dev_meta = dict(cache_meta, tau_edge=float(args.tau_edge), cfg=list(cfg), n_b11=len(df11))
     for r in dev280.itertuples(index=False):
         wid = str(r.id)
+        dp = dev_cache_dir / f"{wid}.pkl"
+        if dp.is_file():
+            try:
+                with open(dp, "rb") as f:
+                    d_obj = pickle.load(f)
+                if (
+                    isinstance(d_obj, dict)
+                    and d_obj.get("wid") == wid
+                    and d_obj.get("meta") == dev_meta
+                    and "fus" in d_obj
+                    and "bas" in d_obj
+                ):
+                    fus_pred[wid] = str(d_obj["fus"])
+                    bas_pred[wid] = str(d_obj["bas"])
+                    continue
+            except Exception:
+                pass
         rec = _build_well(wid, b12_img)
         ep = linker.predict_proba(rec["ext"]["X_edge"])
         tr_k2 = p4b.solve_dag_mcf_tracks(
@@ -580,8 +872,11 @@ def run_real(args: argparse.Namespace) -> dict[str, Any]:
         for w in records:
             for c in w.get("cands", []):
                 c.pop("tree", None)
-        fus_pred.update(predict_pack_with_ranker(fusion, records, cfg, [wid]))
-        bas_pred.update(predict_pack_with_ranker(base, records, cfg, [wid]))
+        f_one = predict_pack_with_ranker(fusion, records, cfg, [wid])
+        b_one = predict_pack_with_ranker(base, records, cfg, [wid])
+        fus_pred.update(f_one)
+        bas_pred.update(b_one)
+        _atomic_pickle_dump(dp, {"wid": wid, "fus": f_one[wid], "bas": b_one[wid], "meta": dev_meta})
         rec["maps"].clear()
         del rec, records, tracks, tr_k2
         gc.collect()
@@ -605,21 +900,22 @@ def run_real(args: argparse.Namespace) -> dict[str, Any]:
         "elapsed_min": round((time.time() - t0) / 60.0, 2),
     }
     pkl_p = out_p / "phase5_fusion_rankers.pkl"
-    with open(pkl_p, "wb") as f:
-        pickle.dump(
-            {
-                "fusion": fusion,
-                "baseline": base,
-                "linker": linker,
-                "cfg": cfg,
-                "tau_edge": float(args.tau_edge),
-                "fusion_feature_names": FUSION_FEATURE_NAMES,
-                "gate": rep["gate_p_gt_0_95"],
-            },
-            f,
-        )
+    _atomic_pickle_dump(
+        pkl_p,
+        {
+            "fusion": fusion,
+            "baseline": base,
+            "linker": linker,
+            "cfg": cfg,
+            "tau_edge": float(args.tau_edge),
+            "fusion_feature_names": FUSION_FEATURE_NAMES,
+            "gate": rep["gate_p_gt_0_95"],
+            "meta": cache_meta,
+        },
+    )
     rep["models_pkl"] = str(pkl_p)
-    (out_p / "phase5_fusion_report.json").write_text(json.dumps(rep, indent=2, default=float) + "\n", encoding="utf-8")
+    rep["cache_meta"] = cache_meta
+    _atomic_write_text(out_p / "phase5_fusion_report.json", json.dumps(rep, indent=2, default=float) + "\n")
     print(json.dumps({k: rep[k] for k in ("baseline_pq", "fusion_pq", "paired_bootstrap", "gate_p_gt_0_95")}, indent=2), flush=True)
     return rep
 
@@ -632,6 +928,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--v1-weights", default="")
     ap.add_argument("--v2-weights", default="")
     ap.add_argument("--tmp-dir", default="/tmp/_phase5_fusion_prob")
+    ap.add_argument("--b11-cache-dir", default="", help="Override b11_cache directory (e.g. /mnt/e/rogii_cache/p5_run1/b11_cache)")
+    ap.add_argument("--dev280-cache-dir", default="", help="Override dev280_cache directory (e.g. /mnt/e/rogii_cache/p5_run1/dev280_cache)")
+    ap.add_argument("--exclude-b11-wells-json", default="", help="JSON manifest of held-out b11 wells to exclude from ranker training")
+    ap.add_argument("--allow-legacy-cache", action=argparse.BooleanOptionalAction, default=True, help="Allow resuming pre-patch b11 .pkl files without meta/X_edge")
+    ap.add_argument("--verify-determinism-n", type=int, default=0, help="Recompute N cached b11 wells to verify determinism before resuming")
+    ap.add_argument("--verify-determinism-only", action="store_true", help="Exit after verifying determinism on N cached b11 wells")
     ap.add_argument("--window-h", type=int, default=1600)
     ap.add_argument("--tta-vflip", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--tile-batch", type=int, default=3)

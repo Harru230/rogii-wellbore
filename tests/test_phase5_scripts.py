@@ -129,3 +129,89 @@ def test_selftrain_select_pseudo_windows_handles_none_separated_curves(tmp_path:
         max_entropy=0.50,
     )
     assert rep["n_kept"] == 1
+
+
+def test_standalone_eval_decision_rules_and_mock(tmp_path: Path) -> None:
+    from scripts.eval_phase5_standalone import DEFAULT_MANIFEST, run_mock, standalone_decision
+
+    assert standalone_decision(0.73) == "CONTINUE"
+    assert standalone_decision(0.85) == "CONTINUE"
+    assert standalone_decision(0.7299) == "AUX_STREAM_ONLY"
+    assert standalone_decision(0.65) == "AUX_STREAM_ONLY"
+    assert standalone_decision(0.6499) == "CONSIDER_STOP"
+
+    manifest = json.loads(DEFAULT_MANIFEST.read_text(encoding="utf-8"))
+    assert 40 <= manifest["n_windows"] <= 100
+    assert len(manifest["windows"]) == manifest["n_windows"]
+    assert len(set(manifest["held_out_b11_wells"])) == manifest["n_wells"]
+
+    out_p = tmp_path / "mock_eval.json"
+    rep = run_mock(out_p)
+    assert out_p.is_file()
+    assert rep["checkpoints"][0]["summary"]["spurious_per_window"] == 1.0
+    assert rep["checkpoints"][1]["summary"]["spurious_per_window"] == 0.0
+    assert rep["checkpoints"][1]["summary"]["decision"] == "CONTINUE"
+
+
+def test_fusion_cache_atomic_meta_legacy_and_determinism(tmp_path: Path) -> None:
+    from scripts.train_phase5_fusion_ranker import (
+        _atomic_pickle_dump,
+        _compare_well_determinism,
+        _load_excluded_b11_wells,
+        _load_valid_b11_cache,
+    )
+
+    meta = {
+        "schema_version": 2,
+        "git_commit": "abc123",
+        "phase5_weights_sha256": "p5sha",
+        "v1_weights_sha256": "v1sha",
+        "v2_weights_sha256": "v2sha",
+        "window_h": 1600,
+        "tta_vflip": False,
+        "min_query_len": 60.0,
+    }
+    base_payload = {
+        "wid": "w001",
+        "img_w": 1200,
+        "curves": "[]",
+        "zone": "[]",
+        "q_tracks": [{"query_p_obj": 0.91}],
+        "graph": {},
+        "cand_edges": [(0, 1)],
+        "c10_tracks": [],
+        "ens_tracks": [],
+        "X_edge": np.ones((1, 4), dtype=np.float32),
+        "meta": dict(meta),
+    }
+    p = tmp_path / "w001.pkl"
+    _atomic_pickle_dump(p, base_payload)
+    obj, status = _load_valid_b11_cache(p, "w001", meta)
+    assert obj is not None and status == "ok"
+
+    # Mismatched weight hash must invalidate cache
+    bad_meta = dict(meta, phase5_weights_sha256="other")
+    obj2, status2 = _load_valid_b11_cache(p, "w001", bad_meta)
+    assert obj2 is None and status2.startswith("meta_mismatch:")
+
+    # Legacy cache without meta is accepted only when allow_legacy=True
+    legacy = {k: v for k, v in base_payload.items() if k not in ("meta", "X_edge")}
+    lp = tmp_path / "w002.pkl"
+    legacy["wid"] = "w002"
+    _atomic_pickle_dump(lp, legacy)
+    lobj, lstatus = _load_valid_b11_cache(lp, "w002", meta, allow_legacy=True)
+    assert lobj is not None and lstatus == "legacy_ok"
+    lobj_no, lstatus_no = _load_valid_b11_cache(lp, "w002", meta, allow_legacy=False)
+    assert lobj_no is None and lstatus_no == "legacy_disallowed"
+
+    # Determinism comparison
+    cmp_ok = _compare_well_determinism(base_payload, dict(base_payload))
+    assert cmp_ok["ok"] is True
+    changed = dict(base_payload, q_tracks=[{"query_p_obj": 0.50}])
+    cmp_bad = _compare_well_determinism(base_payload, changed)
+    assert cmp_bad["ok"] is False and cmp_bad["diffs"]
+
+    # Exclude manifest loader
+    ex_p = tmp_path / "ex.json"
+    ex_p.write_text(json.dumps({"held_out_b11_wells": ["a", "b"]}), encoding="utf-8")
+    assert _load_excluded_b11_wells(str(ex_p)) == {"a", "b"}

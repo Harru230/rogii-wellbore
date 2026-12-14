@@ -11,6 +11,9 @@
 #   PHASE5_EPOCHS=5             PHASE5_WINDOWS=2400      PHASE5_GRAD_ACCUM=4
 #                               (fixed warm pool: one cold pass + 5 warm epochs ~= 10-13 h on A6000)
 #   PHASE5_V2_CACHE_GB=120      uint8 train-mode v2/rgb LRU cache budget (0 disables)
+#   PHASE5_CACHE_ROOT=/mnt/e/rogii_cache/p5_run1  external cache dir (b11_cache, dev280_cache, tmp_prob)
+#   PHASE5_EXCLUDE_B11_JSON=configs/b11_standalone_eval_windows.json
+#   PHASE5_VERIFY_DETERMINISM_N=0  recompute N cached b11 wells to check determinism
 #   PHASE5_EMA_DECAY=0.995      EMA decay for Run 1 train steps
 #   PHASE5_FULL_TRAIN=1         set 0 for the gates only (smoke + overfit)
 #   PHASE5_FUSION=1             set 0 to skip the four-stream fusion-ranker
@@ -27,7 +30,18 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
 STAMP="$(date +%Y%m%d_%H%M%S)"
 OUT="${OUT:-$HOME/rogii_autopilot_runs/$STAMP}"
-mkdir -p "$OUT/logs" "$OUT/phase5" "$OUT/tmp_prob"
+if [ -z "${PHASE5_CACHE_ROOT:-}" ]; then
+  if [ -d "/mnt/e" ]; then
+    PHASE5_CACHE_ROOT="/mnt/e/rogii_cache/$(basename "$OUT")"
+  else
+    PHASE5_CACHE_ROOT="$OUT"
+  fi
+fi
+PHASE5_B11_CACHE_DIR="${PHASE5_B11_CACHE_DIR:-$PHASE5_CACHE_ROOT/b11_cache}"
+PHASE5_DEV280_CACHE_DIR="${PHASE5_DEV280_CACHE_DIR:-$PHASE5_CACHE_ROOT/dev280_cache}"
+PHASE5_TMP_DIR="${PHASE5_TMP_DIR:-$PHASE5_CACHE_ROOT/tmp_prob}"
+PHASE5_EXCLUDE_B11_JSON="${PHASE5_EXCLUDE_B11_JSON:-$REPO/configs/b11_standalone_eval_windows.json}"
+mkdir -p "$OUT/logs" "$OUT/phase5" "$PHASE5_B11_CACHE_DIR" "$PHASE5_DEV280_CACHE_DIR" "$PHASE5_TMP_DIR"
 SUMMARY="$OUT/SUMMARY_FOR_AGENT.txt"
 LOG="$OUT/autopilot.log"
 exec > >(tee -a "$LOG") 2>&1
@@ -287,13 +301,19 @@ except Exception:
   cp -f "$OUT/phase5/train/phase5_run_report.json" "$OUT/" 2>/dev/null || true
 fi
 
-if [ "$STATUS_TRAIN" = "ok" ] && [ "${PHASE5_FUSION:-1}" = "1" ]; then
+if [ -f "$P5_CKPT" ] && [[ "$STATUS_TRAIN" != failed* ]] && [ "${PHASE5_FUSION:-1}" = "1" ]; then
   say "7b/8 four-stream fusion ranker (b11 OOF, dev280 paired bootstrap)"
+  FUSION_EXTRA=()
+  [ -f "$PHASE5_EXCLUDE_B11_JSON" ] && FUSION_EXTRA+=(--exclude-b11-wells-json "$PHASE5_EXCLUDE_B11_JSON")
+  [ "${PHASE5_VERIFY_DETERMINISM_N:-0}" -gt 0 ] && FUSION_EXTRA+=(--verify-determinism-n "$PHASE5_VERIFY_DETERMINISM_N")
   set +e
   "$PY" -u scripts/train_phase5_fusion_ranker.py \
     --data-root "$DATA" --out-dir "$OUT/phase5/fusion" \
+    --b11-cache-dir "$PHASE5_B11_CACHE_DIR" \
+    --dev280-cache-dir "$PHASE5_DEV280_CACHE_DIR" \
     --phase5-weights "$P5_CKPT" --v1-weights "$W1" --v2-weights "$W2" \
-    --tmp-dir "$OUT/tmp_prob" --no-tta-vflip \
+    --tmp-dir "$PHASE5_TMP_DIR" --no-tta-vflip \
+    "${FUSION_EXTRA[@]}" \
     >> "$OUT/logs/phase5_fusion.log" 2>&1
   RC=$?
   set -e
@@ -307,7 +327,7 @@ if [ "$STATUS_TRAIN" = "ok" ] && [ "${PHASE5_FUSION:-1}" = "1" ]; then
   echo "fusion status: $STATUS_FUSION"
 fi
 
-if [ "$STATUS_TRAIN" = "ok" ] && [ "${PHASE5_PARITY:-1}" = "1" ]; then
+if [ -f "$P5_CKPT" ] && [[ "$STATUS_TRAIN" != failed* ]] && [ "${PHASE5_PARITY:-1}" = "1" ]; then
   say "7c/8 eval==sub parity audit (50 wells)"
   set +e
   "$PY" -u scripts/audit_phase5_eval_sub_parity.py \
@@ -340,7 +360,7 @@ if [ "$STATUS_TRAIN" = "ok" ] && [ "${PHASE5_SELFTRAIN:-0}" = "1" ]; then
   echo "selftrain status: $STATUS_SELFTRAIN"
 fi
 
-if [ "$STATUS_TRAIN" = "ok" ] && [ "${PHASE5_SUBMIT:-1}" = "1" ]; then
+if [ -f "$P5_CKPT" ] && [[ "$STATUS_TRAIN" != failed* ]] && [ "${PHASE5_SUBMIT:-1}" = "1" ]; then
   if [ -f "$DATA/sample_submission.csv" ] || find "$DATA" -maxdepth 3 -name sample_submission.csv -print -quit 2>/dev/null | grep -q .; then
     say "7d/8 submission (durable JSONL + zip every 25 wells)"
     SUB_PKL=()
@@ -349,7 +369,7 @@ if [ "$STATUS_TRAIN" = "ok" ] && [ "${PHASE5_SUBMIT:-1}" = "1" ]; then
     "$PY" -u scripts/kaggle_sub_phase5.py \
       --data-root "$DATA" --phase5-weights "$P5_CKPT" \
       --v1-weights "$W1" --v2-weights "$W2" "${SUB_PKL[@]}" \
-      --tmp-dir "$OUT/tmp_prob" --no-tta-vflip \
+      --tmp-dir "$PHASE5_TMP_DIR" --no-tta-vflip \
       --out-zip "$OUT/submission.csv.zip" --checkpoint-jsonl "$OUT/partial_submission.jsonl" \
       --backup-dir "$OUT/backups" --backup-every 25 \
       >> "$OUT/logs/phase5_sub.log" 2>&1

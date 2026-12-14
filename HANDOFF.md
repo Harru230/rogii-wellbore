@@ -374,3 +374,29 @@ Navazuje na `d07d260`; nemění loss ani gate, jen dekódování a datovou cestu
 - **Data:** `_read_rgb_crop` čte jen řádky `[y0,y1)` přes `tifffile`+`zarr` (BSD-3/MIT) s Pillow fallbackem; `_warm_window` plní jen uint8 cache (žádný 7ch vstup ani targety); train nikdy nezapisuje neomezenou float16 `.npz` cache; `V2DiskCache` při hitu obnoví mtime (LRU) a při přepisu odečte starou velikost; `build_window_index` invaliduje podle batch listu + digestu well IDs.
 - **GPU:** `cudnn.benchmark=True` zůstává (měřených `0.831 s/warm`), `set_per_process_memory_fraction(0.90)` jen jako WSL headroom (peak 10.8/46 GB).
 - **Testy:** CPU `214 passed, 13 skipped` (dva timing testy blikají při paralelní zátěži, samostatně projdou), torch `9 passed`, `infer_well` fixture `pq > 0.95`.
+
+### 8.11 Vyřešení WSL2/WDDM OOM a noční Run 1 (`2026-12-13` -> `2026-12-14`)
+
+Při startu Run 1 na RTX A6000 (`48 GB VRAM`) pod WSL2/WDDM padaly kroky na zdánlivě nesmyslné `CUDA out of memory` už kolem `11.7–13.1 GiB` alokované VRAM (přestože na kartě bylo `28–31 GiB` volné VRAM; `17179869184.00 GiB` v chybové hlášce je pouze kosmetický `NVML_VALUE_NOT_AVAILABLE` / `2^64`).
+
+**Skutečná příčina (ověřeno živým benchmarkem):**
+- Pod WSL2 + Windows WDDM (`/dev/dxg`) spotřebuje každý `1.00 GiB` `cudaMalloc` VRAM také `1.00 GiB` **Windows Virtual Commit** (`RAM + pagefile`).
+- Na PC bylo `AutomaticManagedPagefile=False` a `C:\pagefile.sys` pevně zastropovaný na `16 GB`, takže celkový Windows commit byl tvrdě omezen na `31.15 + 16.0 = 47.15 GB`. Po odečtení Windows + `vmmemWSL` zbývalo pro CUDA commit jen ~`12–14 GB`.
+
+**Co OOM definitivně vyřešilo (prostředí + kód v commitu `e52e9de`):**
+1. **Windows pagefile na `E:`:** přidán `E:\pagefile.sys` (`InitialSize=48 GB`, `MaximumSize=64 GB`), čímž Windows Virtual Commit vzrostl ze `47.15 GB` na **`83.15 GB`** (rozšiřitelný do `111.15 GB`) bez zabírání místa na `C:`.
+2. **WSL2 konfigurace (`C:\Users\adamp\.wslconfig`):** `memory=18GB`, `swap=8GB` (ponechává Windows hostiteli dostatek commit rezervy pro WDDM).
+3. **Kódové úpravy (`e52e9de`):**
+   - `scripts/train_phase5_query_inst.py`: vynechání `torch.cuda.set_per_process_memory_fraction(0.90)` na WSL2, offload zamraženého `v2_model` na CPU po zahřátí cache (s auto-reloadem při cache miss), bezpečné zachycení ojedinělého OOM na okně s počítadlem `oom_skips`, a `torch.cuda.empty_cache()` po vzácných širokých oknech `W > 3072`.
+   - `src/window_query_segmenter.py`: široká okna (`W > 2560`) v `compute_frozen_v2_maps` se dlaždicují po X i Y s OOM fallbackem.
+   - Ověřeno na A6000 až po nejširší okno v celém datasetu `(1728, 7040)` (`W=7030`, `peak_alloc=34.61 GB`, `0` OOM).
+
+**Výsledek nočního Run 1 (`8aabf15` + `e52e9de`, `pool=8000 × 4 epochy`, `grad_accum=4`, `8000` AdamW kroků):**
+- **Gates:** `oracle_decode_pq = 0.9894 (> 0.95)`, `overfit gate = 0.9171 (> 0.90)`.
+- **Trénink (`7/8`):** doběhl na **100 % za `205.94 min` (`3 h 26 min`)** s **`oom_skips_total = 0`**:
+  - Epoch 1: `mean_loss = 3.5532` (`56.49 min`), Epoch 2: `2.8767` (`49.62 min`), Epoch 3: `2.6800` (`49.18 min`), Epoch 4: `2.5817` (`49.36 min`).
+  - Finální EMA váhy: `~/rogii_runs/p5_run1/phase5/train/phase5_query_inst_ema.pt`.
+- **Další postup (viz `DECISION_RULES.md`):**
+  1. Nejprve standalone eval (`scripts/eval_phase5_standalone.py`) na pevné sadě **80 `b11` oken** (`configs/b11_standalone_eval_windows.json`, 20 vyčleněných vrtů mimo ranker) pro `epoch_1.pt` a `phase5_query_inst_ema.pt`.
+  2. Cache (`b11_cache`, `v2_train_cache`, `dev280_cache`, `tmp_prob`) přesunuty na `E:` (`/mnt/e/rogii_cache/p5_run1`) mimo `C:`. Fúze (`7b/8`) má atomický resume (`.tmp` + `os.replace`), ukládá `git_commit` + SHA-256 vah do každého `.pkl` a podporuje kontrolu determinismu (`--verify-determinism-n 3`).
+  3. Autopilot nikdy nepíše `DONE`, pokud libovolný krok skončil chybou; bezpečné vypnutí PC zajišťuje `scripts/wait_and_shutdown.sh` (`while pgrep ...; do sleep 60; done; shutdown`).
