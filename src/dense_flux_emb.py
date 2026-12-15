@@ -355,6 +355,7 @@ def dense_flux_emb_loss(
     w_flux: float = 1.5,
     w_emb: float = 2.0,
     w_mult2: float = 0.5,
+    w_hn: float = 3.0,
 ) -> tuple[Any, dict[str, float]]:
     """Multi-task fp32 loss: Hard-Neg FG + DeepFlux + Neighbor-Weighted 16-D Push/Pull + Mult2."""
     import torch
@@ -379,7 +380,7 @@ def dense_flux_emb_loss(
 
     # 1. FG loss inside zone + mild outside-zone zero suppression
     z_sum = z.sum().clamp_min(1.0)
-    fg_w = 1.0 + 4.0 * fg_gt + 3.0 * hn
+    fg_w = 1.0 + 4.0 * fg_gt + float(w_hn) * hn
     fg_bce_in = (F.binary_cross_entropy_with_logits(fg_logit, fg_gt, reduction="none") * fg_w * z).sum() / z_sum
     out_z = (1.0 - z)
     fg_bce_out = (
