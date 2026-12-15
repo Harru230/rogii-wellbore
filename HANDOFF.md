@@ -449,3 +449,15 @@ Při startu Run 1 na RTX A6000 (`48 GB VRAM`) pod WSL2/WDDM padaly kroky na zdá
   - Vítěz bake-offu (příp. ensemble `#1 + #2` do `WindowRanker2Round`) dostane plný trénink na A6000.
 - **Kaggle `2×T4` (`30 h` volné, vlastní RAM/CPU):** paralelně bezpečná kotva **`Phase 4b+` (`ARM_2`) + Coincident Twin Classifier + Expected-PQ selection**, a v závěru 50 % `1000`-well test inference.
 - **RTX A4000 (`16 GB`, TCC/WDDM):** lehká pomocná `b11` evaluace / cache / shard test inference (hlídat 32 GB fyzickou RAM v PC).
+
+### 8.13 Noční autonomní běh: Krok 0 (`wise50`) + Bake-Off `#1 vs #2` + Škálování `DenseFlux + 16D` (`2026-12-14 -> 2026-12-15`)
+- **Detailní report:** `MORNING_REPORT_20261215.md`.
+- **Krok 0 (`v2` 1-bit/palette FT + WiSE-FT 50/50):** vybrán `/mnt/e/rogii_cache/v2_bilevel_ft/convnext_tiny_v2_wise_ft_50.pt` (`sha256: 31a407c9f0d5...`) — `Test 0` 4-mode mean `ReebPQ = 0.7760` (`+0.0054` nad `frozen_v2`), `1-bit rec@45 +1.54 % / rec@60 +2.13 %`, `P ReebPQ +0.0231`, `RGBA/RGB` recall regrese `<= -0.20 %`.
+- **Bake-Off `#1 vs #2` (`2 400` pool, 40 min na A6000, `b11_eval80`):**
+  - `#1 Click-to-Trace`: `oracle 0.9867`, `overfit 0.9157`, `b11 0.6012` (`0.6180` tuned, `15` výher).
+  - **`#2 DenseFlux + 16D` (VÍTĚZ):** `oracle 0.9200` (7/8 bezkolizních `0.998`), `overfit 0.8726` (7/8 `0.9630`), **`b11 0.6961` (`0.7000` tuned, `57` výher, `+0.0948` nad `#1`, `1-bit 0.6950`, `15.7 GB` VRAM, `0.51 s/win`)**; Oracle synergie `#1+#2 = 0.7179`.
+- **Noční škálování `#2 DenseFlux + 16D` (`9 000` stratifikovaných oken na `E:`, `23 509` průchodů / `5 877` kroků, `0 OOM`, konec `05:20`):**
+  - Checkpoint: `/mnt/e/rogii_cache/overnight_winner/denseflux_final.pt` (`sha256: fbe9e06dc8ea...`).
+  - **`b11_eval80` standalone (BEZ rankeru / TTA):** `0.7282` (`raw`, `med=0.8075`, `RGBA=0.9985`, `gt 1-2=0.7939`, `gt 3-5=0.7844`) / **`0.7311`** při `hi=0.55, lo=0.32` (`spur=1.57`, `miss=1.09`) — **splňuje `DECISION_RULES.md >= 0.73` GOLD práh!**
+  - **`b12-dev280` 4-mode `Test 0` (`n=142`, standalone BEZ rankeru):** **`mean_pq = 0.7629` (`raw`) / `0.7610` (`ema`), `median_pq = 0.9306`, `miss/w = 0.59`, `spur/w = 2.04`**, módy `RGBA=0.8394`, `RGB=0.7867`, `P=0.6584` (`+0.1281` vs P5 Run 1), **`1-bit=0.7822` (`+0.1683` vs P5 Run 1)**.
+- **Disky & vypnutí:** `E: 66 GB` volno, `C: 24 GB` volno, `0` běžících Python procesů, `ROGII_SoftShutdown_0600` + `ROGII_HardShutdown_0615` `Ready`.
