@@ -1,24 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Automated overnight chain:
-#   1. Wait cleanly for running dev280 fusion PID to complete.
-#   2. Validate [b12-dev280-nested] report + models + 50-well parity.
-#      If fusion failed -> write FAILED and abort (NEVER write DONE!).
-#   3. If best stage beats P4B_5 (0.7960, P > 0.95) -> stage clean local Kaggle 2xT4 bundle on E:.
-#   4. Expand wise50 pool (+6,000 targeted mode='P' & gt>=6 b01..b10 windows) and
-#      warm-start train DenseFlux v2 into /mnt/e/rogii_cache/denseflux_v2/ until 05:45 CET soft stop,
-#      followed by b11_eval80 + 4-mode Test 0 comparison.
-#   5. Build unified MORNING_REPORT_20261216.md and write DONE ONLY on 100% success.
+# Unified rock-solid overnight chain:
+#   Step 0: Finish dev280 fusion (resumes atomically from 160/160 b11 + 7/280 dev280 cache).
+#   Step 1: Validate [b12-dev280-nested] report + models + 50-well parity -> stage local Kaggle 2xT4 bundle.
+#           If fusion fails -> write FAILED and abort (NEVER write DONE!).
+#   Step 2: Expand wise50 pool (+6,000 targeted mode='P' & gt>=6 b01..b10 windows) and warm-start
+#           DenseFlux v2 into /mnt/e/rogii_cache/denseflux_v2/ until 05:45 CET soft stop + evals.
+#   Step 3: Build unified MORNING_REPORT_20261216.md and write DONE ONLY on 100% success.
 
-FUSION_PID="${1:-}"
 REPO_DIR="$HOME/rogii"
 PY="$REPO_DIR/.venv/bin/python"
+FUSION_DIR="/mnt/e/rogii_cache/df_fusion_v1"
 V2_DIR="/mnt/e/rogii_cache/denseflux_v2"
 STATUS_FILE="$V2_DIR/CHAIN_STATUS.txt"
 CHAIN_LOG="$V2_DIR/chain.log"
 
-mkdir -p "$V2_DIR"
+mkdir -p "$V2_DIR" "$FUSION_DIR"
 exec > >(tee -a "$CHAIN_LOG") 2>&1
 
 on_err() {
@@ -32,21 +30,21 @@ on_err() {
 trap on_err ERR
 
 cd "$REPO_DIR"
-echo "RUNNING started $(date '+%Y-%m-%d %H:%M:%S') waiting_pid=${FUSION_PID:-none}" > "$STATUS_FILE"
-echo "=== [CHAIN] Started $(date '+%Y-%m-%d %H:%M:%S') | waiting for fusion PID=${FUSION_PID:-none} ==="
+rm -rf /dev/shm/_df_fusion_ipc
+echo "RUNNING started $(date '+%Y-%m-%d %H:%M:%S')" > "$STATUS_FILE"
+echo "=== [CHAIN] Started $(date '+%Y-%m-%d %H:%M:%S') ==="
 
-if [[ -n "$FUSION_PID" ]]; then
-    while kill -0 "$FUSION_PID" 2>/dev/null; do
-        sleep 20
-    done
-    echo "=== [CHAIN] Fusion PID $FUSION_PID exited at $(date '+%Y-%m-%d %H:%M:%S') ==="
-fi
+# Step 0: Run / resume full 160 b11 + 280 dev280 fusion pipeline
+echo "=== [CHAIN] Step 0/3: DenseFlux + P4B_5 (wise50) fusion (160 b11 + 280 dev280) ==="
+"$PY" -u scripts/train_denseflux_fusion_ranker.py \
+    --b11-limit 160 \
+    --b12-limit 0 \
+    --tile-batch 6 \
+    --decode-workers 2 2>&1 | tee -a "$FUSION_DIR/full_run.log"
 
 # Step 1: Validate fusion & stage local Kaggle bundle on E: (aborts chain if fusion failed!)
 echo "=== [CHAIN] Step 1/3: Post-fusion validation & Kaggle staging ==="
 "$PY" -u scripts/stage_and_report_overnight.py --phase post-fusion
-
-# Always write preliminary report immediately after fusion succeeds so even if v2 is interrupted, dev280 is summarized
 "$PY" -u scripts/stage_and_report_overnight.py --phase morning-report
 
 # Step 2: Targeted DenseFlux v2 pool expansion + warm-start training until 05:45 CET soft stop + evals

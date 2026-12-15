@@ -454,6 +454,7 @@ def _run_producer_consumer_extraction(
     lock = threading.Lock()
     errors: list[BaseException] = []
     done_cnt = [0]
+    active_cnt = [0]
     t0 = time.time()
 
     pool = mp.get_context("spawn").Pool(processes=max(1, int(n_cpu)), maxtasksperchild=4)
@@ -461,6 +462,18 @@ def _run_producer_consumer_extraction(
         for idx, (wid, img_p, gt_c, gt_z, out_pkl, is_b11) in enumerate(rows_lpt, 1):
             if errors:
                 break
+            with Image.open(img_p) as _im_peek:
+                _pw, _ph = _im_peek.size
+            is_giant = (_pw * _ph) >= 120_000_000
+            if is_giant:
+                # Drain all inflight workers before a giant well so peak WSL2 RAM stays strictly bounded
+                while not errors:
+                    with lock:
+                        if active_cnt[0] == 0:
+                            break
+                    time.sleep(0.25)
+                gc.collect()
+
             sem.acquire()
             # Guard /dev/shm so giant wells never fill tmpfs
             while not errors:
@@ -478,13 +491,17 @@ def _run_producer_consumer_extraction(
                     img = np.asarray(im.convert("RGB"), dtype=np.uint8)
                 maps = predict_well_5maps_in_memory(img, net1, net2, device, batch_sz=tile_batch)
                 packs = run_denseflux_gpu_only(img, maps, df_net, device)
-                maps_arr = np.stack([maps[nm] for nm in p4b.MAP_NAMES], axis=0)
-                maps_path = str(ipc_dir / f"{wid}_maps.npy")
+                del img
                 df_path = str(ipc_dir / f"{wid}_df.pkl")
-                np.save(maps_path, maps_arr)
                 with open(df_path, "wb") as f:
                     pickle.dump(packs, f, protocol=pickle.HIGHEST_PROTOCOL)
-                del img, maps, maps_arr, packs
+                del packs
+                maps_arr = np.stack([maps.pop(nm) for nm in p4b.MAP_NAMES], axis=0)
+                maps.clear()
+                maps_path = str(ipc_dir / f"{wid}_maps.npy")
+                np.save(maps_path, maps_arr)
+                del maps_arr
+                gc.collect()
                 dt_gpu = time.time() - tg0
             except BaseException as exc:
                 sem.release()
@@ -492,8 +509,12 @@ def _run_producer_consumer_extraction(
                     errors.append(exc)
                 break
 
+            with lock:
+                active_cnt[0] += 1
+
             def _on_done(res, _dt_gpu=dt_gpu):
                 with lock:
+                    active_cnt[0] -= 1
                     done_cnt[0] += 1
                     c_done = done_cnt[0]
                 sem.release()
@@ -515,6 +536,7 @@ def _run_producer_consumer_extraction(
 
             def _on_err(exc):
                 with lock:
+                    active_cnt[0] -= 1
                     errors.append(exc)
                 sem.release()
 
@@ -524,6 +546,13 @@ def _run_producer_consumer_extraction(
                 callback=_on_done,
                 error_callback=_on_err,
             )
+            if is_giant:
+                # Finish giant well before starting next well so 2 giant wells never coexist in RAM
+                while not errors:
+                    with lock:
+                        if active_cnt[0] == 0:
+                            break
+                    time.sleep(0.25)
 
         pool.close()
         pool.join()
