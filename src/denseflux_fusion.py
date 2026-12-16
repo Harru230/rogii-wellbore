@@ -43,9 +43,16 @@ DF_MAIN_TAG = "df_main"
 DF_ALT_TAG = "df_alt"
 DF_TWIN_TAG = "df_twin"
 
+DF2_MAIN_TAG = "df2_main"
+DF2_ALT_TAG = "df2_alt"
+DF2_TWIN_TAG = "df2_twin"
+
 SOURCE_TAG_TO_CODE.setdefault(DF_MAIN_TAG, 5.0)
 SOURCE_TAG_TO_CODE.setdefault(DF_ALT_TAG, 6.0)
 SOURCE_TAG_TO_CODE.setdefault(DF_TWIN_TAG, 7.0)
+SOURCE_TAG_TO_CODE.setdefault(DF2_MAIN_TAG, 8.0)
+SOURCE_TAG_TO_CODE.setdefault(DF2_ALT_TAG, 9.0)
+SOURCE_TAG_TO_CODE.setdefault(DF2_TWIN_TAG, 10.0)
 
 DF_FUSION_FEATURE_NAMES: tuple[str, ...] = (
     "df_fg_mean",
@@ -236,6 +243,106 @@ def _generate_mult2_twins(
     return kept
 
 
+def _generate_mult2_twins_crowded(
+    parts_list: Sequence[list[np.ndarray]],
+    sampled: Sequence[np.ndarray],
+    trees: Sequence[cKDTree | None],
+    m2_prob: np.ndarray,
+    *,
+    stride: int = 2,
+    max_twins: int = 12,
+) -> list[tuple[list[np.ndarray], float]]:
+    """Aggressive `mult2` Twin Cloner specifically for crowded windows (`>= 5` decoded main curves)."""
+    if not parts_list:
+        return []
+    h2, w2 = m2_prob.shape
+    raw_twins: list[tuple[float, list[np.ndarray], np.ndarray, bool]] = []
+
+    for i, (parts, pts) in enumerate(zip(parts_list, sampled)):
+        if len(pts) < 10:
+            continue
+        ys = np.clip(np.rint(pts[:, 1] / float(stride)).astype(np.int32), 0, h2 - 1)
+        xs = np.clip(np.rint(pts[:, 0] / float(stride)).astype(np.int32), 0, w2 - 1)
+        m2_vals = m2_prob[ys, xs]
+
+        hi_full = m2_vals >= 0.28
+        frac_full = float(hi_full.mean())
+        if frac_full >= 0.18:
+            hi_pts = pts[hi_full]
+            n_cov = 0
+            for j, tr in enumerate(trees):
+                if j == i or tr is None:
+                    continue
+                d, _ = tr.query(hi_pts, distance_upper_bound=4.0)
+                if float(np.isfinite(d).mean()) >= 0.82:
+                    n_cov += 1
+            if n_cov == 0:
+                raw_twins.append((float(m2_vals.mean()) * frac_full + 0.15, list(parts), pts, False))
+                if float((m2_vals >= 0.55).mean()) >= 0.35:
+                    raw_twins.append((float(m2_vals.mean()) * frac_full + 0.05, list(parts), pts, True))
+            elif n_cov == 1 and float((m2_vals >= 0.55).mean()) >= 0.35:
+                raw_twins.append((float(m2_vals.mean()) * frac_full + 0.08, list(parts), pts, False))
+
+        hi_stem = (m2_vals >= 0.34).astype(np.uint8)
+        if hi_stem.sum() >= 12:
+            k_close = 7
+            if len(hi_stem) >= k_close:
+                ker = np.ones(k_close, dtype=np.uint8)
+                hi_stem = (np.convolve(hi_stem, ker, mode="same") > 0).astype(np.uint8)
+                hi_stem = (np.convolve(hi_stem, ker, mode="same") >= (k_close // 2 + 1)).astype(np.uint8)
+            runs = []
+            st = None
+            for idx_p, v in enumerate(hi_stem):
+                if v and st is None:
+                    st = idx_p
+                elif (not v) and st is not None:
+                    runs.append((st, idx_p))
+                    st = None
+            if st is not None:
+                runs.append((st, len(hi_stem)))
+            stem_parts = []
+            for r0, r1 in runs:
+                seg = pts[r0:r1]
+                if len(seg) >= 4 and float(np.hypot(*np.diff(seg, axis=0).T).sum()) >= 50.0:
+                    stem_parts.append(seg)
+            tot_arc = _parts_arc(stem_parts)
+            if tot_arc >= 75.0 and frac_full < 0.78:
+                hi_pts = np.vstack(stem_parts)
+                covered = False
+                for j, tr in enumerate(trees):
+                    if j == i or tr is None:
+                        continue
+                    d, _ = tr.query(hi_pts, distance_upper_bound=4.0)
+                    if float(np.isfinite(d).mean()) >= 0.82:
+                        covered = True
+                        break
+                if not covered:
+                    raw_twins.append((float(m2_vals[m2_vals >= 0.34].mean()) * (tot_arc / 1600.0), stem_parts, hi_pts, False))
+
+    raw_twins.sort(key=lambda t: -t[0])
+    kept: list[tuple[list[np.ndarray], float]] = []
+    kept_pts: list[np.ndarray] = []
+    kept_trees: list[cKDTree] = []
+    for score, parts, pts, allow_dup in raw_twins:
+        if len(pts) < 4:
+            continue
+        tr = cKDTree(pts)
+        if not allow_dup:
+            dup = False
+            for kp, kt in zip(kept_pts, kept_trees):
+                if _bidir_overlap(pts, tr, kp, kt, tau=2.5) >= 0.85:
+                    dup = True
+                    break
+            if dup:
+                continue
+        kept.append((parts, score))
+        kept_pts.append(pts)
+        kept_trees.append(tr)
+        if len(kept) >= max_twins:
+            break
+    return kept
+
+
 def extract_denseflux_window_pool(
     fg_prob: np.ndarray,
     flux_xy: np.ndarray,
@@ -247,10 +354,19 @@ def extract_denseflux_window_pool(
     dedup_iou: float = 0.85,
     enable_multi_thr: bool = True,
     enable_twins: bool = True,
+    bridge_mode: bool = False,
+    extra_bridge_view: bool = False,
+    crowded_twins: bool = False,
+    tag_prefix: str = "df",
 ) -> list[dict[str, Any]]:
     """Decode one DenseFlux window into deduplicated `(parts, source_tag, df_meta)` candidates."""
+    main_tag = f"{tag_prefix}_main"
+    alt_tag = f"{tag_prefix}_alt"
+    twin_tag = f"{tag_prefix}_twin"
+
     c_main = decode_flux_emb_window(
-        fg_prob, flux_xy, emb_16, v2_c10_full, stride=stride, hi_thr=0.55, lo_thr=0.32, emb_link_thr=0.42
+        fg_prob, flux_xy, emb_16, v2_c10_full, stride=stride, hi_thr=0.55, lo_thr=0.32, emb_link_thr=0.42,
+        bridge_mode=bridge_mode,
     )
     main_parts = curve_list_to_parts(c_main)
     main_sampled = [_sample_parts_dense(ps, step=3.0) for ps in main_parts]
@@ -260,9 +376,13 @@ def extract_denseflux_window_pool(
     alt_entries: list[tuple[list[np.ndarray], np.ndarray, cKDTree]] = []
 
     if enable_multi_thr:
-        for hi_t, lo_t, emb_t in ((0.44, 0.24, 0.36),):
+        alt_cfgs: list[tuple[float, float, float, float, bool]] = [(0.44, 0.24, 0.36, 0.55, bridge_mode)]
+        if extra_bridge_view:
+            alt_cfgs.append((0.52, 0.30, 0.32, 0.48, True))
+        for hi_t, lo_t, emb_t, cos_sp, b_m in alt_cfgs:
             c_alt = decode_flux_emb_window(
-                fg_prob, flux_xy, emb_16, v2_c10_full, stride=stride, hi_thr=hi_t, lo_thr=lo_t, emb_link_thr=emb_t
+                fg_prob, flux_xy, emb_16, v2_c10_full, stride=stride, hi_thr=hi_t, lo_thr=lo_t, emb_link_thr=emb_t,
+                cos_split_thr=cos_sp, bridge_mode=b_m,
             )
             for ps in curve_list_to_parts(c_alt):
                 pts = _sample_parts_dense(ps, step=3.0)
@@ -291,17 +411,23 @@ def extract_denseflux_window_pool(
     out: list[dict[str, Any]] = []
     for ps, ag in zip(main_parts, agree_cnt):
         meta = _curve_neural_meta(ps, fg_prob, m2_prob, stride=stride, views_agree=ag, is_twin=0.0)
-        out.append({"parts": ps, "source_tag": DF_MAIN_TAG, "df_meta": meta})
+        out.append({"parts": ps, "source_tag": main_tag, "df_meta": meta})
 
     for ps, _pts, _tr in alt_entries:
         meta = _curve_neural_meta(ps, fg_prob, m2_prob, stride=stride, views_agree=1.0, is_twin=0.0)
-        out.append({"parts": ps, "source_tag": DF_ALT_TAG, "df_meta": meta})
+        out.append({"parts": ps, "source_tag": alt_tag, "df_meta": meta})
 
     if enable_twins and main_parts:
-        twins = _generate_mult2_twins(main_parts, main_sampled, main_trees, m2_prob, stride=stride)
+        if crowded_twins and len(main_parts) >= 5:
+            all_p = list(main_parts) + [e[0] for e in alt_entries]
+            all_s = list(main_sampled) + [e[1] for e in alt_entries]
+            all_t = list(main_trees) + [e[2] for e in alt_entries]
+            twins = _generate_mult2_twins_crowded(all_p, all_s, all_t, m2_prob, stride=stride)
+        else:
+            twins = _generate_mult2_twins(main_parts, main_sampled, main_trees, m2_prob, stride=stride)
         for ps, _sc in twins:
             meta = _curve_neural_meta(ps, fg_prob, m2_prob, stride=stride, views_agree=0.0, is_twin=1.0)
-            out.append({"parts": ps, "source_tag": DF_TWIN_TAG, "df_meta": meta})
+            out.append({"parts": ps, "source_tag": twin_tag, "df_meta": meta})
 
     return out
 
@@ -397,6 +523,10 @@ def decode_denseflux_packs_to_tracks(
     min_track_len: float = 55.0,
     enable_multi_thr: bool = True,
     enable_twins: bool = True,
+    bridge_mode: bool = False,
+    extra_bridge_view: bool = False,
+    crowded_twins: bool = False,
+    tag_prefix: str = "df",
 ) -> list[dict[str, Any]]:
     """Pure-CPU worker decode of quantized DenseFlux window packs into ranker tracks."""
     if not packs:
@@ -413,6 +543,10 @@ def decode_denseflux_packs_to_tracks(
             fg, fl, em, m2, c10_f,
             enable_multi_thr=enable_multi_thr,
             enable_twins=enable_twins,
+            bridge_mode=bridge_mode,
+            extra_bridge_view=extra_bridge_view,
+            crowded_twins=crowded_twins,
+            tag_prefix=tag_prefix,
         )
         y_lo = float(y_score0 - y_ctx0)
         y_hi = float(y_score1 - y_ctx0)

@@ -265,12 +265,15 @@ def build_dense_flux_emb_net(
     class DenseFluxEmbNet(nn.Module):
         def __init__(self):
             super().__init__()
-            self.encoder = timm.create_model(
-                backbone, pretrained=pretrained, features_only=True, in_chans=3
-            )
+            enc_kw: dict[str, Any] = dict(pretrained=pretrained, features_only=True, in_chans=3)
+            if "swin" in str(backbone).lower():
+                enc_kw["dynamic_img_size"] = True
+            self.encoder = timm.create_model(backbone, **enc_kw)
             if grad_checkpointing and hasattr(self.encoder, "set_grad_checkpointing"):
                 self.encoder.set_grad_checkpointing(True)
             enc_ch = self.encoder.feature_info.channels()[-4:]
+            self._enc_ch = tuple(int(c) for c in enc_ch)
+            self._nhwc_enc = bool(getattr(self.encoder, "output_fmt", "NCHW") == "NHWC" or "swin" in str(backbone).lower())
 
             # Full-res 8-ch stem emitting stride=2 AND stride=4 fine curve features
             self.aux_s1 = ConvGNAct(8, 32, 3, 1)
@@ -301,7 +304,13 @@ def build_dense_flux_emb_net(
             rgb = x8[:, :3]
             mean = rgb.new_tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
             std = rgb.new_tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
-            c4, c8, c16, c32 = self.encoder((rgb - mean) / std)[-4:]
+            feats = list(self.encoder((rgb - mean) / std)[-4:])
+            if self._nhwc_enc:
+                feats = [
+                    (f.permute(0, 3, 1, 2).contiguous() if (f.ndim == 4 and f.shape[-1] == ch and f.shape[1] != ch) else f)
+                    for f, ch in zip(feats, self._enc_ch)
+                ]
+            c4, c8, c16, c32 = feats
 
             s1 = self.aux_s1(x8)
             s2 = self.aux_s2(s1)
@@ -506,6 +515,7 @@ def decode_flux_emb_window(
     wrap_emb_thr: float = 0.55,
     max_gap_px: float = 1200.0,
     min_len: float = MIN_LEN,
+    bridge_mode: bool = False,
 ) -> list[list[Any]]:
     """Decode `stride=2` `(fg_prob, flux_xy, emb_16)` into full-resolution curves (`ABSORB=0`)."""
     from scripts.train_a100_convnext_v2 import _build_overlap_dag, _extract_runs, hysteresis_mask
@@ -645,26 +655,35 @@ def decode_flux_emb_window(
 
             cos_end = float(np.dot(ci["e_bot"], cj["e_top"]))
             cos_mean = float(np.dot(ci["e_mean"], cj["e_mean"]))
-            emb_sim = 0.55 * cos_end + 0.45 * cos_mean
+            emb_sim = (0.45 * cos_end + 0.55 * cos_mean) if bridge_mode else (0.55 * cos_end + 0.45 * cos_mean)
 
             # Case A: Normal vertical / crossing / dashed bridge
-            if dx_raw <= 80.0 / stride + 0.55 * dy_pos + 16.0:
-                req_sim = float(emb_link_thr) if dy_pos <= 200.0 else max(float(emb_link_thr), 0.62)
+            dx_lim = (110.0 / stride + 0.75 * dy_pos + 24.0) if bridge_mode else (80.0 / stride + 0.55 * dy_pos + 16.0)
+            if dx_raw <= dx_lim:
+                if bridge_mode:
+                    req_sim = float(emb_link_thr) if dy_pos <= 320.0 else max(float(emb_link_thr), 0.54)
+                else:
+                    req_sim = float(emb_link_thr) if dy_pos <= 200.0 else max(float(emb_link_thr), 0.62)
                 if emb_sim < req_sim:
                     continue
                 dy_ext = min(dy_pos, 10.0)
                 pred_x = ci["x1"] + ci["vx_bot"] * dy_ext
                 dx_pred = min(dx_raw, abs(cj["x0"] - pred_x))
-                dy_pen = 0.004 * min(dy_pos, 200.0) + 0.001 * max(0.0, dy_pos - 200.0)
-                C[i, j] = 3.0 * (1.0 - emb_sim) + 0.012 * min(dx_pred, 80.0) + dy_pen
+                if bridge_mode:
+                    dy_pen = 0.0020 * min(dy_pos, 250.0) + 0.0005 * max(0.0, dy_pos - 250.0)
+                    C[i, j] = 2.6 * (1.0 - emb_sim) + 0.008 * min(dx_pred, 90.0) + dy_pen
+                else:
+                    dy_pen = 0.004 * min(dy_pos, 200.0) + 0.001 * max(0.0, dy_pos - 200.0)
+                    C[i, j] = 3.0 * (1.0 - emb_sim) + 0.012 * min(dx_pred, 80.0) + dy_pen
             # Case B: Horizontal wrap-around jump across track width
-            elif dy_pos <= 32.0 / stride and dx_raw >= 120.0 / stride:
-                if emb_sim < float(wrap_emb_thr):
+            elif dy_pos <= (48.0 / stride if bridge_mode else 32.0 / stride) and dx_raw >= 120.0 / stride:
+                w_thr = max(0.45, float(wrap_emb_thr) - 0.05) if bridge_mode else float(wrap_emb_thr)
+                if emb_sim < w_thr:
                     continue
                 C[i, j] = 2.8 * (1.0 - emb_sim) + 0.02 * dy_pos + 0.35
                 is_wrap_edge[i, j] = True
 
-    slack_thr = 2.2
+    slack_thr = 2.75 if bridge_mode else 2.2
     slack = np.full((n_c, n_c), INF, dtype=np.float64)
     np.fill_diagonal(slack, slack_thr)
     ri, ci_idx = linear_sum_assignment(np.hstack([C, slack]))
@@ -676,10 +695,78 @@ def decode_flux_emb_window(
             nxt_map[r_i] = (c_j, bool(is_wrap_edge[r_i, c_j]))
             prev_map[c_j] = r_i
 
+    # Pass 2 (bridge_mode only): stitch remaining disjoint fragments using whole-track 16D cosine similarity
+    if bridge_mode and n_c >= 2:
+        # Collect current stitched sequences
+        vis_p2 = set()
+        seqs: list[list[int]] = []
+        for pass_head in (True, False):
+            for st in range(n_c):
+                if st in vis_p2 or (pass_head and st in prev_map):
+                    continue
+                sq = []
+                cur = st
+                while cur is not None and cur not in vis_p2:
+                    vis_p2.add(cur)
+                    sq.append(cur)
+                    lk = nxt_map.get(cur)
+                    cur = lk[0] if lk is not None else None
+                if sq:
+                    seqs.append(sq)
+        if len(seqs) >= 2:
+            tr_info = []
+            for sq in seqs:
+                w_embs = []
+                for cid in sq:
+                    w_len = max(1.0, float(len(chains[cid]["pts"])))
+                    w_embs.append(chains[cid]["e_mean"] * w_len)
+                em_tr = np.sum(w_embs, axis=0)
+                em_tr /= max(1e-6, float(np.linalg.norm(em_tr)))
+                c_head = chains[sq[0]]
+                c_tail = chains[sq[-1]]
+                tr_info.append((sq, em_tr, c_head, c_tail))
+            nt = len(tr_info)
+            C2 = np.full((nt, nt), INF, dtype=np.float64)
+            wrap2 = np.zeros((nt, nt), dtype=bool)
+            req_p2 = max(0.62, float(emb_link_thr) + 0.20)
+            for a in range(nt):
+                sq_a, em_a, _ha, ta = tr_info[a]
+                for b in range(nt):
+                    if a == b:
+                        continue
+                    sq_b, em_b, hb, _tb = tr_info[b]
+                    dy = hb["y0"] - ta["y1"]
+                    if dy < -6.0 or dy > max_gap_s:
+                        continue
+                    dy_pos = max(0.0, dy)
+                    dx_raw = abs(hb["x0"] - ta["x1"])
+                    cos_tr = float(np.dot(em_a, em_b))
+                    cos_end = float(np.dot(ta["e_bot"], hb["e_top"]))
+                    sim2 = 0.65 * cos_tr + 0.35 * cos_end
+                    if sim2 < req_p2:
+                        continue
+                    if dx_raw <= 140.0 / stride + 0.85 * dy_pos + 32.0:
+                        C2[a, b] = 2.4 * (1.0 - sim2) + 0.0015 * dy_pos + 0.005 * min(dx_raw, 120.0)
+                    elif dy_pos <= 64.0 / stride and dx_raw >= 120.0 / stride and sim2 >= 0.68:
+                        C2[a, b] = 2.4 * (1.0 - sim2) + 0.015 * dy_pos + 0.30
+                        wrap2[a, b] = True
+            sl2_thr = 1.65
+            sl2 = np.full((nt, nt), INF, dtype=np.float64)
+            np.fill_diagonal(sl2, sl2_thr)
+            r2i, c2j = linear_sum_assignment(np.hstack([C2, sl2]))
+            for a, b in zip(r2i.tolist(), c2j.tolist()):
+                if b < nt and C2[a, b] < sl2_thr:
+                    tail_cid = tr_info[a][0][-1]
+                    head_cid = tr_info[b][0][0]
+                    if tail_cid not in nxt_map and head_cid not in prev_map:
+                        nxt_map[tail_cid] = (head_cid, bool(wrap2[a, b]))
+                        prev_map[head_cid] = tail_cid
+
     # Trace stitched tracks -> break into parts ONLY on long non-wrap gaps, keep direct segment on wraps & short bridges
     rh, rw_full = int(v2_c10_full.shape[0]), int(v2_c10_full.shape[1])
     visited_c = set()
     curves: list[list[Any]] = []
+    direct_gap_thr = 56.0 if bridge_mode else 40.0
 
     for pass_head in (True, False):
         for start in range(n_c):
@@ -704,9 +791,9 @@ def decode_flux_emb_window(
                 if nxt_id in visited_c:
                     break
                 dy_gap = (chains[nxt_id]["y0"] - chains[cur]["y1"]) * float(stride)
-                # Keep direct connecting segment across crossings (<=40px) AND wrap-around jumps (I1!);
-                # split with `None` only on long vertical dashed/occluded gaps (> 40px).
-                if (not is_wrap) and dy_gap > 40.0:
+                # Keep direct connecting segment across crossings AND wrap-around jumps (I1!);
+                # split with `None` only on long vertical dashed/occluded gaps.
+                if (not is_wrap) and dy_gap > direct_gap_thr:
                     parts.append(np.vstack(cur_buf))
                     cur_buf = []
                 cur = nxt_id
