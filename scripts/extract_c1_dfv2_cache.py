@@ -22,7 +22,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-# NOTE: Do NOT set expandable_segments:True under WSL2 WDDM (triggers PyTorch CUDACachingAllocator.cpp:582 on OOM retry).
 import cv2
 
 cv2.setNumThreads(1)
@@ -53,6 +52,7 @@ from scripts.train_phase5_fusion_ranker import (  # noqa: E402
 from src.dense_flux_emb import build_dense_flux_emb_net  # noqa: E402
 from src.denseflux_fusion import (  # noqa: E402
     decode_denseflux_packs_to_tracks,
+    predict_well_5maps_dual_v2_in_memory,
     predict_well_5maps_in_memory,
     run_denseflux_gpu_only,
 )
@@ -209,7 +209,7 @@ def _run_jobs(
                     done_cnt[0] += 1
                 continue
 
-            is_giant = (_pw * _ph) >= 120_000_000
+            is_giant = (_pw * _ph) >= 160_000_000
             if is_giant:
                 while not errors:
                     with lock:
@@ -220,7 +220,7 @@ def _run_jobs(
 
             sem.acquire()
             while not errors:
-                if shutil.disk_usage("/dev/shm").free / (1024.0 ** 3) >= 3.5:
+                if shutil.disk_usage("/dev/shm").free / (1024.0 ** 3) >= 3.0:
                     break
                 time.sleep(0.2)
             if errors:
@@ -249,8 +249,7 @@ def _run_jobs(
                     maps_path = str(ipc_dir / f"{wid}_maps.npy")
                     np.save(maps_path, arr_5)
                     del arr_5
-
-                if want_frz:
+                elif want_frz:
                     assert net2_frz is not None
                     fmaps = predict_well_5maps_in_memory(img, net1, net2_frz, device, batch_sz=tile_batch)
                     arr_f = np.stack([fmaps.pop(nm) for nm in p4b.MAP_NAMES], axis=0)
@@ -334,7 +333,10 @@ def _run_jobs(
 
 
 def main() -> None:
+    os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
     import torch
+    if torch.cuda.is_available():
+        torch.cuda.set_per_process_memory_fraction(0.55, 0)
 
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-root", default="/home/adamp/rogii_data")
@@ -398,59 +400,56 @@ def main() -> None:
         "v2_frozen_sha": _sha256_file(args.v2_frozen_weights),
     }
 
-    b11_jobs: list[tuple[str, str, Path | None, Path | None]] = []
+    b11_df2_jobs: list[tuple[str, str, Path | None, Path | None]] = []
+    b11_frz_jobs: list[tuple[str, str, Path | None, Path | None]] = []
     if args.mode in ("all", "b11"):
         for wid in b11_wids:
             img_p = os.path.join(b11_img, f"{wid}.tif")
             p_df2 = b11_df2_dir / f"{wid}.pkl"
-            need_df2 = not _load_valid(p_df2, wid, meta_df2["schema"], "df2_sha", meta_df2["df2_sha"])
-            p_frz = b11_frz_dir / f"{wid}.pkl"
-            need_frz = False
+            if not _load_valid(p_df2, wid, meta_df2["schema"], "df2_sha", meta_df2["df2_sha"]):
+                b11_df2_jobs.append((wid, img_p, p_df2, None))
             if args.also_b11_rgb_frozen:
                 with Image.open(img_p) as im:
                     if str(im.mode) == "RGB":
-                        need_frz = not _load_valid(p_frz, wid, meta_frz["schema"], "v2_frozen_sha", meta_frz["v2_frozen_sha"])
-            if need_df2 or need_frz:
-                b11_jobs.append((wid, img_p, p_df2 if need_df2 else None, p_frz if need_frz else None))
+                        p_frz = b11_frz_dir / f"{wid}.pkl"
+                        if not _load_valid(p_frz, wid, meta_frz["schema"], "v2_frozen_sha", meta_frz["v2_frozen_sha"]):
+                            b11_frz_jobs.append((wid, img_p, None, p_frz))
 
-    dev_jobs: list[tuple[str, str, Path | None, Path | None]] = []
+    dev_df2_jobs: list[tuple[str, str, Path | None, Path | None]] = []
+    dev_frz_jobs: list[tuple[str, str, Path | None, Path | None]] = []
     if args.mode in ("all", "dev280", "dev280-rgb-frozen"):
         for wid in dev_wids_v1:
             img_p = os.path.join(b12_img, f"{wid}.tif")
-            p_df2 = dev_df2_dir / f"{wid}.pkl"
-            need_df2 = (args.mode in ("all", "dev280")) and (
-                not _load_valid(p_df2, wid, meta_df2["schema"], "df2_sha", meta_df2["df2_sha"])
-            )
-            p_frz = dev_frz_dir / f"{wid}.pkl"
-            need_frz = False
+            if args.mode in ("all", "dev280"):
+                p_df2 = dev_df2_dir / f"{wid}.pkl"
+                if not _load_valid(p_df2, wid, meta_df2["schema"], "df2_sha", meta_df2["df2_sha"]):
+                    dev_df2_jobs.append((wid, img_p, p_df2, None))
             if args.mode == "dev280-rgb-frozen":
                 with Image.open(img_p) as im:
                     if str(im.mode) == "RGB":
-                        need_frz = not _load_valid(p_frz, wid, meta_frz["schema"], "v2_frozen_sha", meta_frz["v2_frozen_sha"])
-            if need_df2 or need_frz:
-                dev_jobs.append((wid, img_p, p_df2 if need_df2 else None, p_frz if need_frz else None))
+                        p_frz = dev_frz_dir / f"{wid}.pkl"
+                        if not _load_valid(p_frz, wid, meta_frz["schema"], "v2_frozen_sha", meta_frz["v2_frozen_sha"]):
+                            dev_frz_jobs.append((wid, img_p, None, p_frz))
 
     print(
-        f"Pending extraction: b11={len(b11_jobs)}/{len(b11_wids)} | dev280={len(dev_jobs)}/{len(dev_wids_v1)}",
+        f"Pending extraction: b11_df2={len(b11_df2_jobs)}/{len(b11_wids)} | b11_frz={len(b11_frz_jobs)} "
+        f"| dev280_df2={len(dev_df2_jobs)}/{len(dev_wids_v1)} | dev280_frz={len(dev_frz_jobs)}",
         flush=True,
     )
-    if not b11_jobs and not dev_jobs:
+    if not (b11_df2_jobs or b11_frz_jobs or dev_df2_jobs or dev_frz_jobs):
         print("All requested C1 caches are complete.", flush=True)
         return
 
     dev = args.device
-    need_any_wise = any(j[2] is not None for j in b11_jobs + dev_jobs)
-    need_any_frz = any(j[3] is not None for j in b11_jobs + dev_jobs)
-
     ck1 = torch.load(args.v1_weights, map_location="cpu", weights_only=False)
     net1 = p4b.build_resnet34d_unet(pretrained=False)
     net1.load_state_dict(ck1["model"] if isinstance(ck1, dict) and "model" in ck1 else ck1)
     net1 = net1.to(dev).eval()
     del ck1
 
-    net2_wise = None
-    df2_net = None
-    if need_any_wise:
+    t_all = time.time()
+    # Phase A: DenseFlux v2 extraction (ONLY net1 + net2_wise + df2_net resident -> <9 GB VRAM!)
+    if b11_df2_jobs or dev_df2_jobs:
         ck2 = torch.load(args.v2_wise_weights, map_location="cpu", weights_only=False)
         net2_wise = p4b.build_convnext_v2_unet(pretrained=False)
         net2_wise.load_state_dict(ck2["model"] if isinstance(ck2, dict) and "model" in ck2 else ck2)
@@ -462,29 +461,48 @@ def main() -> None:
         df2_net.load_state_dict(ckd.get("raw_model", ckd.get("model", ckd)), strict=True)
         df2_net = df2_net.to(dev).eval()
         del ckd
+        gc.collect()
 
-    net2_frz = None
-    if need_any_frz:
+        if b11_df2_jobs:
+            _run_jobs(
+                b11_df2_jobs, net1, net2_wise, None, df2_net, dev, meta_df2, meta_frz,
+                label="b11_df2", tile_batch=args.tile_batch, n_cpu=args.decode_workers, max_inflight=2,
+                min_free_gb=args.min_free_gb,
+            )
+        if dev_df2_jobs:
+            _run_jobs(
+                dev_df2_jobs, net1, net2_wise, None, df2_net, dev, meta_df2, meta_frz,
+                label="dev280_df2", tile_batch=args.tile_batch, n_cpu=args.decode_workers, max_inflight=2,
+                min_free_gb=args.min_free_gb,
+            )
+        del net2_wise, df2_net
+        torch.cuda.empty_cache()
+        gc.collect()
+
+    # Phase B: RGB frozen_v2 C4b extraction (ONLY net1 + net2_frz resident -> <5 GB VRAM!)
+    if b11_frz_jobs or dev_frz_jobs:
         ckf = torch.load(args.v2_frozen_weights, map_location="cpu", weights_only=False)
         net2_frz = p4b.build_convnext_v2_unet(pretrained=False)
         net2_frz.load_state_dict(ckf["model"] if isinstance(ckf, dict) and "model" in ckf else ckf)
         net2_frz = net2_frz.to(dev).eval()
         del ckf
-    gc.collect()
+        gc.collect()
 
-    t_all = time.time()
-    if b11_jobs:
-        _run_jobs(
-            b11_jobs, net1, net2_wise, net2_frz, df2_net, dev, meta_df2, meta_frz,
-            label="b11_c1", tile_batch=args.tile_batch, n_cpu=args.decode_workers, max_inflight=3,
-            min_free_gb=args.min_free_gb,
-        )
-    if dev_jobs:
-        _run_jobs(
-            dev_jobs, net1, net2_wise, net2_frz, df2_net, dev, meta_df2, meta_frz,
-            label="dev280_c1", tile_batch=args.tile_batch, n_cpu=args.decode_workers, max_inflight=3,
-            min_free_gb=args.min_free_gb,
-        )
+        if b11_frz_jobs:
+            _run_jobs(
+                b11_frz_jobs, net1, None, net2_frz, None, dev, meta_df2, meta_frz,
+                label="b11_frz", tile_batch=args.tile_batch, n_cpu=args.decode_workers, max_inflight=2,
+                min_free_gb=args.min_free_gb,
+            )
+        if dev_frz_jobs:
+            _run_jobs(
+                dev_frz_jobs, net1, None, net2_frz, None, dev, meta_df2, meta_frz,
+                label="dev280_frz", tile_batch=args.tile_batch, n_cpu=args.decode_workers, max_inflight=2,
+                min_free_gb=args.min_free_gb,
+            )
+        del net2_frz
+        torch.cuda.empty_cache()
+        gc.collect()
 
     print(f"=== C1 Extraction Complete in {(time.time() - t_all)/60.0:.1f} min ===", flush=True)
 

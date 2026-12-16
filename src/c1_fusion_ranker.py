@@ -290,20 +290,28 @@ def _predict_ensemble(models: Sequence[tuple[Any, Any]], X: np.ndarray, w_lgb: f
     return np.mean(preds, axis=0).astype(np.float32)
 
 
-def _build_r1_matrix_for_cands(cands: Sequence[dict[str, Any]], use_fusion_in_r1: bool) -> np.ndarray:
+def _build_r1_matrix_for_cands(
+    cands: Sequence[dict[str, Any]],
+    use_fusion_in_r1: bool,
+    n_extra_features: int = len(C1_FUSION_FEATURE_NAMES),
+) -> np.ndarray:
     if not cands:
-        n_f = len(R1_FEATURE_NAMES) + (len(C1_FUSION_FEATURE_NAMES) if use_fusion_in_r1 else 0)
+        n_f = len(R1_FEATURE_NAMES) + (int(n_extra_features) if use_fusion_in_r1 else 0)
         return np.zeros((0, n_f), dtype=np.float32)
     rows = []
-    n_ff = len(C1_FUSION_FEATURE_NAMES)
+    n_ff = int(n_extra_features)
     for c in cands:
         base = np.asarray(c["feat_r1"], dtype=np.float32).reshape(-1)
-        if use_fusion_in_r1:
+        if use_fusion_in_r1 and n_ff > 0:
             ff = c.get("fusion_features")
             if ff is None:
                 ff_arr = np.zeros(n_ff, dtype=np.float32)
             else:
-                ff_arr = np.asarray(ff, dtype=np.float32).reshape(-1)[:n_ff]
+                a = np.asarray(ff, dtype=np.float32).reshape(-1)
+                if len(a) >= n_ff:
+                    ff_arr = a[:n_ff]
+                else:
+                    ff_arr = np.pad(a, (0, n_ff - len(a)))
             rows.append(np.concatenate([base, ff_arr]))
         else:
             rows.append(base)
@@ -502,7 +510,7 @@ class C1WindowRanker2Round:
         if not all_cands:
             return np.zeros(0, dtype=np.float32), np.zeros(len(well_win_records), dtype=np.float32)
 
-        X1 = _build_r1_matrix_for_cands(all_cands, self.use_fusion_in_r1)
+        X1 = _build_r1_matrix_for_cands(all_cands, self.use_fusion_in_r1, len(self.extra_feature_names))
         y1 = np.asarray([c["y_r1"] for c in all_cands], dtype=np.float32)
         g1 = np.asarray([wr["well_id"] for wr in well_win_records for _ in wr["cands"]])
 
@@ -632,7 +640,7 @@ class C1WindowRanker2Round:
                 c["tree"] = cKDTree(c["pts_sampled"], balanced_tree=False, compact_nodes=False)
                 built_trees.append(c)
         try:
-            X1 = _build_r1_matrix_for_cands(cands, self.use_fusion_in_r1)
+            X1 = _build_r1_matrix_for_cands(cands, self.use_fusion_in_r1, len(self.extra_feature_names))
             r1 = _predict_ensemble(self.r1_models, X1, w_lgb=self.w_lgb)
             order = sorted(range(len(cands)), key=lambda i: (-float(r1[i]), i))
             cands_ord = [cands[i] for i in order]

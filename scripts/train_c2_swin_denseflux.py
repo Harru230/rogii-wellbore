@@ -309,7 +309,10 @@ def _eval_test0(model, v2_model, args: argparse.Namespace, tag: str, *, hi: floa
 
 
 def main() -> None:
+    os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)
     import torch
+    if torch.cuda.is_available():
+        torch.cuda.set_per_process_memory_fraction(0.65, 0)
 
     ap = argparse.ArgumentParser(description="C2 Swin-Base Diverse DenseFlux + 16D Trainer")
     ap.add_argument("--backbone", default="swin_base_patch4_window7_224.ms_in1k")

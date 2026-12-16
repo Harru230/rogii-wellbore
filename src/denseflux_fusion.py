@@ -960,3 +960,134 @@ def predict_well_5maps_in_memory(
         torch.backends.cudnn.benchmark = prev_bm
     assert probs is not None
     return {nm: probs[idx] for idx, nm in enumerate(p4b.MAP_NAMES)}
+
+
+def predict_well_5maps_dual_v2_in_memory(
+    img: np.ndarray,
+    m1: Any,
+    m2_a: Any,
+    m2_b: Any,
+    device: str,
+    batch_sz: int = 12,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """Single-pass GPU-fused strip accumulator sharing `m1` (resnet34d) & H2D tiles across two `v2` models."""
+    import torch
+    import scripts.kaggle_phase4b_b11_dev280 as p4b
+
+    H, W, _ = img.shape
+    gx_lut = np.rint(np.linspace(0.0, 255.0, max(2, W))).astype(np.uint8)
+    ys = list(range(0, H, p4b.CORE_H))
+    xs = list(range(0, W, p4b.CORE_W))
+    all_tiles = [(yi, y, xi, x) for yi, y in enumerate(ys) for xi, x in enumerate(xs)]
+    use_cuda = str(device).startswith("cuda") and torch.cuda.is_available()
+    n_maps = len(p4b.MAP_NAMES)
+
+    def _run_pass(cur_bs: int) -> tuple[np.ndarray, np.ndarray]:
+        band_h = min(H, (cur_bs + 1) * int(p4b.CORE_H) + 4 * int(p4b.OVERLAP))
+        acc_a = torch.zeros((n_maps, band_h, W), dtype=torch.float32, device=device)
+        acc_b = torch.zeros((n_maps, band_h, W), dtype=torch.float32, device=device)
+        w_acc = torch.zeros((band_h, W), dtype=torch.float32, device=device)
+        probs_a = np.zeros((n_maps, H, W), dtype=np.uint8)
+        probs_b = np.zeros((n_maps, H, W), dtype=np.uint8)
+        w_cache: dict[tuple[int, int, bool, bool, bool, bool], torch.Tensor] = {}
+        strip_y0 = 0
+
+        def _flush(y_ready: int) -> None:
+            nonlocal strip_y0
+            y_ready = min(H, max(strip_y0, int(y_ready)))
+            n_rows = y_ready - strip_y0
+            if n_rows <= 0:
+                return
+            w_sub = torch.clamp(w_acc[:n_rows], min=1e-6).unsqueeze(0)
+            la = torch.clamp(acc_a[:, :n_rows] / w_sub, -20.0, 20.0)
+            lb = torch.clamp(acc_b[:, :n_rows] / w_sub, -20.0, 20.0)
+            probs_a[:, strip_y0 : strip_y0 + n_rows] = torch.clamp(torch.round(torch.sigmoid(la) * 255.0), 0.0, 255.0).to(torch.uint8).cpu().numpy()
+            probs_b[:, strip_y0 : strip_y0 + n_rows] = torch.clamp(torch.round(torch.sigmoid(lb) * 255.0), 0.0, 255.0).to(torch.uint8).cpu().numpy()
+            tail = band_h - n_rows
+            if tail > 0:
+                acc_a[:, :tail] = acc_a[:, n_rows:].clone()
+                acc_b[:, :tail] = acc_b[:, n_rows:].clone()
+                w_acc[:tail] = w_acc[n_rows:].clone()
+            acc_a[:, tail:].zero_()
+            acc_b[:, tail:].zero_()
+            w_acc[tail:].zero_()
+            strip_y0 = y_ready
+
+        batch_np = np.empty((2 * cur_bs, p4b.CROP_H, p4b.CROP_W, 4), dtype=np.uint8)
+        with torch.inference_mode():
+            for b0 in range(0, len(all_tiles), cur_bs):
+                sel = all_tiles[b0 : b0 + cur_bs]
+                n_sel = len(sel)
+                batch_np.fill(255)
+                meta = []
+                for j, (yi, y, xi, x) in enumerate(sel):
+                    y0, x0 = max(0, y - p4b.OVERLAP), max(0, x - p4b.OVERLAP)
+                    y1, x1 = min(H, y + p4b.CORE_H + p4b.OVERLAP), min(W, x + p4b.CORE_W + p4b.OVERLAP)
+                    crop = img[y0:y1, x0:x1]
+                    hh, ww = crop.shape[:2]
+                    gx_slice = gx_lut[x0 : x0 + ww][None, :]
+                    batch_np[j, :hh, :ww, :3] = crop
+                    batch_np[j, :, :ww, 3] = gx_slice
+                    batch_np[cur_bs + j, :hh, :ww, :3] = crop[::-1]
+                    batch_np[cur_bs + j, :, :ww, 3] = gx_slice
+                    meta.append((yi, xi, y0, x0, hh, ww))
+
+                t_both = torch.from_numpy(batch_np).to(device, non_blocking=True).permute(0, 3, 1, 2).float() * (1.0 / 255.0)
+                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_cuda):
+                    o1_all = m1(t_both)[:, 0]
+                    o2a_all = m2_a(t_both)[:, :5]
+                    o2b_all = m2_b(t_both)[:, :5]
+
+                for j, (yi, xi, y0, x0, hh, ww) in enumerate(meta):
+                    l1 = 0.5 * (o1_all[j, :hh, :ww].float() + o1_all[cur_bs + j, :hh, :ww].float().flip(-2))
+                    for o2_all, acc_g in ((o2a_all, acc_a), (o2b_all, acc_b)):
+                        o2_a = o2_all[j, :, :hh, :ww].float()
+                        o2_b = o2_all[cur_bs + j, :, :hh, :ww].float().flip(-2)
+                        l2_c10 = 0.5 * (o2_a[0] + o2_b[0])
+                        l2_c15 = 0.5 * (o2_a[1] + o2_b[1])
+                        ens_mix = 0.45 * l1 + 0.30 * l2_c15 + 0.25 * l2_c10
+                        val = 0.5 * (o2_a[2] + o2_b[2])
+                        m2_p = 0.5 * (o2_a[3] + o2_b[3])
+                        iz = 0.5 * (o2_a[4] + o2_b[4])
+                        fused_g = torch.stack([l2_c10, ens_mix, val, m2_p, iz], dim=0)
+                        top_r, bot_r = (yi > 0), (yi + 1 < len(ys))
+                        left_r, right_r = (xi > 0), (xi + 1 < len(xs))
+                        wkey = (int(hh), int(ww), top_r, bot_r, left_r, right_r)
+                        wt = w_cache.get(wkey)
+                        if wt is None:
+                            w_np = p4b.make_tile_blend_weights(hh, ww, top_r, bot_r, left_r, right_r, ramp_px=p4b.RAMP_PX).astype(np.float32)
+                            wt = torch.from_numpy(w_np).to(device)
+                            w_cache[wkey] = wt
+                        ry0 = y0 - strip_y0
+                        ry1 = ry0 + hh
+                        acc_g[:, ry0:ry1, x0 : x0 + ww] += wt.unsqueeze(0) * fused_g
+                    w_acc[y0 - strip_y0 : y0 - strip_y0 + hh, x0 : x0 + ww] += wt
+
+                next_idx = b0 + n_sel
+                _flush(max(0, all_tiles[next_idx][1] - p4b.OVERLAP) if next_idx < len(all_tiles) else H)
+        _flush(H)
+        del acc_a, acc_b, w_acc, w_cache
+        return probs_a, probs_b
+
+    res = None
+    prev_bm = torch.backends.cudnn.benchmark
+    if use_cuda:
+        torch.backends.cudnn.benchmark = True
+    try:
+        for cur_bs in sorted({max(1, int(batch_sz)), max(1, int(batch_sz) // 2), 1}, reverse=True):
+            try:
+                res = _run_pass(cur_bs)
+                break
+            except RuntimeError as exc:
+                if "out of memory" in str(exc).lower() and cur_bs > 1 and use_cuda:
+                    torch.cuda.empty_cache()
+                    continue
+                raise
+    finally:
+        torch.backends.cudnn.benchmark = prev_bm
+    assert res is not None
+    pa, pb = res
+    return (
+        {nm: pa[idx] for idx, nm in enumerate(p4b.MAP_NAMES)},
+        {nm: pb[idx] for idx, nm in enumerate(p4b.MAP_NAMES)},
+    )
