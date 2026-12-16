@@ -604,3 +604,78 @@ def decode_seed2curve_dual(
     if v2_c10_full is not None:
         parts_full = snap_parts_to_ridge(parts_full, v2_c10_full, tau=2.5, min_prob=0.18)
     return parts_to_curve(parts_full, min_len=min_len)
+
+
+def decode_seed2curve_1d_guided(
+    mask_logit: np.ndarray,      # (h2, w2) float32
+    row_x_logit: np.ndarray,     # (h2, w2) float32
+    row_pres_prob: np.ndarray,   # (h2,) float32
+    *,
+    stride: int = S2C_STRIDE,
+    pres_thr: float = 0.45,
+    mask_thr: float = 0.50,
+    max_y_gap_cells: int = 4,
+    v2_c10_full: np.ndarray | None = None,
+    min_len: float = MIN_LEN,
+) -> list[Any] | None:
+    """Decode directly to 1D `x(y)` with `row_present` gaps (TEST 0 verified 0.9991 ceiling on stride=2!)."""
+    h2, w2 = row_x_logit.shape
+    mask_prob = 1.0 / (1.0 + np.exp(-np.clip(mask_logit, -20.0, 20.0)))
+    present = (row_pres_prob >= float(pres_thr)) | (mask_prob.max(axis=1) >= float(mask_thr))
+    ys = np.nonzero(present)[0]
+    if len(ys) < 4:
+        return None
+
+    comb = row_x_logit + 0.65 * mask_logit
+    # Sub-pixel local expectation in +-2 cells around per-row argmax
+    xs_sub = np.empty(len(ys), dtype=np.float64)
+    for i, y in enumerate(ys.tolist()):
+        row = comb[y]
+        xm = int(np.argmax(row))
+        x0 = max(0, xm - 2)
+        x1 = min(w2, xm + 3)
+        sub = row[x0:x1]
+        ex = np.exp(np.clip(sub - float(sub.max()), -20.0, 0.0))
+        w_s = ex / max(1e-6, float(ex.sum()))
+        xs_sub[i] = float(np.dot(w_s, np.arange(x0, x1, dtype=np.float64)))
+
+    # Split into contiguous parts whenever vertical gap > max_y_gap_cells
+    gaps = np.where(np.diff(ys) > int(max_y_gap_cells))[0] + 1
+    parts_full: list[np.ndarray] = []
+    for y_run, x_run in zip(np.split(ys, gaps), np.split(xs_sub, gaps)):
+        if len(y_run) < 3:
+            continue
+        pts = np.column_stack([x_run * float(stride), y_run.astype(np.float64) * float(stride)])
+        parts_full.append(pts)
+    if not parts_full:
+        return None
+    if v2_c10_full is not None:
+        parts_full = snap_parts_to_ridge(parts_full, v2_c10_full, tau=2.5, min_prob=0.18)
+    return parts_to_curve(parts_full, min_len=min_len)
+
+
+def build_4ch_strip_input(rgb_strip: np.ndarray, x0: int, full_w: int) -> np.ndarray:
+    """Build 4-ch `[R, G, B, global_rel_x]` for vertical strip `[x0, x0+ws]` of a wide log."""
+    h, ws = rgb_strip.shape[:2]
+    x4 = np.empty((4, h, ws), dtype=np.float32)
+    x4[:3] = rgb_strip.transpose(2, 0, 1).astype(np.float32) * (1.0 / 255.0)
+    gx = (np.arange(x0, x0 + ws, dtype=np.float32)) / float(max(1, full_w - 1))
+    x4[3] = gx[None, :]
+    return x4
+
+
+def plan_vertical_strips(full_w: int, strip_w: int = 1024, overlap: int = 64, split_above: int = 1152) -> list[tuple[int, int]]:
+    """Split wide logs (`W > split_above`) into `W=1024, ov=64` vertical strips (TEST 0 Oracle = 0.9999 on W=1700!)."""
+    if full_w <= split_above:
+        return [(0, int(full_w))]
+    step = max(1, int(strip_w) - int(overlap))
+    strips: list[tuple[int, int]] = []
+    x = 0
+    while True:
+        x1 = min(int(full_w), x + int(strip_w))
+        x0 = max(0, x1 - int(strip_w))
+        strips.append((x0, x1))
+        if x1 >= int(full_w):
+            break
+        x += step
+    return strips

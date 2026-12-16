@@ -5,8 +5,11 @@ import torch
 from src.seed2curve import (
     Seed2CurveNet,
     apply_synthetic_1bit_palette_aug,
+    build_4ch_strip_input,
     build_4ch_window_input,
+    decode_seed2curve_1d_guided,
     decode_seed2curve_dual,
+    plan_vertical_strips,
     seed2curve_loss,
 )
 
@@ -52,6 +55,14 @@ def test_seed2curve_forward_loss_and_decode():
     rpp[5:58] = 0.95
     c = decode_seed2curve_dual(mp, rxl, rpp, stride=2, min_len=50.0)
     assert c is not None and len(c) >= 20
+    ml = np.where(mp > 0.5, 4.0, -4.0).astype(np.float32)
+    c1d = decode_seed2curve_1d_guided(ml, rxl, rpp, stride=2, min_len=50.0)
+    assert c1d is not None and len(c1d) >= 20
+
+    strips = plan_vertical_strips(1700, strip_w=1024, overlap=64)
+    assert strips == [(0, 1024), (676, 1700)]
+    x4s = build_4ch_strip_input(rgb[:, :100], x0=50, full_w=160)
+    assert x4s.shape == (4, 128, 100)
 
     rng = np.random.default_rng(7)
     aug = apply_synthetic_1bit_palette_aug(rgb, rng, p_aug=1.0)
