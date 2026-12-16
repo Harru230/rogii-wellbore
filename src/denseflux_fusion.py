@@ -314,6 +314,7 @@ def run_denseflux_gpu_only(
     *,
     window_h: int = WINDOW_H,
     context: int = CONTEXT_PX,
+    force_fp16: bool = False,
 ) -> list[tuple[tuple[int, int, int, int, int], np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
     """Run ONLY DenseFlux GPU forward and return compact quantized per-window packs for CPU workers."""
     import torch
@@ -331,6 +332,13 @@ def run_denseflux_gpu_only(
 
     packs: list[tuple[tuple[int, int, int, int, int], np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
     use_amp = str(device).startswith("cuda") and torch.cuda.is_available()
+    amp_dtype = torch.float16 if bool(force_fp16) else (
+        torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
+    )
+    if use_amp:
+        vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024.0 ** 3)
+        if vram_gb < 20.0 or bool(force_fp16):
+            bsz = 1
     prev_bm = torch.backends.cudnn.benchmark
     torch.backends.cudnn.benchmark = False
     try:
@@ -352,7 +360,7 @@ def run_denseflux_gpu_only(
                     pads.append((oh, ow))
 
                 xt = torch.from_numpy(np.stack(xs, axis=0)).to(device, dtype=torch.float32)
-                with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                with torch.inference_mode(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                     out = df_net(xt)
                 # Quantize ON GPU before D2H transfer (4x smaller PCIe copy & 4x smaller /dev/shm IPC!)
                 fg_u8 = torch.clamp(torch.round(torch.sigmoid(out["fg_logit"][:, 0].float()) * 255.0), 0, 255).to(torch.uint8).cpu().numpy()
@@ -511,6 +519,11 @@ def infer_denseflux_full_well_tracks(
 
     raw_items: list[dict[str, Any]] = []
     use_amp = str(device).startswith("cuda") and torch.cuda.is_available()
+    amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
+    if use_amp and max_batch_windows is None:
+        vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024.0 ** 3)
+        if vram_gb < 20.0:
+            bsz = 1
     prev_bm = torch.backends.cudnn.benchmark
     torch.backends.cudnn.benchmark = False
     try:
@@ -533,7 +546,7 @@ def infer_denseflux_full_well_tracks(
                     c10s.append(v2_4[0])
 
                 xt = torch.from_numpy(np.stack(xs, axis=0)).to(device, dtype=torch.float32)
-                with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                with torch.inference_mode(), torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                     out = df_net(xt)
                 fg_b = torch.sigmoid(out["fg_logit"][:, 0].float()).cpu().numpy()
                 fl_b = out["flux_xy"].float().cpu().numpy()
