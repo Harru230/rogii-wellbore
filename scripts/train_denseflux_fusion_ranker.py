@@ -222,27 +222,14 @@ def _fit_and_tune_ranker_b11_oof(
     *,
     extra_feature_names: tuple[str, ...],
 ) -> tuple[WindowRanker2Round, tuple[float, float, float], float]:
-    from scipy.spatial import cKDTree as _cKDTree
-
     t0 = time.time()
-    # Pre-attach cKDTree once per candidate before fit_oof so `_compute_window_dup_cluster_features`
-    # never rebuilds trees O(m^2) times (~40x speedup!), then drop trees immediately after fit_oof.
-    for wr in b11_records:
-        for c in wr.get("cands", []):
-            if c.get("tree") is None:
-                c["tree"] = _cKDTree(c["pts_sampled"], balanced_tree=False, compact_nodes=False)
     ranker = WindowRanker2Round(
         seed=SEED,
         accept_train_delta=0.38,
         use_dup_clusters=False,
         extra_feature_names=extra_feature_names,
     )
-    try:
-        oof_r2 = ranker.fit_oof(b11_records, n_splits=5)
-    finally:
-        for wr in b11_records:
-            for c in wr.get("cands", []):
-                c.pop("tree", None)
+    oof_r2 = ranker.fit_oof(b11_records, n_splits=5)
     ranker.set_single_thread_inference()
     off = 0
     for wr in b11_records:
@@ -604,8 +591,9 @@ def _predict_one_dev_well_worker(job: tuple[str, str]) -> tuple[str, str, dict[s
     return wid, mode, preds
 
 
-def _build_b11_well_records_worker(job: tuple) -> tuple[str, dict[str, list[dict[str, Any]]]]:
-    wid, pkl_str, ep, tau_edge, stage_defs_ser = job
+def _build_b11_well_records_worker(job: tuple) -> tuple[str, list[dict[str, Any]]]:
+    """Build ONE compact union window-record list per well (zero 5x IPC duplication!)."""
+    wid, pkl_str, ep, tau_edge = job
     rec = _load_zpkl(Path(pkl_str))
     tr_k2 = p4b.solve_dag_mcf_tracks(
         rec["graph"], rec["cand_edges"], ep,
@@ -613,12 +601,23 @@ def _build_b11_well_records_worker(job: tuple) -> tuple[str, dict[str, list[dict
     )
     all_trs = union_tracks(rec["df_tracks"], tr_k2, rec["c10_tracks"], rec["ens_tracks"])
     _, _, wr_full = build_window_training_data_for_well(all_trs, int(rec["img_w"]), rec["curves"], rec["zone"], wid)
-    out: dict[str, list[dict[str, Any]]] = {}
-    for name, use_df, tags_list in stage_defs_ser:
-        out[name] = _filter_records_for_stage(wr_full, frozenset(tags_list), all_trs, use_df_features=use_df)
-    del rec, tr_k2, all_trs, wr_full
+    for wr in wr_full:
+        for c in wr.get("cands", []):
+            c.pop("tree", None)
+            # Attach df_meta directly so `all_trs` doesn't need to be kept in RAM
+            t_idx = c.get("track_idx")
+            if t_idx is not None and 0 <= int(t_idx) < len(all_trs):
+                dm = all_trs[int(t_idx)].get("df_meta")
+                if dm is not None:
+                    c["df_meta"] = dm
+            # Compact float32 pts_sampled & parts -> cuts RAM by 2x
+            if "pts_sampled" in c and c["pts_sampled"] is not None:
+                c["pts_sampled"] = np.asarray(c["pts_sampled"], dtype=np.float32)
+            if "parts" in c and c["parts"] is not None:
+                c["parts"] = [np.asarray(p, dtype=np.float32) for p in c["parts"]]
+    del rec, tr_k2, all_trs
     gc.collect()
-    return wid, out
+    return wid, wr_full
 
 
 def _load_valid_cache(path: Path, wid: str, expected_meta: dict[str, Any]) -> dict[str, Any] | None:
@@ -802,8 +801,9 @@ def main() -> None:
             best_te_pq, best_tau_edge = pq_sw, float(tau_e)
     print(f"  Selected tau_edge={best_tau_edge:.2f}", flush=True)
 
-    # 4) Build b11 OOF window records for all 5 stages (extract union ONCE per well -> 5x faster!)
-    print("\n=== Step 4: Assembling b11 window records for 5 stages ===", flush=True)
+    # 4) Build ONE compact union b11 window-record list (10x lower RAM than 5 deep copies!),
+    #    then filter + fit ONE stage at a time in Step 5.
+    print("\n=== Step 4: Assembling compact b11 union window records (1x RAM) ===", flush=True)
     STAGE_DEFS = [
         ("S1_P4B5_wise50", False, (), frozenset({"mcf_k2", "c4b_c10", "c4b_ens"})),
         ("S2_DF_main_Rank2R", True, DF_FUSION_FEATURE_NAMES, frozenset({DF_MAIN_TAG})),
@@ -811,33 +811,37 @@ def main() -> None:
         ("S4_Fusion_DF_C4b", True, DF_FUSION_FEATURE_NAMES, frozenset({DF_MAIN_TAG, DF_ALT_TAG, DF_TWIN_TAG, "c4b_c10", "c4b_ens"})),
         ("S5_Fusion_Full6", True, DF_FUSION_FEATURE_NAMES, frozenset({DF_MAIN_TAG, DF_ALT_TAG, DF_TWIN_TAG, "mcf_k2", "c4b_c10", "c4b_ens"})),
     ]
-    b11_stage_recs: dict[str, list[dict[str, Any]]] = {name: [] for name, _, _, _ in STAGE_DEFS}
+    stage_defs_ser = [(name, use_df, sorted(allowed_tags)) for name, use_df, _ef, allowed_tags in STAGE_DEFS]
 
     t_s4 = time.time()
-    stage_defs_ser = [(name, use_df, sorted(allowed_tags)) for name, use_df, _ef, allowed_tags in STAGE_DEFS]
     b11_rec_jobs = [
-        (wid, str(b11_cache / f"{wid}.pkl"), ep_by_wid[wid], best_tau_edge, stage_defs_ser)
+        (wid, str(b11_cache / f"{wid}.pkl"), ep_by_wid[wid], best_tau_edge)
         for wid in b11_wids
     ]
+    b11_union_recs: list[dict[str, Any]] = []
     n_rec_workers = min(3, max(1, os.cpu_count() or 1))
     with mp.get_context("spawn").Pool(processes=n_rec_workers, maxtasksperchild=8) as pool:
-        for idx_w, (_wid, per_stage) in enumerate(pool.imap(_build_b11_well_records_worker, b11_rec_jobs), 1):
-            for name in b11_stage_recs:
-                b11_stage_recs[name].extend(per_stage[name])
+        for idx_w, (_wid, wr_w) in enumerate(pool.imap(_build_b11_well_records_worker, b11_rec_jobs), 1):
+            b11_union_recs.extend(wr_w)
             if idx_w % 25 == 0 or idx_w == len(b11_wids):
-                print(f"  b11 records built: {idx_w}/{len(b11_wids)} wells ({time.time()-t_s4:.1f}s)", flush=True)
+                print(f"  b11 union records built: {idx_w}/{len(b11_wids)} wells, windows={len(b11_union_recs)} ({time.time()-t_s4:.1f}s)", flush=True)
     gc.collect()
 
-    # 5) Fit 5-fold OOF WindowRanker2Round for each stage
-    print("\n=== Step 5: Fitting 5-fold WindowRanker2Round on b11 OOF ===", flush=True)
+    # 5) Fit 5-fold OOF WindowRanker2Round ONE stage at a time (shallow slice -> low peak RAM!)
+    print("\n=== Step 5: Fitting 5-fold WindowRanker2Round on b11 OOF (1 stage at a time) ===", flush=True)
     fitted: dict[str, tuple[WindowRanker2Round, tuple[float, float, float], float]] = {}
-    for name, _use_df, extra_f, _tags in STAGE_DEFS:
+    for name, use_df, extra_f, allowed_tags in STAGE_DEFS:
+        recs_stage = _filter_records_for_stage(b11_union_recs, allowed_tags, tracks=None, use_df_features=use_df)
         rk, cfg, oof_pq = _fit_and_tune_ranker_b11_oof(
-            name, b11_stage_recs[name], df11, b11_wids, metric_mod, extra_feature_names=extra_f
+            name, recs_stage, df11, b11_wids, metric_mod, extra_feature_names=extra_f
         )
         fitted[name] = (rk, cfg, oof_pq)
-        b11_stage_recs[name].clear()
+        recs_stage.clear()
+        del recs_stage
         gc.collect()
+    b11_union_recs.clear()
+    del b11_union_recs
+    gc.collect()
 
     # Save trained models bundle atomically BEFORE dev280 eval
     models_pkl = out_p / "denseflux_fusion_models.pkl"
