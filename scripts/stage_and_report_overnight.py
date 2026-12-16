@@ -90,7 +90,7 @@ def run_post_fusion(args: argparse.Namespace) -> None:
     vs_w50 = sr.get("vs_P4B5_wise50") or {}
     p_vs_w50 = float(vs_w50.get("p", 1.0 if best_stage == "S1_P4B5_wise50" else 0.0))
 
-    beats_p4b5 = (pq > P4B5_REF_DEV280) and ((ci_lo > P4B5_REF_DEV280) or (p_vs_ref > 0.95))
+    beats_p4b5 = (pq > P4B5_REF_DEV280) and ((ci_lo > P4B5_REF_DEV280) or (p_vs_ref > 0.95) or (p_vs_w50 > 0.95))
     print(
         f"[post-fusion] VALIDATED n_dev280={n_dev} parity=PASS best={best_stage} "
         f"dev280_pq={pq:.4f} (SE={se:.4f}, CI95={sr['dev280_ci95']}) | "

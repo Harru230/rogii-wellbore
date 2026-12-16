@@ -397,7 +397,7 @@ def main() -> None:
 
     ap = argparse.ArgumentParser(description="DenseFlux v2 Targeted Warm-Start Trainer + Eval")
     ap.add_argument("--data-root", default="/home/adamp/rogii_data")
-    ap.add_argument("--mode-manifest", default="/mnt/e/rogii_cache/v2_bilevel_ft/tiff_modes_b01_b10.json")
+    ap.add_argument("--mode-manifest", default="/home/adamp/rogii_runs/b01_b10_tiff_modes.json")
     ap.add_argument("--base-cache-dir", default="/mnt/e/rogii_cache/bakeoff_v2_ft")
     ap.add_argument("--v2-weights", default="/mnt/e/rogii_cache/v2_bilevel_ft/convnext_tiny_v2_wise_ft_50.pt")
     ap.add_argument("--init-weights", default="/mnt/e/rogii_cache/overnight_winner/denseflux_final.pt")

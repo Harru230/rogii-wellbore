@@ -34,27 +34,31 @@ rm -rf /dev/shm/_df_fusion_ipc
 echo "RUNNING started $(date '+%Y-%m-%d %H:%M:%S')" > "$STATUS_FILE"
 echo "=== [CHAIN] Started $(date '+%Y-%m-%d %H:%M:%S') ==="
 
-# Step 0: Run / resume full 160 b11 + 280 dev280 fusion pipeline
-echo "=== [CHAIN] Step 0/3: DenseFlux + P4B_5 (wise50) fusion (160 b11 + 280 dev280) ==="
-"$PY" -u scripts/train_denseflux_fusion_ranker.py \
-    --b11-limit 160 \
-    --b12-limit 0 \
-    --tile-batch 6 \
-    --decode-workers 2 2>&1 | tee -a "$FUSION_DIR/full_run.log"
+# Step 0: Run / resume full 160 b11 + 280 dev280 fusion pipeline (skip if already validated complete)
+if [[ -f "$FUSION_DIR/denseflux_fusion_report.json" && -f "$FUSION_DIR/denseflux_fusion_models.pkl" ]]; then
+    echo "=== [CHAIN] Step 0/3: Reusing completed dev280 fusion report & models ==="
+else
+    echo "=== [CHAIN] Step 0/3: DenseFlux + P4B_5 (wise50) fusion (160 b11 + 280 dev280) ==="
+    "$PY" -u scripts/train_denseflux_fusion_ranker.py \
+        --b11-limit 160 \
+        --b12-limit 0 \
+        --tile-batch 6 \
+        --decode-workers 2 2>&1 | tee -a "$FUSION_DIR/full_run.log"
+fi
 
 # Step 1: Validate fusion & stage local Kaggle bundle on E: (aborts chain if fusion failed!)
 echo "=== [CHAIN] Step 1/3: Post-fusion validation & Kaggle staging ==="
 "$PY" -u scripts/stage_and_report_overnight.py --phase post-fusion
 "$PY" -u scripts/stage_and_report_overnight.py --phase morning-report
 
-# Step 2: Targeted DenseFlux v2 pool expansion + warm-start training until 05:45 CET soft stop + evals
+# Step 2: Targeted DenseFlux v2 pool expansion (+3,000 P & gt>=6 -> 12,000 total) + warm-start training until 05:45 CET
 echo "=== [CHAIN] Step 2/3: DenseFlux v2 targeted scaling -> 05:45 CET soft stop ==="
 "$PY" -u scripts/train_denseflux_v2.py \
     --out-dir "$V2_DIR" \
-    --add-palette 2500 \
-    --add-crowded 2500 \
-    --add-bilevel 500 \
-    --add-rgb 500 \
+    --add-palette 1500 \
+    --add-crowded 1500 \
+    --add-bilevel 0 \
+    --add-rgb 0 \
     --epochs 3 \
     --grad-accum 4 \
     --lr-enc 2.0e-5 \
