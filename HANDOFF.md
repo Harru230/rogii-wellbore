@@ -461,3 +461,29 @@ Při startu Run 1 na RTX A6000 (`48 GB VRAM`) pod WSL2/WDDM padaly kroky na zdá
   - **`b11_eval80` standalone (BEZ rankeru / TTA):** `0.7282` (`raw`, `med=0.8075`, `RGBA=0.9985`, `gt 1-2=0.7939`, `gt 3-5=0.7844`) / **`0.7311`** při `hi=0.55, lo=0.32` (`spur=1.57`, `miss=1.09`) — **splňuje `DECISION_RULES.md >= 0.73` GOLD práh!**
   - **`b12-dev280` 4-mode `Test 0` (`n=142`, standalone BEZ rankeru):** **`mean_pq = 0.7629` (`raw`) / `0.7610` (`ema`), `median_pq = 0.9306`, `miss/w = 0.59`, `spur/w = 2.04`**, módy `RGBA=0.8394`, `RGB=0.7867`, `P=0.6584` (`+0.1281` vs P5 Run 1), **`1-bit=0.7822` (`+0.1683` vs P5 Run 1)**.
 - **Disky & vypnutí:** `E: 66 GB` volno, `C: 24 GB` volno, `0` běžících Python procesů, `ROGII_SoftShutdown_0600` + `ROGII_HardShutdown_0615` `Ready`.
+
+### 8.14 C1 Anchor + 3-hodinová rozhodovací brána (`TEST 0` & `TEST A`, `2026-12-16 -> 2026-12-17 07:30 CET`)
+- **Offline Kaggle balíček (`S4_Fusion_DF_C4b`):** připraven v `/mnt/e/rogii_cache/kaggle_staging_v1/` včetně čistého `git archive` [rogii_code.zip](file:///E:/rogii_cache/kaggle_staging_v1/rogii_code.zip) (`sha256: cb83afcb9ac55f6e...`).
+- **C1 Anchor (`/mnt/e/rogii_cache/df_fusion_v2/c1_fusion_report.json`):**
+  - `b11_dfv2_cache/` (`160/160`), `dev280_dfv2_cache/` (`280/280`), `b11_union_recs/` (`160/160`), `c1_fusion_models.pkl`, `c1_dev280_preds_cache.pkl` uloženy na `E:`.
+  - **`C1_A1_S4_UpgradedRanker`:** `b11_OOF = 0.8268`, **`[b12-dev280-nested] = 0.8069`** (`seen80 = 0.8015`, `fresh200 = 0.8090`, `testShift50 = 0.8077`, `gt12 = 0.8965`, `gt35 = 0.8380`, `gt6p = 0.6978`, `spur = 0.45`, `miss = 1.22`, módy `RGBA = 0.9168`, `RGB = 0.7960`, `P = 0.7804`, `1-bit = 0.8327`; párový bootstrap vs `S4 0.8024`: **`+0.0045`**, `CI95 [+0.0015, +0.0075]`, **`P = 0.9991`**).
+  - **`C1_A2_DF2_P4_C4b`:** **`b11_OOF = 0.8297`**, `dev280 = 0.8062` (`gt6p miss = 2.42`, `spur = 1.50`, `vs S4: +0.0038`, `P = 0.9742`).
+  - **`C1_A3_DF1_DF2_C4b_wise50`:** `b11_OOF = 0.8267`, `dev280 = 0.8053` (`gt6p miss = 2.43`, `spur = 2.11`, `vs S4: +0.0029`, `P = 0.8610`).
+  - **`C1_A4_ModeRouted`:** `b11_OOF = 0.8252` (`-0.0015 < +0.003` -> **STRICTLY REJECTED**).
+- **TEST 0 (`/mnt/e/rogii_cache/test0_gate/test0_report.json`, `568 s` CPU, oficiální `metric.py` nad `4 235` `dev280 gt >= 6` okny):**
+  - `1D_stride1_keepgaps`: **`well_PQ = 0.9997`**, **`gt6p = 1.0000`**.
+  - **`1D_stride2_keepgaps`**: **`well_PQ = 0.9951`**, **`gt6p = 0.9991`** *(proti `0.9583` bez gaps → `row_present` je zásadní)*.
+  - **`W1024_ov64` vertikální pásy** (`896` wide `gt >= 6` oken): Wide Oracle = **`0.9998`**, **`W ≈ 1700` (`818` oken) Oracle = `0.9999`** (`0.55 %` kříží hranici, `0.0 %` ztracených).
+- **TEST A — `Seed2Curve K=1` (`/mnt/e/rogii_cache/test_a_seed2curve/test_a_report.json`, `convnext_small.fb_in1k` [MIT, in1k-only]):**
+  - Sanity gate (`16` přeplněných oken): **PASS** (`tau4px_F1 = 0.9998`, `pix0_F1 = 0.9304`).
+  - `80min` trénink (`b01..b10`, `W1024_ov64`, `K=4`, 35 % `1-bit/P` aug, `±2 px` jitter): **`2 925` kroků**, `11 700` oken, `35 461` seedů, `0.41 s/win`, peak VRAM `7.80 GB`, `0` OOM → [seed2curve_final.pt](file:///E:/rogii_cache/test_a_seed2curve/seed2curve_final.pt).
+  - Evaluace na `200` stratifikovaných `b12-dev280 gt >= 6` oknech:
+    - `C1_only` Oracle = `0.7974`
+    - **`Seed2Curve` sám (C1 seedy):** RAW `0.8390` (`1D = 0.8325`, `2D = 0.7462`) / EMA `0.8380`
+    - **`UNION(C1 ∪ Seed2Curve)` Oracle:** **RAW `0.9038` (`+0.1065` nad C1!)** / **EMA `0.9030` (`+0.1056`)** — **GO BRÁNA A (`>= 0.83`) MASIVNĚ SPLNĚNA!**
+- **TEST B (`Visual CNN Verifier` — připravený, ještě nespouštěný před vypnutím PC):**
+  - Kód `scripts/run_test_b_cnn_verifier.py` (`resnet34d.ra2_in1k` [Apache-2.0, in1k-only], aktualizovaný na přímé porovnání s `best_c1_stage = C1_A1 = 0.8069` i `C1_A3 = 0.8053` a `dup_nms_thr = 0.85` check) je otestovaný a připravený ke spuštění ihned po příštím zapnutí PC (~65 min).
+- **WSL2 WDDM GPU pravidlo (kritické pro další běhy):** Před `import torch` vždy `os.environ.pop("PYTORCH_CUDA_ALLOC_CONF", None)` + `torch.cuda.set_per_process_memory_fraction(0.55..0.65, 0)` (nulové crashování / 0 OOM na A6000).
+- **Co udělat ihned po zapnutí PC:**
+  1. Spustit **TEST B (`~65 min`):** `.venv/bin/python -u scripts/run_test_b_cnn_verifier.py --epochs 3 --batch-size 64 --num-workers 2 --max-train-min 80`.
+  2. Podle TEST B odpálit **20–30h plné škálování `Seed2Curve`** (už za 80 min vyneslo Oracle `gt >= 6` z `0.7974` na **`0.9038`**!) + integraci do rankeru (+ CNN Verifier při PASS `>= +0.008`) před sobotním freeze `19. 12. 20:00 CET` (`holdout135` zůstává 100 % zamčený).

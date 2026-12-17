@@ -298,13 +298,20 @@ def main() -> None:
     dev_wids = [str(w) for w in dev280["id"]]
     assert set(dev_wids).isdisjoint(set(holdout135["id"].astype(str))), "holdout135 leak!"
 
-    # Load C1 anchor report for exact comparison (which stage won C1: wise50 or ModeRouted?)
+    # Load C1 anchor report for exact comparison (compare against both tags_full A3 and best C1 dev280 stage!)
     c1_rep = json.loads((v2_dir / "c1_fusion_report.json").read_text(encoding="utf-8"))
     mr_accepted = bool(c1_rep.get("mode_routed_gate", {}).get("accepted", False))
     anchor_stage = "C1_A4_DF1_DF2_C4b_ModeRouted" if (mr_accepted and "C1_A4_DF1_DF2_C4b_ModeRouted" in c1_rep["stages"]) else "C1_A3_DF1_DF2_C4b_wise50"
+    best_c1_stage = max(c1_rep["stages"].items(), key=lambda kv: float(kv[1]["dev280_pq"]))[0]
     c1_anchor_pq = float(c1_rep["stages"][anchor_stage]["dev280_pq"])
+    c1_best_pq = float(c1_rep["stages"][best_c1_stage]["dev280_pq"])
     c1_anchor_per_well = {str(k): float(v) for k, v in c1_rep["stages"][anchor_stage]["per_well_pq"].items()}
-    print(f"C1 anchor stage: {anchor_stage} | dev280_PQ={c1_anchor_pq:.4f} (mode_routed={mr_accepted})", flush=True)
+    c1_best_per_well = {str(k): float(v) for k, v in c1_rep["stages"][best_c1_stage]["per_well_pq"].items()}
+    print(
+        f"C1 anchor (same pool): {anchor_stage} dev280_PQ={c1_anchor_pq:.4f} | "
+        f"Best C1 overall: {best_c1_stage} dev280_PQ={c1_best_pq:.4f} (mode_routed={mr_accepted})",
+        flush=True,
+    )
 
     # Step 1: Load cached per-well b11 union records from C1 (OOM-proof, zero rebuild!)
     print("\n=== Step 1: Loading cached b11 C1 candidate records ===", flush=True)
@@ -462,18 +469,25 @@ def main() -> None:
         scored.append((float(np.mean([float(np.mean(v)) if v else 0.0 for v in by_well.values()])), ci, cfg))
     scored.sort(key=lambda t: (-t[0], t[1]))
 
-    best_cfg = scored[0][2]
+    cand_cfgs: list[dict[str, Any]] = []
+    for _prox, _ci, cfg in scored[:3]:
+        cand_cfgs.append(dict(cfg))
+        c_nms = dict(cfg)
+        c_nms["dup_nms_thr"] = 0.85
+        cand_cfgs.append(c_nms)
+
+    best_cfg = cand_cfgs[0]
     best_b11_pq = -1.0
-    for prox, _ci, cfg in scored[:6]:
+    for cfg in cand_cfgs:
         pred_map = _pack_c1_oof_predictions(b11_recs, cfg, b11_wids)
         sub_w = pd.DataFrame({"id": b11_wids, "curves": [pred_map[w] for w in b11_wids]})
         det_w = metric_mod.score_per_well(b11_df, sub_w, "id", details=True, n_jobs=min(8, os.cpu_count() or 1))
         pq_w = float(np.mean([v[0] for v in det_w.values() if v is not None]))
-        print(f"    [C1+CNN] cfg={cfg} proxy={prox:.4f} | b11_OOF={pq_w:.4f}", flush=True)
+        print(f"    [C1+CNN] cfg={cfg} | b11_OOF={pq_w:.4f}", flush=True)
         if pq_w > best_b11_pq:
             best_b11_pq = pq_w
             best_cfg = dict(cfg)
-    print(f"  ==> SELECTED C1+CNN b11_OOF_PQ={best_b11_pq:.4f} (vs C1 anchor b11_OOF={c1_rep['stages'][anchor_stage]['b11_oof_pq']:.4f})", flush=True)
+    print(f"  ==> SELECTED C1+CNN b11_OOF_PQ={best_b11_pq:.4f} (vs {anchor_stage} b11_OOF={c1_rep['stages'][anchor_stage]['b11_oof_pq']:.4f})", flush=True)
 
     del b11_recs, rec_map, samples
     gc.collect()
@@ -606,14 +620,18 @@ def main() -> None:
         by_mode[m] = {"n": len(mw), "pq": round(float(np.mean(mw)), 4) if mw else None}
 
     boot_vs_c1 = paired_bootstrap(c1_anchor_per_well, pw, dev_wids, seed=SEED)
-    tshift = _test_shift_weighted_pq(pw, mode_by_wid, c1_anchor_per_well, seed=SEED)
+    boot_vs_best_c1 = paired_bootstrap(c1_best_per_well, pw, dev_wids, seed=SEED)
+    tshift = _test_shift_weighted_pq(pw, mode_by_wid, c1_best_per_well, seed=SEED)
     delta_dev = mean_pq - c1_anchor_pq
+    delta_vs_best = mean_pq - c1_best_pq
 
     rep = {
         "backbone": args.backbone,
         "license": "apache-2.0 (in1k-only)",
         "anchor_stage": anchor_stage,
         "c1_anchor_dev280_pq": round(c1_anchor_pq, 4),
+        "best_c1_stage": best_c1_stage,
+        "best_c1_dev280_pq": round(c1_best_pq, 4),
         "b11_oof_cnn_mae_f1": round(tot_oof_mae, 4),
         "b11_oof_cnn_roc_auc": round(tot_oof_auc, 4),
         "b11_oof_ranker_pq": round(best_b11_pq, 4),
@@ -622,13 +640,16 @@ def main() -> None:
         "seen80_pq": round(float(np.mean([pw[w] for w in dev_wids if w in seen80_set and w in pw])), 4),
         "fresh200_pq": round(float(np.mean([pw[w] for w in dev_wids if w in fresh200_set and w in pw])), 4),
         "delta_vs_c1": round(delta_dev, 4),
+        "delta_vs_best_c1": round(delta_vs_best, 4),
         "vs_c1_bootstrap": boot_vs_c1,
+        "vs_best_c1_bootstrap": boot_vs_best_c1,
         "by_mode": by_mode,
         "by_crowding": crowd,
         "c1_anchor_by_crowding": c1_rep["stages"][anchor_stage]["by_crowding"],
+        "best_c1_by_crowding": c1_rep["stages"][best_c1_stage]["by_crowding"],
         "test_shift_376_nonrgb": tshift,
         "go_gate_b_target": 0.008,
-        "go_gate_b_passed": bool(delta_dev >= 0.008),
+        "go_gate_b_passed": bool(delta_vs_best >= 0.008),
         "cfg": best_cfg,
         "elapsed_min": round((time.time() - t_all) / 60.0, 2),
         "per_well_pq": {k: round(v, 5) for k, v in pw.items()},
