@@ -77,23 +77,20 @@ from src.phase4_linker_ranker import (  # noqa: E402
 from src.phase5_streams import union_tracks  # noqa: E402
 
 
-# Expected-PQ selection grid (tuned STRICTLY on b11 OOF!)
+# Fast Expected-PQ selection grid (tuned STRICTLY on b11 OOF; dup_nms tested on top-3 winners!)
 C1_SEL_GRID: list[dict[str, Any]] = [
     {
         "tau_first": tf,
         "tau_win": tw,
         "alpha_pq": apq,
         "sort_by_r2": sr2,
-        "dup_nms_thr": nms,
-        "use_ngt": ungt,
+        "dup_nms_thr": 0.0,
+        "use_ngt": True,
     }
-    for tf in (0.14, 0.20, 0.26)
-    for tw in (0.24, 0.29, 0.34, 0.39)
-    for apq in (0.0, 0.45, 0.70, 0.90)
+    for tf in (0.14, 0.22)
+    for tw in (0.26, 0.31, 0.36)
+    for apq in (0.0, 0.55, 0.80)
     for sr2 in (False, True)
-    for nms in (0.0, 0.85)
-    for ungt in (True, False)
-    if not (apq == 0.0 and not ungt)  # avoid duplicate configs when alpha_pq == 0
 ]
 
 # 37.6% non-RGB test shift sensitivity scenarios (identical to autopsy_dev280_post.py)
@@ -149,11 +146,7 @@ def _predict_pack_c1_well(
     cfg: dict[str, Any],
 ) -> str:
     by_win: dict[int, list[list[np.ndarray]]] = {}
-    for wr in records:
-        cands = list(wr.get("cands", []))
-        if not cands:
-            continue
-        c_ord, r1, r2, est_ngt = ranker.score_window_candidates(cands)
+    for k, c_ord, r1, r2, est_ngt in ranker.score_well_windows_batched(records):
         idxs = select_expected_pq_indices(
             c_ord,
             r1.tolist(),
@@ -166,15 +159,23 @@ def _predict_pack_c1_well(
             dup_nms_thr=float(cfg["dup_nms_thr"]),
         )
         if idxs:
-            by_win[int(wr["k"])] = [c_ord[i]["parts"] for i in idxs]
+            by_win[int(k)] = [c_ord[i]["parts"] for i in idxs]
     if not by_win:
         return "[]"
     curves, _ = p4b.pack_window_pieces_to_slots(by_win, round_decimals=0)
     return p4b._format_curves_json(curves)
 
 
-def _build_b11_worker(job: tuple) -> tuple[str, list[dict[str, Any]]]:
-    wid, v1_pkl, df2_pkl, frz_pkl = job
+def _build_b11_worker(job: tuple) -> tuple[str, int]:
+    wid, v1_pkl, df2_pkl, frz_pkl, out_rec_pkl = job
+    out_p = Path(out_rec_pkl)
+    if out_p.is_file():
+        try:
+            cached = _load_zpkl(out_p)
+            return wid, len(cached)
+        except Exception:
+            pass
+
     rec1 = _load_zpkl(Path(v1_pkl))
     rec2 = _load_zpkl(Path(df2_pkl))
     c10_wise = rec1["c10_tracks"]
@@ -213,9 +214,28 @@ def _build_b11_worker(job: tuple) -> tuple[str, list[dict[str, Any]]]:
                 c["pts_sampled"] = np.asarray(c["pts_sampled"], dtype=np.float32)
             if "parts" in c and c["parts"] is not None:
                 c["parts"] = [np.asarray(p, dtype=np.float32) for p in c["parts"]]
-    del rec1, rec2, all_trs, extra_frz
+    _atomic_zpkl_dump(out_p, wr_full)
+    n_w = len(wr_full)
+    del rec1, rec2, all_trs, extra_frz, wr_full
     gc.collect()
-    return wid, wr_full
+    return wid, n_w
+
+
+def _load_sliced_b11_records(
+    rec_dir: Path,
+    b11_wids: Sequence[str],
+    allowed_tags: frozenset[str],
+    *,
+    mode_routed_c4b: bool = False,
+) -> list[dict[str, Any]]:
+    """Stream per-well cached union records from disk and keep ONLY one stage in RAM (<3 GB peak!)."""
+    out: list[dict[str, Any]] = []
+    for wid in b11_wids:
+        wrs = _load_zpkl(rec_dir / f"{wid}.zpkl")
+        out.extend(_slice_stage_records(wrs, allowed_tags, mode_routed_c4b=mode_routed_c4b))
+        del wrs
+    gc.collect()
+    return out
 
 
 def _slice_stage_records(
@@ -329,7 +349,14 @@ def _fit_and_tune_c1_stage(
 
     best_cfg = scored[0][2]
     best_pq = -1.0
-    for prox, _ci, cfg in scored[:6]:
+    # Verify top-4 fast configs + nms=0.85 variant of top-2 with official Rust metric on b11 OOF
+    cand_cfgs = [(prox, cfg) for prox, _ci, cfg in scored[:4]]
+    for prox, _ci, cfg in scored[:2]:
+        c_nms = dict(cfg)
+        c_nms["dup_nms_thr"] = 0.85
+        cand_cfgs.append((prox, c_nms))
+
+    for prox, cfg in cand_cfgs:
         pred_map = _pack_c1_oof_predictions(b11_recs, cfg, b11_wids)
         sub_w = pd.DataFrame({"id": b11_wids, "curves": [pred_map[w] for w in b11_wids]})
         det_w = metric_mod.score_per_well(b11_df, sub_w, "id", details=True, n_jobs=min(8, os.cpu_count() or 1))
@@ -512,25 +539,28 @@ def main() -> None:
             s4_per_well = {str(k): float(v) for k, v in ps["per_well"]["S4_Fusion_DF_C4b"].items()}
             s1_per_well = {str(k): float(v) for k, v in ps["per_well"].get("S1_P4B5_wise50", {}).items()}
 
-    # Step 1: Assemble compact b11 union window records
-    print(f"=== Step 1: Building b11 union window records ({len(b11_wids)} wells, workers={args.n_workers}) ===", flush=True)
+    # Step 1: Assemble compact per-well b11 union window records on E: (OOM-proof, reusable by Test B!)
+    b11_rec_dir = v2_dir / "b11_union_recs"
+    b11_rec_dir.mkdir(parents=True, exist_ok=True)
+    print(f"=== Step 1: Building per-well b11 union window records ({len(b11_wids)} wells, workers={args.n_workers}) ===", flush=True)
     b11_jobs = []
     for wid in b11_wids:
         v1_p = str(v1_dir / "b11_cache" / f"{wid}.pkl")
         df2_p = str(v2_dir / "b11_dfv2_cache" / f"{wid}.pkl")
         frz_p = str(v2_dir / "b11_rgb_frozen_c4b" / f"{wid}.pkl")
+        out_rp = str(b11_rec_dir / f"{wid}.zpkl")
         assert os.path.isfile(df2_p), f"Missing b11 dfv2 cache: {df2_p}"
-        b11_jobs.append((wid, v1_p, df2_p, frz_p if os.path.isfile(frz_p) else ""))
+        b11_jobs.append((wid, v1_p, df2_p, frz_p if os.path.isfile(frz_p) else "", out_rp))
 
     t1 = time.time()
-    b11_union_recs: list[dict[str, Any]] = []
-    with mp.get_context("spawn").Pool(processes=args.n_workers, maxtasksperchild=16) as pool:
-        for i, (_wid, wrs) in enumerate(pool.imap_unordered(_build_b11_worker, b11_jobs), 1):
-            b11_union_recs.extend(wrs)
+    tot_b11_wins = 0
+    with mp.get_context("spawn").Pool(processes=args.n_workers, maxtasksperchild=8) as pool:
+        for i, (_wid, nw) in enumerate(pool.imap_unordered(_build_b11_worker, b11_jobs), 1):
+            tot_b11_wins += nw
             if i % 40 == 0 or i == len(b11_jobs):
-                print(f"  b11 union built: {i}/{len(b11_jobs)} wells, windows={len(b11_union_recs)} ({time.time()-t1:.1f}s)", flush=True)
+                print(f"  b11 union cached: {i}/{len(b11_jobs)} wells, windows={tot_b11_wins} ({time.time()-t1:.1f}s)", flush=True)
 
-    # Step 2: Fit & evaluate all stages STRICTLY on b11 OOF!
+    # Step 2: Fit & evaluate all stages STRICTLY on b11 OOF (1 stage in RAM at a time!)
     print("\n=== Step 2: Training C1 stages STRICTLY on b11 OOF ===", flush=True)
     tags_s4 = frozenset({DF_MAIN_TAG, DF_ALT_TAG, DF_TWIN_TAG, "c4b_c10", "c4b_ens"})
     tags_df2_c4b = frozenset({DF2_MAIN_TAG, DF2_ALT_TAG, DF2_TWIN_TAG, "c4b_c10", "c4b_ens"})
@@ -547,7 +577,7 @@ def main() -> None:
     ]
 
     for name, tags, mr, use_f_r1, use_dup, use_hgb in stage_plan_b11:
-        recs_s = _slice_stage_records(b11_union_recs, tags, mode_routed_c4b=mr)
+        recs_s = _load_sliced_b11_records(b11_rec_dir, b11_wids, tags, mode_routed_c4b=mr)
         rk, cfg, oof_pq = _fit_and_tune_c1_stage(
             name, recs_s, b11_df, b11_wids, metric_mod,
             use_fusion_in_r1=use_f_r1, use_dup_clusters=use_dup, use_hgb_ensemble=use_hgb,
@@ -556,9 +586,6 @@ def main() -> None:
         b11_oof_scores[name] = oof_pq
         del recs_s
         gc.collect()
-
-    del b11_union_recs
-    gc.collect()
 
     # Strict b11 OOF decision gate for mode-routed C4b!
     delta_mr_b11 = b11_oof_scores["C1_A4_DF1_DF2_C4b_ModeRouted"] - b11_oof_scores["C1_A3_DF1_DF2_C4b_wise50"]
@@ -579,7 +606,7 @@ def main() -> None:
             "--mode",
             "dev280-rgb-frozen",
             "--tile-batch",
-            "8",
+            "6",
             "--decode-workers",
             "4",
         ]
@@ -702,10 +729,7 @@ def main() -> None:
         # Paired 10,000 bootstrap vs S4
         boot_s4 = None
         if s4_per_well is not None:
-            common = [w for w in dev_wids if w in pw and w in s4_per_well]
-            a_arr = np.asarray([s4_per_well[w] for w in common], dtype=np.float64)
-            b_arr = np.asarray([pw[w] for w in common], dtype=np.float64)
-            boot_s4 = paired_bootstrap(a_arr, b_arr, n_boot=10000, seed=SEED)
+            boot_s4 = paired_bootstrap(s4_per_well, pw, dev_wids, seed=SEED)
 
         # Test-shift 37.6% non-RGB weighted PQ
         tshift = _test_shift_weighted_pq(pw, mode_by_wid, s4_per_well, seed=SEED)

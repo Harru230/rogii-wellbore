@@ -202,9 +202,18 @@ class Seed2CurveNet(nn.Module):
         self.cross_attn = nn.ModuleList([_CrossAttnLayer(d_model, nhead=8) for _ in range(2)])
         self.q_norm = nn.LayerNorm(d_model)
 
+        # Multi-head spatial attention correlation maps on 1/32 and 1/16 -> 16-ch global spatial guide for stride=2!
+        self.n_corr_heads = 8
+        self.corr_dim = 32
+        self.q_corr32 = nn.Linear(d_model, self.n_corr_heads * self.corr_dim)
+        self.k_corr32 = nn.Conv2d(d_model, self.n_corr_heads * self.corr_dim, 1, bias=False)
+        self.q_corr16 = nn.Linear(d_model, self.n_corr_heads * self.corr_dim)
+        self.k_corr16 = nn.Conv2d(d_model, self.n_corr_heads * self.corr_dim, 1, bias=False)
+        self.guide_conv16 = _ConvGNAct(self.n_corr_heads * 2, 16, 3, 1)
+
         # FiLM-modulated stride-2 decoder head (shared by 2D mask + 1D row-wise heads)
         self.film1 = nn.Linear(d_model, 64 * 2)
-        self.dec_c1 = _ConvGNAct(64 + 2, 48, 3, 1)  # + sharp (dx, dy) offset from seed
+        self.dec_c1 = _ConvGNAct(64 + 16 + 2, 48, 3, 1)  # + 16ch spatial cross-attn guide + sharp (dx, dy)
         self.film2 = nn.Linear(d_model, 48 * 2)
         self.dec_c2 = _ConvGNAct(48, 48, 3, 1)
 
@@ -254,6 +263,7 @@ class Seed2CurveNet(nn.Module):
             "x4": x4,
             "p2": p2,
             "p8": p8,
+            "p16": p16,
             "p32": p32,
             "mem32": mem32,
         }
@@ -287,10 +297,13 @@ class Seed2CurveNet(nn.Module):
         x4 = enc["x4"]
         p2 = enc["p2"]
         p8 = enc["p8"]
+        p16 = enc["p16"]
         p32 = enc["p32"]
         mem32 = enc["mem32"]
         _, _, H, W = x4.shape
         _, _, h2, w2 = p2.shape
+        _, _, h16, w16 = p16.shape
+        _, _, h32, w32 = p32.shape
         K = int(seeds_xy.shape[0])
 
         # Normalized point grid for exact sub-pixel grid_sample
@@ -314,6 +327,19 @@ class Seed2CurveNet(nn.Module):
             q = layer(q, mem32)
         q = self.q_norm(q)[0]  # (K, 256)
 
+        # Compute multi-head spatial correlation maps on 1/32 and 1/16 (global 1600px spatial guide!)
+        nh, cd = self.n_corr_heads, self.corr_dim
+        scale_c = 1.0 / math.sqrt(float(cd))
+        k32 = self.k_corr32(p32).view(nh, cd, h32, w32)
+        q32 = self.q_corr32(q).view(K, nh, cd)
+        corr32 = torch.einsum("khc,hcyx->khyx", q32, k32) * scale_c  # (K, 8, h32, w32)
+        corr32_up = F.interpolate(corr32, size=(h16, w16), mode="bilinear", align_corners=False)
+
+        k16 = self.k_corr16(p16).view(nh, cd, h16, w16)
+        q16 = self.q_corr16(q).view(K, nh, cd)
+        corr16 = torch.einsum("khc,hcyx->khyx", q16, k16) * scale_c  # (K, 8, h16, w16)
+        guide16 = self.guide_conv16(torch.cat([corr16, corr32_up], dim=1))  # (K, 16, h16, w16)
+
         # Sharp relative coordinate grid on stride=2 (NO blurry Gaussian!)
         ys_g = (torch.arange(h2, device=p2.device, dtype=torch.float32) * 2.0 + 0.5) / float(H)
         xs_g = (torch.arange(w2, device=p2.device, dtype=torch.float32) * 2.0 + 0.5) / float(W)
@@ -325,13 +351,14 @@ class Seed2CurveNet(nn.Module):
             kc = s1 - s0
             qk = q[s0:s1]
             sk = seeds_xy[s0:s1].float()
+            gk2 = F.interpolate(guide16[s0:s1], size=(h2, w2), mode="bilinear", align_corners=False)
 
             dx_map = (xx.unsqueeze(0) - (sk[:, 0] / float(W)).view(kc, 1, 1)).to(p2.dtype)
             dy_map = (yy.unsqueeze(0) - (sk[:, 1] / float(H)).view(kc, 1, 1)).to(p2.dtype)
 
             g1, b1 = self.film1(qk).chunk(2, dim=-1)
             h = p2.expand(kc, -1, -1, -1) * (1.0 + g1.view(kc, 64, 1, 1)) + b1.view(kc, 64, 1, 1)
-            h = self.dec_c1(torch.cat([h, dx_map.unsqueeze(1), dy_map.unsqueeze(1)], dim=1))
+            h = self.dec_c1(torch.cat([h, gk2, dx_map.unsqueeze(1), dy_map.unsqueeze(1)], dim=1))
 
             g2, b2 = self.film2(qk).chunk(2, dim=-1)
             h = h * (1.0 + g2.view(kc, 48, 1, 1)) + b2.view(kc, 48, 1, 1)

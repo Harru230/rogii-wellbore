@@ -2071,19 +2071,40 @@ def _compute_window_dup_cluster_features(
     tags = [_cand_source_tag(c) for c in cands_ordered]
     adj: list[list[int]] = [[] for _ in range(m)]
     reach = float(tau) + 1e-6
+    pts_sub = [np.asarray(c["pts_sampled"], dtype=np.float64)[::4] for c in cands_ordered]
+    trees: list[cKDTree | None] = []
+    bboxes: list[tuple[float, float, float, float] | None] = []
+    for p in pts_sub:
+        if len(p) == 0:
+            trees.append(None)
+            bboxes.append(None)
+        else:
+            trees.append(cKDTree(p, balanced_tree=False, compact_nodes=False))
+            lo = p.min(axis=0)
+            hi = p.max(axis=0)
+            bboxes.append((float(lo[0]), float(lo[1]), float(hi[0]), float(hi[1])))
+
     for i in range(m):
-        ci = cands_ordered[i]
-        pts_i = ci["pts_sampled"]
-        tree_i = ci.get("tree") or cKDTree(pts_i, balanced_tree=False, compact_nodes=False)
+        bi, ti = bboxes[i], trees[i]
+        if bi is None or ti is None:
+            continue
+        pts_i = pts_sub[i]
         for j in range(i + 1, m):
-            cj = cands_ordered[j]
-            pts_j = cj["pts_sampled"]
-            tree_j = cj.get("tree") or cKDTree(pts_j, balanced_tree=False, compact_nodes=False)
-            d_ij, _ = tree_j.query(pts_i, distance_upper_bound=reach)
+            bj, tj = bboxes[j], trees[j]
+            if bj is None or tj is None:
+                continue
+            if (
+                bi[0] > bj[2] + reach
+                or bi[2] < bj[0] - reach
+                or bi[1] > bj[3] + reach
+                or bi[3] < bj[1] - reach
+            ):
+                continue
+            d_ij, _ = tj.query(pts_i, distance_upper_bound=reach)
             cov_ij = float(np.isfinite(d_ij).mean())
             if cov_ij < bidir_ov_thr:
                 continue
-            d_ji, _ = tree_i.query(pts_j, distance_upper_bound=reach)
+            d_ji, _ = ti.query(pts_sub[j], distance_upper_bound=reach)
             cov_ji = float(np.isfinite(d_ji).mean())
             if cov_ji >= bidir_ov_thr:
                 adj[i].append(j)

@@ -47,6 +47,7 @@ from scripts.train_a100_convnext_v2 import atomic_torch_save, find  # noqa: E402
 from scripts.train_c1_fusion import (  # noqa: E402
     C1_SEL_GRID,
     _build_b11_worker,
+    _load_sliced_b11_records,
     _pack_c1_oof_predictions,
     _predict_pack_c1_well,
     _slice_stage_records,
@@ -305,23 +306,11 @@ def main() -> None:
     c1_anchor_per_well = {str(k): float(v) for k, v in c1_rep["stages"][anchor_stage]["per_well_pq"].items()}
     print(f"C1 anchor stage: {anchor_stage} | dev280_PQ={c1_anchor_pq:.4f} (mode_routed={mr_accepted})", flush=True)
 
-    # Step 1: Build b11 C1 records (identical to train_c1_fusion.py!)
-    print("\n=== Step 1: Building b11 C1 candidate records ===", flush=True)
-    b11_jobs = []
-    for wid in b11_wids:
-        v1_p = str(v1_dir / "b11_cache" / f"{wid}.pkl")
-        df2_p = str(v2_dir / "b11_dfv2_cache" / f"{wid}.pkl")
-        frz_p = str(v2_dir / "b11_rgb_frozen_c4b" / f"{wid}.pkl")
-        b11_jobs.append((wid, v1_p, df2_p, frz_p if (mr_accepted and os.path.isfile(frz_p)) else ""))
-
-    b11_union: list[dict[str, Any]] = []
-    with mp.get_context("spawn").Pool(processes=6, maxtasksperchild=16) as pool:
-        for _wid, wrs in pool.imap_unordered(_build_b11_worker, b11_jobs):
-            b11_union.extend(wrs)
-
+    # Step 1: Load cached per-well b11 union records from C1 (OOM-proof, zero rebuild!)
+    print("\n=== Step 1: Loading cached b11 C1 candidate records ===", flush=True)
     tags_full = frozenset({DF_MAIN_TAG, DF_ALT_TAG, DF_TWIN_TAG, DF2_MAIN_TAG, DF2_ALT_TAG, DF2_TWIN_TAG, "c4b_c10", "c4b_ens"})
-    b11_recs = _slice_stage_records(b11_union, tags_full, mode_routed_c4b=mr_accepted)
-    del b11_union
+    b11_rec_dir = v2_dir / "b11_union_recs"
+    b11_recs = _load_sliced_b11_records(b11_rec_dir, b11_wids, tags_full, mode_routed_c4b=mr_accepted)
     gc.collect()
 
     rec_map = {(str(wr["well_id"]), int(wr["k"])): wr for wr in b11_recs}
@@ -616,13 +605,7 @@ def main() -> None:
         mw = [pw[w] for w in dev_wids if mode_by_wid.get(w) == m and w in pw]
         by_mode[m] = {"n": len(mw), "pq": round(float(np.mean(mw)), 4) if mw else None}
 
-    common = [w for w in dev_wids if w in pw and w in c1_anchor_per_well]
-    boot_vs_c1 = paired_bootstrap(
-        np.asarray([c1_anchor_per_well[w] for w in common], dtype=np.float64),
-        np.asarray([pw[w] for w in common], dtype=np.float64),
-        n_boot=10000,
-        seed=SEED,
-    )
+    boot_vs_c1 = paired_bootstrap(c1_anchor_per_well, pw, dev_wids, seed=SEED)
     tshift = _test_shift_weighted_pq(pw, mode_by_wid, c1_anchor_per_well, seed=SEED)
     delta_dev = mean_pq - c1_anchor_pq
 

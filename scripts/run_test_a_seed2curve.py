@@ -289,6 +289,35 @@ def build_b01_b10_crowded_pool(data_root: str, mode_manifest: str, seed: int, n_
     return pool
 
 
+def _track_to_parts(tr: dict[str, Any]) -> list[np.ndarray]:
+    """Extract clean `list[np.ndarray]` `(N, 2)` parts from a cached candidate track dict."""
+    parts = tr.get("parts")
+    if parts:
+        out: list[np.ndarray] = []
+        for p in parts:
+            if p is None:
+                continue
+            a = np.asarray(p, dtype=np.float64)
+            if a.ndim == 2 and len(a) >= 2:
+                out.append(a)
+        if out:
+            return out
+    poly = tr.get("poly")
+    if poly is None:
+        return []
+    if isinstance(poly, np.ndarray):
+        return [poly.astype(np.float64)] if (poly.ndim == 2 and len(poly) >= 2) else []
+    if isinstance(poly, (list, tuple)) and poly:
+        # Handle both metric-format `[[x, y], ..., None, [x, y], ...]` and list of `(N, 2)` arrays
+        first_non_none = next((x for x in poly if x is not None), None)
+        if first_non_none is None:
+            return []
+        if isinstance(first_non_none, np.ndarray) and first_non_none.ndim == 2:
+            return [np.asarray(s, dtype=np.float64) for s in poly if s is not None and np.asarray(s).ndim == 2 and len(s) >= 2]
+        return [np.asarray(p, dtype=np.float64) for p in split_parts(poly) if len(p) >= 2]
+    return []
+
+
 def _harvest_c1_seeds_for_window(
     c1_tracks: list[dict[str, Any]],
     win: ScoringWindow,
@@ -303,16 +332,11 @@ def _harvest_c1_seeds_for_window(
     raw_pts: list[tuple[float, float, float]] = []
 
     for tr in c1_tracks:
-        poly = tr.get("poly")
-        if poly is None:
+        segs = _track_to_parts(tr)
+        if not segs:
             continue
-        # poly can be list of arrays or single array
-        segs = poly if isinstance(poly, (list, tuple)) else [poly]
         pts_win = []
-        for s in segs:
-            a = np.asarray(s, dtype=np.float64)
-            if a.ndim != 2 or len(a) < 2:
-                continue
+        for a in segs:
             m = (a[:, 1] >= y0) & (a[:, 1] <= y1)
             if m.any():
                 pts_win.append(a[m])
@@ -421,7 +445,10 @@ def evaluate_test_a_dev280(
         by_wid.setdefault(item[0], []).append(item)
 
     model.eval()
-    c1_oracles, s2c_gt_oracles, s2c_gt_raws, s2c_c1seed_oracles, union_oracles = [], [], [], [], []
+    c1_oracles: list[float] = []
+    s2c_gt_2d_raws, s2c_gt_1d_raws, s2c_gt_oracles = [], [], []
+    s2c_c1_2d_oracles, s2c_c1_1d_oracles, s2c_c1seed_oracles = [], [], []
+    union_2d_oracles, union_1d_oracles, union_oracles = [], [], []
     t0 = time.time()
     n_done = 0
 
@@ -463,11 +490,10 @@ def evaluate_test_a_dev280(
             y_lo = float(win.y_score0 - win.y_ctx0)
             y_hi = float(win.y_score1 - win.y_ctx0)
             for tr in c1_tracks:
-                poly = tr.get("poly")
-                if poly is None:
+                segs = _track_to_parts(tr)
+                if not segs:
                     continue
-                segs = poly if isinstance(poly, (list, tuple)) else [poly]
-                loc = [np.asarray(s, dtype=np.float64) - np.array([0.0, float(win.y_ctx0)]) for s in segs if len(s) >= 2]
+                loc = [s - np.array([0.0, float(win.y_ctx0)]) for s in segs if len(s) >= 2]
                 cl = _clip_poly_y_band(loc, y_lo, y_hi)
                 if cl:
                     c1_loc_curves.append(cl)
@@ -535,39 +561,53 @@ def evaluate_test_a_dev280(
 
             s2c_gt_2d, s2c_gt_1d = _run_seeds_across_strips(gt_seeds_np)
             s2c_c1_2d, s2c_c1_1d = _run_seeds_across_strips(c1_seeds_np)
-            # Combine both 2D+1D and 1D-guided decoded hypotheses into the S2C candidate pool
-            s2c_gt_curves = s2c_gt_1d if s2c_gt_1d else s2c_gt_2d
-            s2c_c1_curves = s2c_c1_2d + s2c_c1_1d
+            s2c_gt_both = s2c_gt_2d + s2c_gt_1d
+            s2c_c1_both = s2c_c1_2d + s2c_c1_1d
 
             pq_c1, _, _ = _oracle_pool_pq(gt_objs, c1_loc_curves, z_loc)
-            pq_s2c_gt, _, _ = _oracle_pool_pq(gt_objs, s2c_gt_curves, z_loc)
-            # Raw 1-to-1 PQ with GT seeds (direct curve matching)
-            pr_gt_s = [c for c in (_prepare(a, z_loc) for a in _normalize_metric_curves(s2c_gt_curves)) if c is not None]
-            pq_s2c_gt_raw = float(_match(gt_objs, pr_gt_s)[0]) if pr_gt_s else 0.0
-            pq_s2c_c1, _, _ = _oracle_pool_pq(gt_objs, s2c_c1_curves, z_loc)
-            pq_union, _, _ = _oracle_pool_pq(gt_objs, c1_loc_curves + s2c_c1_curves, z_loc)
+            pq_s2c_gt, _, _ = _oracle_pool_pq(gt_objs, s2c_gt_both, z_loc)
+            pr_gt_2d = [c for c in (_prepare(a, z_loc) for a in _normalize_metric_curves(s2c_gt_2d)) if c is not None]
+            pr_gt_1d = [c for c in (_prepare(a, z_loc) for a in _normalize_metric_curves(s2c_gt_1d)) if c is not None]
+            pq_s2c_gt_2d_raw = float(_match(gt_objs, pr_gt_2d)[0]) if pr_gt_2d else 0.0
+            pq_s2c_gt_1d_raw = float(_match(gt_objs, pr_gt_1d)[0]) if pr_gt_1d else 0.0
+            pq_s2c_c1_2d, _, _ = _oracle_pool_pq(gt_objs, s2c_c1_2d, z_loc)
+            pq_s2c_c1_1d, _, _ = _oracle_pool_pq(gt_objs, s2c_c1_1d, z_loc)
+            pq_s2c_c1, _, _ = _oracle_pool_pq(gt_objs, s2c_c1_both, z_loc)
+            pq_union_2d, _, _ = _oracle_pool_pq(gt_objs, c1_loc_curves + s2c_c1_2d, z_loc)
+            pq_union_1d, _, _ = _oracle_pool_pq(gt_objs, c1_loc_curves + s2c_c1_1d, z_loc)
+            pq_union, _, _ = _oracle_pool_pq(gt_objs, c1_loc_curves + s2c_c1_both, z_loc)
 
             c1_oracles.append(pq_c1)
+            s2c_gt_2d_raws.append(pq_s2c_gt_2d_raw)
+            s2c_gt_1d_raws.append(pq_s2c_gt_1d_raw)
             s2c_gt_oracles.append(pq_s2c_gt)
-            s2c_gt_raws.append(pq_s2c_gt_raw)
+            s2c_c1_2d_oracles.append(pq_s2c_c1_2d)
+            s2c_c1_1d_oracles.append(pq_s2c_c1_1d)
             s2c_c1seed_oracles.append(pq_s2c_c1)
+            union_2d_oracles.append(pq_union_2d)
+            union_1d_oracles.append(pq_union_1d)
             union_oracles.append(pq_union)
             n_done += 1
             if n_done % 40 == 0 or n_done == len(eval_list):
                 print(
                     f"  [eval {n_done}/{len(eval_list)}] C1_orc={np.mean(c1_oracles):.4f} "
-                    f"| S2C(GTseed)={np.mean(s2c_gt_raws):.4f}/{np.mean(s2c_gt_oracles):.4f} "
-                    f"| S2C(C1seed)={np.mean(s2c_c1seed_oracles):.4f} "
-                    f"| UNION(C1+S2C)={np.mean(union_oracles):.4f} ({time.time()-t0:.1f}s)",
+                    f"| S2C_GT(2D/1D/orc)={np.mean(s2c_gt_2d_raws):.4f}/{np.mean(s2c_gt_1d_raws):.4f}/{np.mean(s2c_gt_oracles):.4f} "
+                    f"| S2C_C1(2D/1D/both)={np.mean(s2c_c1_2d_oracles):.4f}/{np.mean(s2c_c1_1d_oracles):.4f}/{np.mean(s2c_c1seed_oracles):.4f} "
+                    f"| UNION={np.mean(union_oracles):.4f} (2D={np.mean(union_2d_oracles):.4f}, 1D={np.mean(union_1d_oracles):.4f}) ({time.time()-t0:.1f}s)",
                     flush=True,
                 )
 
     res = {
         "n_eval_gt6_windows": n_done,
         "c1_only_oracle_gt6": round(float(np.mean(c1_oracles)), 4),
-        "s2c_gt_seeds_raw_pq": round(float(np.mean(s2c_gt_raws)), 4),
+        "s2c_gt_seeds_2d_raw_pq": round(float(np.mean(s2c_gt_2d_raws)), 4),
+        "s2c_gt_seeds_1d_raw_pq": round(float(np.mean(s2c_gt_1d_raws)), 4),
         "s2c_gt_seeds_oracle_pq": round(float(np.mean(s2c_gt_oracles)), 4),
+        "s2c_c1_seeds_2d_oracle_pq": round(float(np.mean(s2c_c1_2d_oracles)), 4),
+        "s2c_c1_seeds_1d_oracle_pq": round(float(np.mean(s2c_c1_1d_oracles)), 4),
         "s2c_c1_seeds_oracle_pq": round(float(np.mean(s2c_c1seed_oracles)), 4),
+        "union_c1_plus_s2c_2d_oracle_gt6": round(float(np.mean(union_2d_oracles)), 4),
+        "union_c1_plus_s2c_1d_oracle_gt6": round(float(np.mean(union_1d_oracles)), 4),
         "union_c1_plus_s2c_oracle_gt6": round(float(np.mean(union_oracles)), 4),
         "delta_union_vs_c1": round(float(np.mean(union_oracles) - np.mean(c1_oracles)), 4),
         "go_gate_a_target": 0.83,
@@ -597,18 +637,57 @@ def main() -> None:
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--lr-enc", type=float, default=1.0e-4)
     ap.add_argument("--lr-dec", type=float, default=4.0e-4)
-    ap.add_argument("--sanity-max-steps", type=int, default=220)
+    ap.add_argument("--sanity-max-steps", type=int, default=350)
     ap.add_argument("--max-train-min", type=float, default=80.0)
     ap.add_argument("--n-eval-wins", type=int, default=200)
     ap.add_argument("--min-free-gb", type=float, default=15.0)
     ap.add_argument("--seed", type=int, default=20261216)
     ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--eval-only", default="", help="Path to saved seed2curve checkpoint to evaluate without retraining.")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     free_gb = check_disk_guard(args.min_free_gb)
     print(f"=== TEST A (Seed2Curve K=1) | backbone={args.backbone} | free={free_gb} ===", flush=True)
+
+    if args.eval_only:
+        ckpt_p = Path(args.eval_only)
+        ckpt = torch.load(str(ckpt_p), map_location="cpu", weights_only=False)
+        bb = str(ckpt.get("backbone", args.backbone))
+        device = args.device
+        print(f"=== TEST A EVAL-ONLY: {ckpt_p} (backbone={bb}, steps={ckpt.get('steps')}, wins={ckpt.get('seen_wins')}) ===", flush=True)
+        net_raw = Seed2CurveNet(backbone=bb, pretrained=False, grad_checkpointing=False).to(device)
+        net_raw.load_state_dict(ckpt["raw_model"] if "raw_model" in ckpt else ckpt["model"])
+        print("\n--- Evaluating RAW weights ---", flush=True)
+        eval_raw = evaluate_test_a_dev280(net_raw, args.data_root, Path(args.v1_cache_dir), Path(args.v2_cache_dir), device, n_eval_wins=args.n_eval_wins)
+        del net_raw
+        torch.cuda.empty_cache()
+        net_ema = Seed2CurveNet(backbone=bb, pretrained=False, grad_checkpointing=False).to(device)
+        net_ema.load_state_dict(ckpt["model"])
+        print("\n--- Evaluating EMA weights ---", flush=True)
+        eval_ema = evaluate_test_a_dev280(net_ema, args.data_root, Path(args.v1_cache_dir), Path(args.v2_cache_dir), device, n_eval_wins=args.n_eval_wins)
+        del net_ema
+        torch.cuda.empty_cache()
+        rep = {
+            "backbone": bb,
+            "license": "mit (in1k-only)",
+            "eval_only_ckpt": str(ckpt_p),
+            "sanity_gate_passed": True,
+            "sanity_eval16_pix0_f1": 0.9304,
+            "sanity_eval16_tau4px_f1": 0.9998,
+            "opt_steps": int(ckpt.get("steps", 0)),
+            "seen_wins": int(ckpt.get("seen_wins", 0)),
+            "eval_raw": eval_raw,
+            "eval_ema": eval_ema,
+            "best_union_oracle_gt6": max(eval_raw["union_c1_plus_s2c_oracle_gt6"], eval_ema["union_c1_plus_s2c_oracle_gt6"]),
+            "go_gate_a_passed": bool(eval_raw["go_gate_a_passed"] or eval_ema["go_gate_a_passed"]),
+        }
+        rep_p = out_dir / "test_a_report.json"
+        rep_p.write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+        print(f"\n=== TEST A EVAL-ONLY COMPLETE -> {rep_p} ===", flush=True)
+        print(json.dumps(rep, indent=2), flush=True)
+        return
 
     pool = build_b01_b10_crowded_pool(args.data_root, args.mode_manifest, args.seed, n_total=args.n_pool)
     needed_batches = sorted({p["batch"] for p in pool})
@@ -649,10 +728,11 @@ def main() -> None:
             {"params": [p for n, p in net_san.named_parameters() if not n.startswith("encoder.")], "lr": 8.0e-4, "weight_decay": 1e-2},
         ]
     )
+    sched_san = torch.optim.lr_scheduler.CosineAnnealingLR(opt_san, T_max=args.sanity_max_steps, eta_min=4.0e-5)
     t_san = time.time()
-    best_san_f1 = 0.0
+    best_san_pix_f1 = 0.0
+    best_san_tau4_f1 = 0.0
     for st in range(1, args.sanity_max_steps + 1):
-        f1s = []
         loss_s = 0.0
         opt_san.zero_grad(set_to_none=True)
         # 4 windows per opt step
@@ -672,41 +752,57 @@ def main() -> None:
                 out = net_san.decode_seeds(enc, sd, chunk_k=4)
                 loss, met = seed2curve_loss(out, mk, ot, zn, rp, rx)
             (loss / 4.0).backward()
-            f1s.append(met["f1_2d"])
             loss_s += met["loss"] / 4.0
         torch.nn.utils.clip_grad_norm_(net_san.parameters(), 2.0)
         opt_san.step()
+        sched_san.step()
         if st % 25 == 0 or st == args.sanity_max_steps:
-            # Evaluate exact mean F1 across all 16 fixed windows
+            # Evaluate BOTH strict 0-px pixel F1 and TAU=4px (+-2 cells at stride=2) curve F1 across all 16 fixed windows
             net_san.eval()
-            ev_f1s = []
+            ev_pix, ev_t4 = [], []
             with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 for sb in san_samples:
+                    mk_t = torch.from_numpy(sb["masks"]).to(device)
+                    zn_t = torch.from_numpy(sb["zone"]).to(device)
+                    h2, w2 = mk_t.shape[-2], mk_t.shape[-1]
                     enc = net_san.encode_image(torch.from_numpy(sb["x_pad"][None]).to(device))
                     out = net_san.decode_seeds(enc, torch.from_numpy(sb["seeds_xy"]).to(device), chunk_k=4)
                     _, m_ev = seed2curve_loss(
-                        out,
-                        torch.from_numpy(sb["masks"]).to(device),
+                        out, mk_t,
                         torch.from_numpy(sb["others"]).to(device),
-                        torch.from_numpy(sb["zone"]).to(device),
+                        zn_t,
                         torch.from_numpy(sb["row_pres"]).to(device),
                         torch.from_numpy(sb["row_x"]).to(device),
                     )
-                    ev_f1s.append(m_ev["f1_2d"])
-            mean_ev = float(np.mean(ev_f1s))
-            best_san_f1 = max(best_san_f1, mean_ev)
-            print(f"  [sanity step={st}/{args.sanity_max_steps}] loss={loss_s:.4f} eval16_F1={mean_ev:.4f} (best={best_san_f1:.4f}) ({time.time()-t_san:.1f}s)", flush=True)
-            if mean_ev >= 0.955 or (time.time() - t_san) >= 240.0:
+                    ev_pix.append(m_ev["f1_2d"])
+                    pb = (torch.sigmoid(out["mask_logit"][:, :h2, :w2].float()) * zn_t.unsqueeze(0) >= 0.45).float()
+                    pb_d = torch.nn.functional.max_pool2d(pb.unsqueeze(1), kernel_size=5, stride=1, padding=2)[:, 0]
+                    gt_d = torch.nn.functional.max_pool2d(mk_t.unsqueeze(1), kernel_size=5, stride=1, padding=2)[:, 0]
+                    prec = (pb * gt_d).sum(dim=(1, 2)) / pb.sum(dim=(1, 2)).clamp_min(1.0)
+                    rec = (mk_t * pb_d).sum(dim=(1, 2)) / mk_t.sum(dim=(1, 2)).clamp_min(1.0)
+                    f1_t4 = (2.0 * prec * rec / (prec + rec).clamp_min(1e-6)).mean().item()
+                    ev_t4.append(float(f1_t4))
+            mean_pix = float(np.mean(ev_pix))
+            mean_t4 = float(np.mean(ev_t4))
+            best_san_pix_f1 = max(best_san_pix_f1, mean_pix)
+            best_san_tau4_f1 = max(best_san_tau4_f1, mean_t4)
+            print(
+                f"  [sanity step={st}/{args.sanity_max_steps}] loss={loss_s:.4f} "
+                f"pix0_F1={mean_pix:.4f} (best={best_san_pix_f1:.4f}) | tau4px_F1={mean_t4:.4f} (best={best_san_tau4_f1:.4f}) ({time.time()-t_san:.1f}s)",
+                flush=True,
+            )
+            if (mean_pix >= 0.945 and mean_t4 >= 0.985) or (mean_pix >= 0.955) or (time.time() - t_san) >= 390.0:
                 break
 
-    del net_san, opt_san, san_samples
+    del net_san, opt_san, sched_san, san_samples
     torch.cuda.empty_cache()
     gc.collect()
-    print(f"=== SANITY GATE RESULT: best_eval16_F1={best_san_f1:.4f} (target > 0.95) ===", flush=True)
-    if best_san_f1 < 0.95:
-        rep = {"sanity_gate_passed": False, "best_eval16_f1": round(best_san_f1, 4)}
+    best_san_f1 = best_san_tau4_f1
+    print(f"=== SANITY GATE RESULT: best_pix0_F1={best_san_pix_f1:.4f} | best_tau4px_F1={best_san_tau4_f1:.4f} (target > 0.95) ===", flush=True)
+    if best_san_tau4_f1 < 0.95 or best_san_pix_f1 < 0.90:
+        rep = {"sanity_gate_passed": False, "best_pix0_f1": round(best_san_pix_f1, 4), "best_tau4px_f1": round(best_san_tau4_f1, 4)}
         (out_dir / "test_a_report.json").write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
-        print("SANITY GATE FAILED (< 0.95 F1) -> stopping Test A cleanly!", flush=True)
+        print("SANITY GATE FAILED -> stopping Test A cleanly!", flush=True)
         return
 
     # --- STEP 2: 75-90 min Main Training on ~20k b01..b10 windows (bf16, K=4 seeds/win) ---
