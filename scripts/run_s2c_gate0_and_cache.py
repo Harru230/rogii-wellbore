@@ -194,7 +194,8 @@ def cache_cohort_compact_1d(args: argparse.Namespace) -> None:
 
     b11_df = pd.read_csv(Path(args.data_root) / "train_curves_b11.csv", dtype={"id": str})
     b12_df = pd.read_csv(Path(args.data_root) / "train_curves_b12.csv", dtype={"id": str})
-    _s80, _f200, dev280, holdout135 = p4b.split_b12_cohorts(b12_df, seed=20261216)
+    from scripts.train_denseflux_fusion_ranker import SEED
+    _s80, _f200, dev280, holdout135 = p4b.split_b12_cohorts(b12_df, seed=SEED)
     assert set(dev280["id"]).isdisjoint(set(holdout135["id"])), "holdout135 leak!"
 
     c1_b11 = pickle.loads((Path(args.v2_dir) / "c1_b11_preds_cache.pkl").read_bytes()) if (Path(args.v2_dir) / "c1_b11_preds_cache.pkl").is_file() else {}

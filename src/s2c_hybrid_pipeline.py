@@ -492,7 +492,12 @@ def compute_dynamic_features(
 
     # Exclusive ink
     excl_ink_mean, excl_ink_sum = 0.0, 0.0
-    if ink_map is not None and excl.any():
+    if cand.get("ink_row") is not None and excl.any():
+        # precomputed ink sampled along the candidate (one value per stride row)
+        vals = np.asarray(cand["ink_row"], dtype=np.float32)[:h2][excl[: len(cand["ink_row"])]] if len(cand["ink_row"]) >= h2 else np.zeros(1, dtype=np.float32)
+        excl_ink_mean = float(vals.mean()) if len(vals) else 0.0
+        excl_ink_sum = float(vals.sum())
+    elif ink_map is not None and excl.any():
         ih, iw = ink_map.shape
         rys = np.where(excl)[0]
         ys = np.clip(np.round(rys * stride).astype(int), 0, ih - 1)
