@@ -685,40 +685,235 @@ def build_and_verify_submission_zip(sample_csv: Path) -> dict[str, Any]:
     return stats
 
 
+def _c1_gpu_only(rgb: np.ndarray, models: dict[str, Any], tile_batch: int = 16):
+    dev = models["device"]
+    try:
+        maps = predict_well_5maps_in_memory(rgb, models["v1_net"], models["v2_net"], dev, batch_sz=tile_batch)
+    except torch.cuda.OutOfMemoryError:
+        torch.cuda.empty_cache()
+        maps = predict_well_5maps_in_memory(rgb, models["v1_net"], models["v2_net"], dev, batch_sz=max(1, tile_batch // 4))
+    df1_packs = run_denseflux_gpu_only(rgb, maps, models["df1_net"], dev)
+    df2_packs = run_denseflux_gpu_only(rgb, maps, models["df2_net"], dev)
+    return maps, df1_packs, df2_packs
+
+
+def _c1_cpu_decode(wid: str, rgb: np.ndarray, w: int, h: int, mode: str, maps: Any, df1_packs: Any, df2_packs: Any, c1_ranker: Any) -> dict[int, Any]:
+    df1_tracks = decode_denseflux_packs_to_tracks(rgb, maps, df1_packs, enable_multi_thr=True, enable_twins=True)
+    del df1_packs
+    df2_tracks = decode_denseflux_packs_to_tracks(
+        rgb, maps, df2_packs, enable_multi_thr=True, enable_twins=True,
+        bridge_mode=True, extra_bridge_view=True, crowded_twins=True, tag_prefix="df2",
+    )
+    del df2_packs
+    c10_tracks, ens_tracks = _extract_c4b_tracks_only(rgb, maps)
+    del maps
+    all_trs = union_tracks(df1_tracks, df2_tracks, c10_tracks, ens_tracks, [])
+    win_cands = extract_window_candidates(list(all_trs), img_w=int(w), min_win_arc=50.0)
+    wr_full = []
+    for k, cands in sorted(win_cands.items()):
+        if not cands:
+            continue
+        for c in cands:
+            c.pop("tree", None)
+            t_idx = c.get("track_idx")
+            if t_idx is not None and 0 <= int(t_idx) < len(all_trs):
+                dm = all_trs[int(t_idx)].get("df_meta")
+                if dm is not None:
+                    c["df_meta"] = dm
+        wr_full.append({"well_id": str(wid), "k": int(k), "n_gt": 0, "mode": mode, "cands": cands})
+    recs = _slice_stage_records(wr_full, TAGS_S4, mode_routed_c4b=False)
+    c1_wins: dict[int, Any] = {}
+    for k, c_ord, r1, r2, est_ngt in c1_ranker.score_well_windows_batched(recs):
+        c1_wins[int(k)] = pack_window(c_ord, r1.tolist(), r2.tolist(), float(est_ngt))
+    del df1_tracks, df2_tracks, c10_tracks, ens_tracks, all_trs, wr_full, recs
+    return c1_wins
+
+
+def _finish_s2c_and_pool(wid: str, rgb: np.ndarray, w: int, h: int, mode: str, c1_wins: dict[int, Any], models: dict[str, Any]) -> dict[str, Any]:
+    dev = models["device"]
+    zone = np.array([[0.0, 0.0, float(w), float(h)]], dtype=np.float64)
+    z_arr = np.array([[0.0, 0.0, float(w), float(h)]], dtype=np.float32)
+    plan = plan_scoring_windows(h, z_arr, window_h=1600, context=64)
+    s2c_by_k: dict[int, Any] = {int(win.y_score0 // WINDOW): win for win in plan}
+    s2c_clusters: dict[int, list] = {}
+    s2c_seeds: dict[int, list] = {}
+    for k, win in sorted(s2c_by_k.items()):
+        crop = rgb[win.y_ctx0 : win.y_ctx1]
+        pw = c1_wins.get(k)
+        c1c = []
+        if pw:
+            keep = [c for c in pw["cands"] if c["rank_r2"] < NSEED_CANDS or c["a1_sel"]]
+            c1c = [{"parts": c["parts"], "score": c["r2"]} for c in keep]
+        p1_seeds = select_pass1_isolated_seeds(c1c, win_h=crop.shape[0], win_w=crop.shape[1], y_ctx0=win.y_ctx0, seeds_per_curve=2, max_seeds=48)
+        p1_recs = infer_strip_batched(models["s2c_net"], crop, p1_seeds, pass_id=1, device=dev)
+        ink_proxy = 1.0 - crop.mean(axis=2).astype(np.float32) / 255.0
+        p2_seeds = select_pass2_residual_seeds(ink_proxy, p1_recs, mode=mode)
+        p2_recs = infer_strip_batched(models["s2c_net"], crop, p2_seeds, pass_id=2, device=dev)
+        seeds_out = [
+            (float(rec["seed_xy"][0]), float(rec["seed_xy"][1]), float(rec["ann"]), float(rec["f1"]), int(rec["pass_id"]))
+            for rec in (p1_recs + p2_recs)
+        ]
+        cl = greedy_medoid_cluster(p1_recs + p2_recs)
+        for c in cl:
+            c.pop("parts", None)
+            c["x_px"] = np.asarray(c["x_px"], dtype=np.float32)
+            c["pres_prob"] = np.asarray(c["pres_prob"], dtype=np.float16)
+        s2c_clusters[k] = cl
+        s2c_seeds[k] = seeds_out
+
+    ya_min = math.floor(float(zone[:, 1].min()) / WINDOW) * WINDOW
+    yb_max = float(zone[:, 3].max())
+    wins_out: dict[int, Any] = {}
+    for ya in np.arange(ya_min, yb_max, WINDOW):
+        zc = zone.copy()
+        zc[:, 1] = np.maximum(zc[:, 1], ya)
+        zc[:, 3] = np.minimum(zc[:, 3], ya + WINDOW)
+        zc = zc[zc[:, 3] > zc[:, 1]]
+        if len(zc) == 0:
+            continue
+        k = int(ya // WINDOW)
+        y0, y1 = float(ya), float(ya + WINDOW)
+        yctx0 = int(max(0, ya - 64))
+        cands: list[dict[str, Any]] = []
+        pw = c1_wins.get(k)
+        est_ngt = float(pw["est_ngt"]) if pw else 0.0
+        if pw:
+            for c in pw["cands"]:
+                parts = clip_parts(c["parts"], y0, y1)
+                if not parts or _prepare(parts, zc) is None:
+                    continue
+                cands.append({
+                    "src": 1, "parts": parts, "ann": c["r2"], "f1": c["r1"],
+                    "cycle_consistency": 1.0, "cluster_size": 1, "seed_y_span": 0.0,
+                    "pass_id": 0, "is_c1": 1, "best_c1_f1": 1.0,
+                    "a1_sel": int(c["a1_sel"]), "c1_rank": int(c["rank_r2"]),
+                })
+        n_c1 = len(cands)
+        if k in s2c_by_k:
+            win = s2c_by_k[k]
+            cl = list(s2c_clusters.get(k, []))
+            cl.sort(key=lambda c: -float(c["ann"]) * float(c["f1"]))
+            for c in cl[:40]:
+                parts = s2c_parts(np.asarray(c["x_px"], dtype=np.float32), np.asarray(c["pres_prob"], dtype=np.float32), win.y_ctx0, y0, y1)
+                if not parts or _prepare(parts, zc) is None:
+                    continue
+                cands.append({
+                    "src": 0, "parts": parts, "ann": float(c["ann"]), "f1": float(c["f1"]),
+                    "cycle_consistency": float(c["cycle_consistency"]), "cluster_size": int(c["cluster_size"]),
+                    "seed_y_span": float(c["seed_y_span"]), "pass_id": int(c["pass_id"]),
+                    "is_c1": 0, "best_c1_f1": 0.0, "a1_sel": 0, "c1_rank": -1,
+                })
+        if cands:
+            crop = rgb[yctx0 : min(h, int(y1) + 64)].mean(axis=2).astype(np.float32)
+            ink = 1.0 - crop / 255.0
+            for c in cands:
+                xr = rasterize_parts(c["parts"], yctx0)
+                act = xr != INACT
+                xf = xr.astype(np.float32) / 8.0
+                c["x_u16"] = xr
+                ir = np.zeros(H2, dtype=np.float16)
+                rows = np.nonzero(act)[0]
+                if len(rows):
+                    ys = np.clip(np.rint(rows * STRIDE).astype(int), 0, ink.shape[0] - 1)
+                    xs = np.clip(np.rint(xf[rows]).astype(int), 0, ink.shape[1] - 1)
+                    ir[rows] = ink[ys, xs]
+                c["ink_row"] = ir
+                r_top = int((y0 - yctx0) / STRIDE)
+                r_bot = int((y1 - yctx0) / STRIDE)
+                c["cont_top"] = float(act[max(0, r_top) : r_top + 6].any())
+                c["cont_bot"] = float(act[max(0, r_bot - 6) : r_bot + 1].any())
+        wins_out[k] = {
+            "y0": y0, "y1": y1, "yctx0": yctx0, "n_gt": 0,
+            "est_ngt": est_ngt, "n_c1": n_c1, "cands": cands,
+            "F": np.zeros((len(cands), 0), dtype=np.float16),
+            "seeds": s2c_seeds.get(k, []),
+        }
+    return {"wid": wid, "mode": mode, "W": int(w), "H": int(h), "wins": wins_out}
+
+
 def run_test(models: dict[str, Any], limit: int = 0) -> None:
-    print("\n=== STEP 4: 1,000-WELL TEST INFERENCE (LPT, atomic resume, zero 2D maps on disk) ===", flush=True)
+    from concurrent.futures import ThreadPoolExecutor
+
+    print("\n=== STEP 4: 1,000-WELL TEST INFERENCE (LPT, async GPU->CPU overlap, zero 2D maps on disk) ===", flush=True)
     TEST_POOL_DIR.mkdir(parents=True, exist_ok=True)
     TEST_PRED_DIR.mkdir(parents=True, exist_ok=True)
     items = list_test_tiffs_lpt()
     print(f"[test] found {len(items)} TIFFs | widest={items[0][0]} W={items[0][2]} H={items[0][3]} mode={items[0][4]}", flush=True)
     if limit:
         items = items[:limit]
+    total_wins = sum(math.ceil(t[3] / 1600) for t in items)
+    pending = [
+        (idx, wid, img_p, w, h, mode)
+        for idx, (wid, img_p, w, h, mode) in enumerate(items, 1)
+        if not ((TEST_POOL_DIR / f"{wid}.pkl").is_file() and (TEST_PRED_DIR / f"{wid}.json").is_file())
+    ]
+    done_wins = total_wins - sum(math.ceil(t[4] / 1600) for t in pending)
+    print(f"[test] total_wins={total_wins} already_done_wins={done_wins} pending_wells={len(pending)}", flush=True)
+
     t0 = time.time()
     n_run = 0
-    for idx, (wid, img_p, w, h, mode) in enumerate(items, 1):
-        pool_dst = TEST_POOL_DIR / f"{wid}.pkl"
-        pred_dst = TEST_PRED_DIR / f"{wid}.json"
-        if pool_dst.is_file() and pred_dst.is_file():
-            continue
-        if free_gb("/mnt/e") < 8.0:
-            raise RuntimeError(f"LOW DISK GUARD on /mnt/e: {free_gb('/mnt/e'):.2f} GB free!")
-        pool_raw = build_hybrid_well_in_memory(wid, img_p, models, zone_str=None, curves_str=None)
-        pred_json, _, _ = score_and_pack_well(pool_raw, models, run_alt=False)
-        atomic_text(pred_dst, pred_json)
-        atomic_pickle(pool_dst, pool_raw)
+    run_wins = 0
+    c1_ex = ThreadPoolExecutor(max_workers=1)
+    pack_ex = ThreadPoolExecutor(max_workers=1)
+    pending_c1 = None
+    pending_pack = None
+
+    def _drain_pack():
+        nonlocal pending_pack, n_run, done_wins, run_wins
+        if pending_pack is None:
+            return
+        fut, p_idx, p_wid, p_w, p_h, p_mode = pending_pack
+        fut.result()
+        pending_pack = None
         n_run += 1
-        del pool_raw
-        gc.collect()
-        if idx <= 10 or idx % 10 == 0 or idx == len(items) or n_run == 1:
+        nw = math.ceil(p_h / 1600)
+        done_wins += nw
+        run_wins += nw
+        if p_idx <= 10 or p_idx % 10 == 0 or p_idx == len(items) or n_run == 1:
             dt = time.time() - t0
-            spw = dt / max(1, n_run)
-            rem = len(items) - idx
-            eta_h = (rem * spw) / 3600.0
+            spw_win = dt / max(1, run_wins)
+            rem_wins = total_wins - done_wins
+            eta_h = (rem_wins * spw_win) / 3600.0
             print(
-                f"[test] {idx}/{len(items)} (run={n_run}) last={wid}({mode},{w}x{h}) "
-                f"{spw:.1f}s/w ETA={eta_h:.2f}h RSS={peak_gb():.2f}G free_E={free_gb():.1f}G",
+                f"[test] {p_idx}/{len(items)} (run={n_run}) last={p_wid}({p_mode},{p_w}x{p_h},{nw}w) "
+                f"wins={done_wins}/{total_wins} {spw_win:.2f}s/win ETA={eta_h:.2f}h RSS={peak_gb():.2f}G free_E={free_gb():.1f}G",
                 flush=True,
             )
+
+    def _pack_and_save(p_wid: str, pool_raw: dict[str, Any]) -> None:
+        pred_json, _, _ = score_and_pack_well(pool_raw, models, run_alt=False)
+        atomic_text(TEST_PRED_DIR / f"{p_wid}.json", pred_json)
+        atomic_pickle(TEST_POOL_DIR / f"{p_wid}.pkl", pool_raw)
+        del pool_raw
+        gc.collect()
+
+    def _drain_c1():
+        nonlocal pending_c1, pending_pack
+        if pending_c1 is None:
+            return
+        fut, p_idx, p_wid, p_rgb, p_w, p_h, p_mode = pending_c1
+        c1_wins = fut.result()
+        pending_c1 = None
+        pool_raw = _finish_s2c_and_pool(p_wid, p_rgb, p_w, p_h, p_mode, c1_wins, models)
+        del p_rgb, c1_wins
+        _drain_pack()
+        pending_pack = (pack_ex.submit(_pack_and_save, p_wid, pool_raw), p_idx, p_wid, p_w, p_h, p_mode)
+
+    try:
+        for idx, wid, img_p, w, h, mode in pending:
+            if free_gb("/mnt/e") < 8.0:
+                raise RuntimeError(f"LOW DISK GUARD on /mnt/e: {free_gb('/mnt/e'):.2f} GB free!")
+            rgb, rw, rh, rmode = load_rgb_safe(img_p)
+            maps, df1_packs, df2_packs = _c1_gpu_only(rgb, models, tile_batch=16)
+            _drain_c1()
+            fut_c1 = c1_ex.submit(_c1_cpu_decode, wid, rgb, rw, rh, rmode, maps, df1_packs, df2_packs, models["c1_ranker"])
+            pending_c1 = (fut_c1, idx, wid, rgb, rw, rh, rmode)
+            del maps, df1_packs, df2_packs
+        _drain_c1()
+        _drain_pack()
+    finally:
+        c1_ex.shutdown(wait=True)
+        pack_ex.shutdown(wait=True)
 
     sample_csv = TEST_IMG_ROOT / "sample_submission.csv"
     if not sample_csv.is_file():
