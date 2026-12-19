@@ -903,12 +903,28 @@ def run_test(models: dict[str, Any], limit: int = 0) -> None:
         for idx, wid, img_p, w, h, mode in pending:
             if free_gb("/mnt/e") < 8.0:
                 raise RuntimeError(f"LOW DISK GUARD on /mnt/e: {free_gb('/mnt/e'):.2f} GB free!")
+            is_giant = (w * h > 200_000_000) or (w > 2500)
+            if is_giant:
+                _drain_c1()
+                _drain_pack()
             rgb, rw, rh, rmode = load_rgb_safe(img_p)
             maps, df1_packs, df2_packs = _c1_gpu_only(rgb, models, tile_batch=16)
             _drain_c1()
-            fut_c1 = c1_ex.submit(_c1_cpu_decode, wid, rgb, rw, rh, rmode, maps, df1_packs, df2_packs, models["c1_ranker"])
-            pending_c1 = (fut_c1, idx, wid, rgb, rw, rh, rmode)
-            del maps, df1_packs, df2_packs
+            if is_giant:
+                c1_wins = _c1_cpu_decode(wid, rgb, rw, rh, rmode, maps, df1_packs, df2_packs, models["c1_ranker"])
+                del maps, df1_packs, df2_packs
+                gc.collect()
+                pool_raw = _finish_s2c_and_pool(wid, rgb, rw, rh, rmode, c1_wins, models)
+                del rgb, c1_wins
+                gc.collect()
+                _drain_pack()
+                pending_pack = (pack_ex.submit(_pack_and_save, wid, pool_raw), idx, wid, rw, rh, rmode)
+                _drain_pack()
+                torch.cuda.empty_cache()
+            else:
+                fut_c1 = c1_ex.submit(_c1_cpu_decode, wid, rgb, rw, rh, rmode, maps, df1_packs, df2_packs, models["c1_ranker"])
+                pending_c1 = (fut_c1, idx, wid, rgb, rw, rh, rmode)
+                del maps, df1_packs, df2_packs
         _drain_c1()
         _drain_pack()
     finally:
