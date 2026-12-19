@@ -709,7 +709,7 @@ def run_test(models: dict[str, Any], limit: int = 0) -> None:
         n_run += 1
         del pool_raw
         gc.collect()
-        if idx % 10 == 0 or idx == len(items) or n_run == 1:
+        if idx <= 10 or idx % 10 == 0 or idx == len(items) or n_run == 1:
             dt = time.time() - t0
             spw = dt / max(1, n_run)
             rem = len(items) - idx
