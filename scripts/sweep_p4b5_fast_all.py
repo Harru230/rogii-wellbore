@@ -363,13 +363,13 @@ def main() -> None:
 
     t0 = time.time()
     done_mpx = 0.0
-    ex = ThreadPoolExecutor(max_workers=6)
+    ex = ThreadPoolExecutor(max_workers=2)
     inflight: list[Any] = []
 
     def _finish_one(fut, wid: str, w: int, h: int, m: str, idx: int) -> None:
         pj, nc = fut.result()
         atomic_text(P4B5_FAST_DIR / f"{wid}.json", pj)
-        if idx <= 3 or idx % 25 == 0 or idx == len(pending):
+        if idx <= 3 or idx % 10 == 0 or idx == len(pending):
             dt = time.time() - t0
             rate = done_mpx / max(1e-6, dt)
             rem_m = ((tot_mpx - done_mpx) / max(1e-6, rate)) / 60.0
@@ -389,7 +389,7 @@ def main() -> None:
             rgb, rw, rh, rmode = load_rgb_safe(img_p)
             maps = predict_5maps_1pass_bucketed(rgb, m1, m2, dev, batch_sz=a.batch_sz)
             done_mpx += area / 1e6
-            if len(inflight) >= 6:
+            if len(inflight) >= 2:
                 f0, w0, rw0, rh0, rm0, i0 = inflight.pop(0)
                 _finish_one(f0, w0, rw0, rh0, rm0, i0)
             inflight.append((ex.submit(_job, wid, rgb, maps, rw), wid, rw, rh, rmode, idx))
