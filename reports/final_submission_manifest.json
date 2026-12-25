@@ -1,0 +1,22 @@
+{
+ "path": "/mnt/e/rogii_submissions/submission_s2c_p4b5_final2353.csv.zip",
+ "rows": 1000,
+ "unique_ids": 1000,
+ "id_match_sample": true,
+ "n_s2c_full_355": 355,
+ "n_s2c_fast": 59,
+ "n_s4_fast": 0,
+ "n_p4b5_ranked": 522,
+ "n_total_s2c": 414,
+ "n_total_ranked": 936,
+ "n_unranked_c4b_left": 64,
+ "n_missing": 0,
+ "valid_json": 1000,
+ "non_empty": 1000,
+ "min_curves": 1,
+ "med_curves": 5.0,
+ "max_curves": 43,
+ "testzip_ok": true,
+ "size_mb": 306.37,
+ "sha256": "fe6a8f8ec5215226067a20c8f770e073f312e7a08ff28ed10cf0fc22501be2eb"
+}

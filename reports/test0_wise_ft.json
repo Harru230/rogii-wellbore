@@ -1,0 +1,143 @@
+[
+  {
+    "name": "frozen_v2",
+    "weights": "/home/adamp/rogii_weights/convnext_tiny_v2_b01_b10_ema.pt",
+    "elapsed_s": 167.7,
+    "modes": {
+      "RGBA": {
+        "n_pts": 258901,
+        "c10_mean": 0.7651,
+        "rec_045": 94.63,
+        "rec_060": 88.48,
+        "hn_fp_045_pct": 0.373,
+        "iz_iou": 0.9226,
+        "tan_p50_deg": 18.36,
+        "reeb_pq": 0.8648
+      },
+      "RGB": {
+        "n_pts": 222069,
+        "c10_mean": 0.7093,
+        "rec_045": 88.9,
+        "rec_060": 77.56,
+        "hn_fp_045_pct": 1.883,
+        "iz_iou": 0.7782,
+        "tan_p50_deg": 11.48,
+        "reeb_pq": 0.7879
+      },
+      "P": {
+        "n_pts": 183889,
+        "c10_mean": 0.6629,
+        "rec_045": 83.27,
+        "rec_060": 72.3,
+        "hn_fp_045_pct": 0.906,
+        "iz_iou": 0.8172,
+        "tan_p50_deg": 12.67,
+        "reeb_pq": 0.6893
+      },
+      "1": {
+        "n_pts": 162513,
+        "c10_mean": 0.5624,
+        "rec_045": 74.01,
+        "rec_060": 54.62,
+        "hn_fp_045_pct": 0.414,
+        "iz_iou": 0.8807,
+        "tan_p50_deg": 8.77,
+        "reeb_pq": 0.7404
+      }
+    }
+  },
+  {
+    "name": "wise50",
+    "weights": "/mnt/e/rogii_cache/v2_bilevel_ft/convnext_tiny_v2_wise_ft_50.pt",
+    "elapsed_s": 162.9,
+    "modes": {
+      "RGBA": {
+        "n_pts": 258901,
+        "c10_mean": 0.762,
+        "rec_045": 94.62,
+        "rec_060": 88.28,
+        "hn_fp_045_pct": 0.308,
+        "iz_iou": 0.9137,
+        "tan_p50_deg": 18.39,
+        "reeb_pq": 0.8737
+      },
+      "RGB": {
+        "n_pts": 222069,
+        "c10_mean": 0.7094,
+        "rec_045": 89.09,
+        "rec_060": 77.73,
+        "hn_fp_045_pct": 1.931,
+        "iz_iou": 0.7767,
+        "tan_p50_deg": 11.55,
+        "reeb_pq": 0.7683
+      },
+      "P": {
+        "n_pts": 183889,
+        "c10_mean": 0.6656,
+        "rec_045": 83.71,
+        "rec_060": 73.1,
+        "hn_fp_045_pct": 1.015,
+        "iz_iou": 0.8363,
+        "tan_p50_deg": 12.71,
+        "reeb_pq": 0.7124
+      },
+      "1": {
+        "n_pts": 162513,
+        "c10_mean": 0.571,
+        "rec_045": 75.55,
+        "rec_060": 56.75,
+        "hn_fp_045_pct": 0.426,
+        "iz_iou": 0.8778,
+        "tan_p50_deg": 8.75,
+        "reeb_pq": 0.7495
+      }
+    }
+  },
+  {
+    "name": "wise35",
+    "weights": "/mnt/e/rogii_cache/v2_bilevel_ft/convnext_tiny_v2_wise_ft_35.pt",
+    "elapsed_s": 162.6,
+    "modes": {
+      "RGBA": {
+        "n_pts": 258901,
+        "c10_mean": 0.763,
+        "rec_045": 94.64,
+        "rec_060": 88.37,
+        "hn_fp_045_pct": 0.326,
+        "iz_iou": 0.9168,
+        "tan_p50_deg": 18.38,
+        "reeb_pq": 0.861
+      },
+      "RGB": {
+        "n_pts": 222069,
+        "c10_mean": 0.7095,
+        "rec_045": 89.05,
+        "rec_060": 77.71,
+        "hn_fp_045_pct": 1.917,
+        "iz_iou": 0.7771,
+        "tan_p50_deg": 11.53,
+        "reeb_pq": 0.7648
+      },
+      "P": {
+        "n_pts": 183889,
+        "c10_mean": 0.665,
+        "rec_045": 83.64,
+        "rec_060": 72.92,
+        "hn_fp_045_pct": 0.978,
+        "iz_iou": 0.8317,
+        "tan_p50_deg": 12.7,
+        "reeb_pq": 0.7113
+      },
+      "1": {
+        "n_pts": 162513,
+        "c10_mean": 0.5687,
+        "rec_045": 75.2,
+        "rec_060": 56.17,
+        "hn_fp_045_pct": 0.423,
+        "iz_iou": 0.8791,
+        "tan_p50_deg": 8.76,
+        "reeb_pq": 0.7405
+      }
+    }
+  }
+]

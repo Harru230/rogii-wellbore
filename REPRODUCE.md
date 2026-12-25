@@ -1,44 +1,66 @@
-# Reproducibility Guide — ROGII Wellbore Curves Recognition
+# Reproduction Guide
 
-## 1. Environment, Seeds & Commercial-Clean Licenses
-- **Deterministic Seed:** `SEED = 2026` across data splits (`b12` `seen80` / `fresh200` / `holdout135`, `b11` `GroupKFold`), model training, and `10,000x` paired well-level bootstrap.
-- **Approved Commercial-Clean Licenses (Rule B.5 / C.6.c — see `LICENSES.md`):**
-  - Pretrained Encoders: `resnet34d.ra2_in1k` (**Apache-2.0**), `convnext_tiny.fb_in1k` (**MIT**). Zero `*.in22k*` / non-commercial checkpoints.
-  - Core Libraries: Python `>=3.10` (**PSF**), PyTorch (**BSD-3-Clause**), `timm` / OpenCV / OR-Tools (**Apache-2.0**), `LightGBM` (**MIT**), NumPy / SciPy (`HiGHS`) / pandas / scikit-learn (**BSD-3-Clause**).
-- **Metric Integrity:** Official `metric.py` (with optional `rustc` compilation of `metric_native.rs` -> `libmetric_native.so`) is never modified and is verified via `python crosscheck.py` (`SHODA`).
+## 1. Environment & Native Metric Build
 
-## 2. Strict Data Split Isolation (Zero Leakage)
-1. **`b01..b10` (`4,987` wells):** Neural segmentation / multi-head training ONLY (`v1` and `v2`).
-2. **`b11` (`n=160–180` wells):** Strict out-of-fold (`5`-fold well-grouped `GroupKFold`) training & threshold selection for `Phase 4b` (`EdgeLinkerGBDT`, `tau_edge`, `WindowRanker2Round` R1/R2 + `(tau_first, tau_win, alpha_pq)`). Stage winner among `CAND_SIMPLICITY_ORDER` is selected strictly by the `1-SE` parsimony rule (simplest stage within 1 paired bootstrap SE of best on `b11` OOF PQ).
-3. **`b12 dev280` (`seen80 + fresh200`):** Validation & paired-bootstrap gate vs `D4` (`P4B_1_d4_ens_ref`, requiring `delta_vs_d4 >= +0.0030` and `P > 0.95`).
-4. **`b12 holdout135` (`135` wells):** Strictly locked until final pre-freeze evaluation (`2026-12-18`).
+Tested on Ubuntu 22.04 / 24.04 (WSL2 and Linux x86_64) with NVIDIA RTX A6000 (48 GB) and dual Tesla T4 (2x16 GB).
 
-## 3. Verified Model Checkpoints (`SHA-256`)
-- **`v1 resnet34d` (`6` epochs `b01..b10` EMA, `4` ch):**
-  - File: `resnet34d_b01_b10_ema.pt`
-  - `sha256`: `87af2f3f89ad2cfe2e487aab21ce228d64d0c0bd510554f3b19dd551c656ce8e`
-- **`v2 convnext_tiny` (`6` epochs `b01..b10` EMA, `10` ch):**
-  - File: `convnext_tiny_v2_b01_b10_ema.pt`
-  - `sha256`: `c4987bd4...` (full hash verified against dataset `adamppal/rogii-v2-weights` & recorded in `SUBMISSION_MANIFEST.json`)
+```bash
+bash scripts/build_native.sh
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+pytest tests/ -v
+```
 
-## 4. Exact Execution Order & Verification Commands
-1. **Local Unit Tests & Smoke Checks:**
+## 2. Pretrained Checkpoints
+
+Download the release assets from the `v1.0.0` GitHub Release into `weights/`:
+- `resnet34d_b01_b10_ema.pt` (SHA-256 prefix: `87af2f3f89ad`)
+- `convnext_tiny_v2_b01_b10_ema.pt`
+- `convnext_tiny_v2_wise_ft_50.pt` (SHA-256 prefix: `31a407c9f0d5`)
+- `denseflux_final.pt` (SHA-256 prefix: `fbe9e06dc8ea`)
+- `seed2curve_full_best_ema.pt`
+- `denseflux_fusion_models.pkl`
+- `c1_fusion_models.pkl`
+- `dagger_v2_models.pkl`
+
+## 3. Training Pipeline (`b01..b10` Feature Backbones, `b11` 5-Fold OOF Rankers)
+
+1. **Pixel segmentation backbones (`b01..b10`) + non-RGB WiSE-FT adaptation:**
    ```bash
-   .venv/bin/pytest -q
-   .venv/bin/python scripts/kaggle_phase4b_b11_dev280.py --smoke-synthetic
-   .venv/bin/python scripts/kaggle_sub_phase4b.py --smoke-synthetic
+   python scripts/train_a6000_resnet34d_full.py --data-root /path/to/data
+   python scripts/train_a100_convnext_v2.py --data-root /path/to/data
+   python scripts/finetune_v2_bilevel.py --data-root /path/to/data
    ```
-2. **Phase 4b-1 (`b11` OOF training + `b12-dev280` validation -> `phase4b_trained_models.pkl`):**
+2. **DenseFlux-16D stream (`b01..b10`) & C1 2-round OOF ranker (`b11`):**
    ```bash
-   python -u scripts/kaggle_phase4b_b11_dev280.py \
-     --data-root <DATA_ROOT> --out-dir <RUN_DIR> \
-     --v1-weights <V1_PT> --v2-weights <V2_PT>
+   python scripts/run_bakeoff.py --mode overnight --data-root /path/to/data
+   python scripts/train_c1_fusion.py --data-root /path/to/data
    ```
-3. **Phase 4b-2 (`1,000` test wells -> `submission.csv.zip`, gated vs `D4`):**
+3. **Seed2Curve full single-curve prompted tracer (`b01..b10`, `convnext_small.fb_in1k`):**
    ```bash
-   python -u scripts/kaggle_sub_phase4b.py \
-     --data-root <DATA_ROOT> --v1-weights <V1_PT> --v2-weights <V2_PT> \
-     --models-pkl <RUN_DIR>/phase4b_trained_models.pkl --stage <WINNING_STAGE> \
-     --out-zip <RUN_DIR>/submission.csv.zip
+   python scripts/train_seed2curve_full.py --data-root /path/to/data --out-dir work/seed2curve_full
    ```
-   Or unified Colab orchestrator: `python -u scripts/colab_run_phase4b_eval_and_submit.py --stage run-all` (logs `git_commit`, package versions, `SEED`, weights/model/zip SHA-256 hashes into `SUBMISSION_MANIFEST.json`).
+4. **Hybrid Pool (`C1 U Seed2Curve`) & 5-fold GroupKFold `DAgger v2` selector (`b11` -> `b12-dev280`):**
+   ```bash
+   python scripts/build_c1_pool.py --split b11
+   python scripts/build_c1_pool.py --split dev280
+   python scripts/run_s2c_pass1_recache.py --splits b11,dev280
+   python scripts/build_hybrid_pool.py --split b11 --out-name pool_v2
+   python scripts/build_hybrid_pool.py --split dev280 --out-name pool_v2
+   python scripts/train_dagger_v2.py --phase train --targets dA,dPQ --folds 5 --iters 3 --w-lgb 0.65
+   ```
+
+## 4. Production Test Inference
+
+- **Full `Seed2Curve + DAgger v2` inference (with 12-well parity gate and per-well atomic resume):**
+  ```bash
+  python scripts/run_final_sub_s2c_dagger.py --mode parity --parity-wells 12
+  python scripts/run_final_sub_s2c_dagger.py --mode test
+  ```
+- **Sharded Shortest-Processing-Time (SPT) GPU-vectorized inference:**
+  ```bash
+  python scripts/upgrade_645_fast_s2c.py --mode run --shard-idx 0 --num-shards 2
+  python scripts/upgrade_645_fast_s2c.py --mode run --shard-idx 1 --num-shards 2
+  python scripts/upgrade_645_fast_s2c.py --mode merge --out-name submission.csv.zip
+  ```

@@ -1,0 +1,59 @@
+{
+  "created_at": "2026-12-16T03:36:15",
+  "git_commit": "5c6ac125e0b9beabecc947b67aa3d67d8a3acd0c",
+  "best_stage": "S5_Fusion_Full6",
+  "dev280_pq": 0.8028,
+  "dev280_se": 0.0121,
+  "dev280_ci95": [
+    0.7789,
+    0.8266
+  ],
+  "delta_vs_p4b5_07960": 0.0068,
+  "approx_p_gt_07960": 0.7129,
+  "vs_p4b5_wise50": {
+    "n": 280,
+    "ref": 0.7914609299524875,
+    "cand": 0.8028009093944745,
+    "delta": 0.011339979441986918,
+    "se": 0.0027445630312966937,
+    "ci": [
+      0.006150083215475482,
+      0.01688280150133706
+    ],
+    "p": 1.0
+  },
+  "parity": {
+    "stage": "S5_Fusion_Full6",
+    "n_wells": 50,
+    "max_abs_pq_diff": 0.0,
+    "passed": true
+  },
+  "uploaded": false,
+  "files": {
+    "convnext_tiny_v2_wise_ft_50.pt": {
+      "source": "/mnt/e/rogii_cache/v2_bilevel_ft/convnext_tiny_v2_wise_ft_50.pt",
+      "bytes": 131743877,
+      "sha256": "31a407c9f0d5ef7ccaf1232d19edb835069c07066e88896471da5e68deb61852"
+    },
+    "resnet34d_b01_b10_ema.pt": {
+      "source": "/home/adamp/rogii_weights/resnet34d_b01_b10_ema.pt",
+      "bytes": 100469875,
+      "sha256": "87af2f3f89ad2cfe2e487aab21ce228d64d0c0bd510554f3b19dd551c656ce8e"
+    },
+    "denseflux_final.pt": {
+      "source": "/mnt/e/rogii_cache/overnight_winner/denseflux_final.pt",
+      "bytes": 740526135,
+      "sha256": "fbe9e06dc8ea18dad770fe3eed411691ed40b1e7da2ac4b659e277b88e0d37b6"
+    },
+    "denseflux_fusion_models.pkl": {
+      "source": "/mnt/e/rogii_cache/df_fusion_v1/denseflux_fusion_models.pkl",
+      "bytes": 43329526,
+      "sha256": "b4dbb7a5dc30da20a4ec563b5f2c3aa920a2c7a883753143ae50f9175b56092d"
+    },
+    "denseflux_fusion_report.json": {
+      "source": "/mnt/e/rogii_cache/df_fusion_v1/denseflux_fusion_report.json",
+      "bytes": 7721,
+      "sha256": "c33a9d06b652129287ede252e298ccd79f17a36b217ab8dca387c7595f7ddf3e"
+    }
+  }
+}
